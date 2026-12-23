@@ -1,5 +1,5 @@
 'use client'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -14,13 +14,12 @@ interface CodeBlockProps {
 
 export function CodeBlock({ children, className, language: langProp, title, ...props }: CodeBlockProps) {
   const [copied, setCopied] = useState(false)
+  const source = useRef<HTMLPreElement>(null)
   const language = props['data-language'] ?? langProp
   const filename = props['data-filename'] ?? title
 
   const handleCopy = async () => {
-    // Extract text content from the pre element
-    const container = document.querySelector('[data-copy-target]')
-    const text = container?.textContent ?? ''
+    const text = source.current?.textContent ?? ''
     try {
       await navigator.clipboard.writeText(text)
       setCopied(true)
@@ -59,7 +58,7 @@ export function CodeBlock({ children, className, language: langProp, title, ...p
           {copied ? <Check className="h-3.5 w-3.5 text-green-400" /> : <Copy className="h-3.5 w-3.5" />}
         </button>
       )}
-      <pre className={cn('overflow-x-auto p-4 text-sm font-mono', className)} data-copy-target>
+      <pre ref={source} className={cn('overflow-x-auto bg-[#191d1f] p-4 text-sm font-mono text-white', className)}>
         {children}
       </pre>
     </div>

@@ -38,6 +38,8 @@ docker/iac/03-modules/          ← Root module (where you run tofu apply)
 
 State always lives in the root module. The root module's `terraform.tfstate` tracks all resources created by all modules it calls.
 
+<InlineCheck id="tfmod-q2" />
+
 ### The module{} Block: Calling a Child Module
 
 You call a child module with a `module` block in the root module's `main.tf`:
@@ -71,6 +73,8 @@ module "api" {
 ```
 
 OpenTofu runs both module calls. Each creates its own `docker_image` and `docker_container` resources. With two module calls, `tofu plan` shows 4 resources to create (2 images + 2 containers).
+
+<InlineCheck id="tfmod-q1" />
 
 ### Child Module Structure
 
@@ -139,6 +143,8 @@ Modules are to OpenTofu what functions are to programming. The module's `variabl
 Just like a function can be called multiple times with different arguments, a module can be called multiple times (via separate `module` blocks) with different variable values to produce different infrastructure. And just like a well-designed function hides complexity behind a clean interface, a well-designed module hides resource creation details behind a simple set of inputs.
 </Callout>
 
+<InlineCheck id="tfmod-q7" />
+
 ### Accessing Module Outputs
 
 In the root module, you access a child module's outputs via `module.LABEL.output_name`:
@@ -171,6 +177,8 @@ module "frontend" {
 ```
 
 OpenTofu understands dependencies between module calls and creates them in the correct order.
+
+<InlineCheck id="tfmod-q5" />
 
 ### The terraform{} Block in Root vs Child Modules
 
@@ -212,6 +220,8 @@ Start with local modules (`source = "./modules/name"`) before using registry mod
 
 Once you understand how a module category works (VPC modules, ECS modules, etc.), using registry modules is appropriate. But for learning — always start local.
 </Callout>
+
+<InlineCheck id="tfmod-q8" />
 
 ### Running tofu init with Modules
 

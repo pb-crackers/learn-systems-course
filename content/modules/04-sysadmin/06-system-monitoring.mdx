@@ -66,6 +66,8 @@ Single-core system:
 
 **Critical distinction:** High load with high `%wa` (I/O wait) is an I/O bottleneck. High load with high `%us` (user CPU) is a CPU bottleneck. The load average alone cannot tell you which — you need vmstat or top.
 
+<InlineCheck id="sysmon-q1" />
+
 ### top: The Overview Dashboard
 
 `top` is the Swiss Army knife — it shows all four resource categories simultaneously.
@@ -111,6 +113,8 @@ MiB Swap:  2048.0 total,  1024.0 free,  1024.0 used.  2134.2 avail Mem
 
 **Useful top interactive commands:** `M` sort by memory, `P` sort by CPU, `k` kill a process, `q` quit.
 
+<InlineCheck id="sysmon-q3" />
+
 ### vmstat: Sampling System-Wide Activity
 
 `vmstat` shows aggregate resource utilization per sample interval. Unlike `top` (which shows a point-in-time snapshot), running `vmstat 1 5` takes 5 samples one second apart, showing trends:
@@ -144,6 +148,8 @@ procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
 - `b` > 0, `wa` > 10%: **I/O bottleneck**
 - `si` or `so` > 0: **memory pressure** (thrashing)
 
+<InlineCheck id="sysmon-q4" />
+
 ### iostat: Disk I/O Detail
 
 `iostat` (from the `sysstat` package) shows per-device disk I/O statistics:
@@ -165,6 +171,8 @@ sdb       0.1  234.5    0.0   58.6      0.8     85.3   98.7  ← SATURATED
 | `%util` | Percentage of time the device was busy — > 80% indicates saturation |
 
 `%util` near 100% means the disk cannot keep up with the I/O requests. `await` values above 10-20ms for SSD or 100ms for spinning disk indicate queue buildup.
+
+<InlineCheck id="sysmon-q5" />
 
 ### The Bottleneck Identification Pattern
 
@@ -207,6 +215,8 @@ These command-line tools show you a snapshot of one machine at one moment. `vmst
 
 In Phase 7 (Monitoring and Observability), you will learn **Prometheus** for collecting and storing metrics continuously, and **Grafana** for visualizing trends over time — turning these point-in-time snapshots into a monitoring system that can show you load average graphs, alert on `%util` thresholds, and correlate deployments with performance changes.
 </Callout>
+
+<InlineCheck id="sysmon-q8" />
 
 ## Hands-On Exercise
 

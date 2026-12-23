@@ -17,8 +17,13 @@ export function SearchProvider() {
         setOpen((prev) => !prev)
       }
     }
+    const show = () => setOpen(true)
     document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
+    document.addEventListener('open-search', show)
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown)
+      document.removeEventListener('open-search', show)
+    }
   }, [])
 
   return <SearchCommand open={open} onOpenChange={setOpen} />

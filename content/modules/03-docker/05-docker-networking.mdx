@@ -40,6 +40,8 @@ In the networking module, you learned that a switch forwards Ethernet frames bas
 Run `ip link show` on your host after creating a Docker network and you will see entries like `docker0` (the default bridge) and `br-xxxxxxxx` (custom bridges). These ARE the virtual switches for your containers. Each container gets a virtual Ethernet pair (`veth`): one end lives in the container, the other connects to the bridge on the host. The bridge routes frames between containers exactly as a physical switch would route frames between hosts.
 </Callout>
 
+<InlineCheck id="dnet-q5" />
+
 ### Default Bridge vs Custom Bridge
 
 Docker provides a default bridge network named `bridge` that all containers join unless you specify otherwise. **The default bridge has a critical limitation: containers cannot resolve each other by name.** They must use IP addresses.
@@ -102,6 +104,8 @@ Custom Bridge Network (br-abc123)
   ]}
 />
 
+<InlineCheck id="dnet-q1" />
+
 ### Container DNS Resolution
 
 Docker embeds a DNS server inside each custom bridge network at the fixed IP `127.0.0.11`. When a container on a custom network performs a DNS lookup (e.g., `curl http://api:3000`), the lookup goes to `127.0.0.11` first. Docker's DNS responds with the current IP of the container named `api`.
@@ -122,6 +126,8 @@ In the DNS lesson from Phase 3, you learned about resolution chains — stub res
     { type: 'command', content: 'docker rm -f myapp && docker network rm testnet' },
   ]}
 />
+
+<InlineCheck id="dnet-q2" />
 
 ### Port Publishing
 
@@ -178,6 +184,8 @@ A container can be connected to **multiple networks simultaneously**. In the dia
     { type: 'command', content: 'docker rm -f container-a container-b && docker network rm net-a net-b' },
   ]}
 />
+
+<InlineCheck id="dnet-q4" />
 
 ## Hands-On Exercise
 

@@ -1,7 +1,10 @@
 import { notFound } from 'next/navigation'
-import { getModuleBySlug, getAllModules } from '@/lib/modules'
 import Link from 'next/link'
+import { ArrowLeft } from 'lucide-react'
+import { getModuleBySlug, getAllModules } from '@/lib/modules'
+import { LessonIndex } from '@/components/dashboard/CourseMap'
 
+export const dynamicParams = false
 interface Props {
   params: Promise<{ moduleSlug: string }>
 }
@@ -12,40 +15,15 @@ export default async function ModulePage({ params }: Props) {
   if (!mod) notFound()
 
   return (
-    <div className="max-w-3xl mx-auto px-6 py-10 space-y-6">
-      <div className="space-y-2">
-        <div className="flex items-center gap-2">
-          <span
-            className="w-3 h-3 rounded-full"
-            style={{ backgroundColor: `var(--color-module-${mod.accentColor})` }}
-          />
-          <span className="text-sm text-muted-foreground">Module {mod.order}</span>
-        </div>
-        <h1 className="text-3xl font-bold tracking-tight">{mod.title}</h1>
-        <p className="text-muted-foreground">{mod.description}</p>
-      </div>
-
-      {mod.lessons.length === 0 ? (
-        <p className="text-muted-foreground italic">Lessons coming soon...</p>
-      ) : (
-        <div className="space-y-2">
-          {mod.lessons.map((lesson) => (
-            <Link
-              key={lesson.id}
-              href={`/modules/${moduleSlug}/${lesson.slug}`}
-              className="block rounded-lg border border-border bg-card p-4 hover:bg-muted/40 transition-colors"
-            >
-              <div className="font-medium">{lesson.frontmatter.title}</div>
-              <div className="text-sm text-muted-foreground mt-1">{lesson.frontmatter.description}</div>
-            </Link>
-          ))}
-        </div>
-      )}
+    <div className="mx-auto max-w-4xl px-5 py-8 sm:px-10 sm:py-14">
+      <Link href="/course" className="mb-7 inline-flex min-h-11 items-center gap-2 text-sm text-primary hover:underline"><ArrowLeft size={16} />Course map</Link>
+      <h1 className="font-serif text-4xl tracking-tight sm:text-5xl">{mod.title}</h1>
+      <p className="mt-4 mb-9 max-w-[60ch] text-lg leading-relaxed text-muted-foreground">{mod.description}</p>
+      {mod.lessons.length ? <LessonIndex mod={mod} /> : <p>No lessons have been published in this module.</p>}
     </div>
   )
 }
 
 export async function generateStaticParams() {
-  const modules = getAllModules()
-  return modules.map((mod) => ({ moduleSlug: mod.slug }))
+  return getAllModules().map(mod => ({ moduleSlug: mod.slug }))
 }

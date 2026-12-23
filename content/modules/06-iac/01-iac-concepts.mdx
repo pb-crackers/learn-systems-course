@@ -52,6 +52,8 @@ resource "docker_container" "db" {
 
 OpenTofu reads this, compares it to what currently exists, and applies the minimum set of changes to reach the desired state. Run it twice and the second run does nothing — already there. Change the port and reapply — OpenTofu figures out whether to update in place or recreate.
 
+<InlineCheck id="iac-q1" />
+
 ### The IaC Workflow: Write, Plan, Apply
 
 Every OpenTofu workflow follows this cycle:
@@ -65,6 +67,8 @@ Write HCL → tofu plan (preview changes) → tofu apply (execute changes)
 3. **`tofu apply`:** You confirm the plan. OpenTofu executes the changes and updates the state file.
 
 The `tofu plan` step is the safety net. You always see what will happen before it happens. This is impossible with shell scripts — a script starts executing immediately with no preview.
+
+<InlineCheck id="iac-q3" />
 
 ### The State File: OpenTofu's Source of Truth
 
@@ -95,6 +99,8 @@ The state file maps each HCL resource block to a real-world infrastructure objec
 
 Without this file, OpenTofu cannot know what it previously created. It cannot distinguish "this container does not exist yet" from "this container was created by someone else." The state file is what makes declarative IaC work at all.
 
+<InlineCheck id="iac-q4" />
+
 ### Drift Detection: When Reality Diverges from Desired State
 
 Drift happens when someone modifies infrastructure outside of OpenTofu — manually stopping a container, changing a firewall rule in the cloud console, or running `docker rm` on a managed container.
@@ -118,6 +124,8 @@ Plan: 1 to add, 0 to change, 1 to destroy.
 
 OpenTofu detected that the running container (tracked in state) no longer matches reality (container is stopped). Running `tofu apply` restores the desired state. This is drift detection in action.
 
+<InlineCheck id="iac-q5" />
+
 ### A Brief History: Terraform → OpenTofu
 
 **Terraform** was created by HashiCorp in 2014 and became the dominant IaC tool. In August 2023, HashiCorp changed Terraform's license from the open-source Mozilla Public License to the Business Source License (BSL), which restricts commercial use.
@@ -137,6 +145,8 @@ IaC is the "deploy" piece of CI/CD done correctly.
 <Callout type="tip" title="CLI Command Names">
 OpenTofu uses the `tofu` CLI command. Terraform uses `terraform`. The syntax, file structure, and workflow are identical — only the binary name differs. When you read job postings or tutorials that show `terraform plan`, mentally substitute `tofu plan`.
 </Callout>
+
+<InlineCheck id="iac-q7" />
 
 ## Hands-On Exercise
 

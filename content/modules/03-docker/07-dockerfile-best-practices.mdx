@@ -73,6 +73,8 @@ The final image starts from a clean `node:20-alpine` base. Only the files explic
 Docker aggressively reuses cached layers from previous builds. When comparing image sizes, always build with `docker build --no-cache`. Without it, Docker may reuse cached layers from earlier builds and you will not get accurate timings or size readings. Also run `docker image prune` to remove dangling images from previous test builds before comparing.
 </Callout>
 
+<InlineCheck id="dfbp-q1" />
+
 ### Layer Caching
 
 Every `RUN`, `COPY`, and `ADD` instruction creates a new layer. Docker caches each layer keyed by the instruction and its inputs. If the inputs haven't changed since the last build, Docker reuses the cached layer — making subsequent builds fast.
@@ -105,6 +107,8 @@ With the correct order, changing `app.js` only invalidates the final `COPY . .` 
     { type: 'output', content: ' => [builder 4/5] COPY . .                              0.1s' },
   ]}
 />
+
+<InlineCheck id="dfbp-q2" />
 
 ### .dockerignore
 
@@ -170,6 +174,8 @@ Verify your running container is not root:
 Running containers as root is the single most common Docker security mistake. Many container breakout vulnerabilities have minimal impact when the container runs as a non-privileged user — the attacker's blast radius is limited to the container's assigned UID. For any production workload, always add a `USER` instruction.
 </Callout>
 
+<InlineCheck id="dfbp-q3" />
+
 ### HEALTHCHECK Instruction
 
 A Dockerfile `HEALTHCHECK` defines how Docker knows whether the container is actually working — not just that the process is running.
@@ -198,6 +204,8 @@ With a `HEALTHCHECK`, `docker ps` shows `(healthy)` or `(unhealthy)` in the STAT
 
 The `HEALTHCHECK` in `Dockerfile.optimized` uses `wget` instead of `curl` because Alpine includes `wget` by default. `curl` is not pre-installed on Alpine.
 
+<InlineCheck id="dfbp-q4" />
+
 ### Minimal Base Images
 
 The base image you choose accounts for the majority of the final image size. Use the smallest image that provides what you need:
@@ -224,6 +232,8 @@ docker image inspect app:optimized --format '{{len .RootFS.Layers}}'
 
 Fewer layers means faster pulls and pushes. Fewer layers also means fewer cached intermediate states that an attacker could potentially inspect. The RESEARCH notes that multi-stage builds produce a cleaner layer graph — the builder stage layers never appear in the final image.
 </Callout>
+
+<InlineCheck id="dfbp-q7" />
 
 ## Hands-On Exercise
 

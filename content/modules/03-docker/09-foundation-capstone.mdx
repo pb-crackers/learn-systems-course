@@ -67,6 +67,8 @@ The web service is the only one reachable from the host. It serves the static fr
 acts as a reverse proxy for API requests. The API talks to the database using PostgreSQL's
 default port. The database stores data in a named volume so it persists across restarts.
 
+<InlineCheck id="capstone-q8" />
+
 ## Project Requirements
 
 <ExerciseCard
@@ -187,6 +189,8 @@ default port. The database stores data in a named volume so it persists across r
   />
 </ExerciseCard>
 
+<InlineCheck id="capstone-q6" />
+
 ## Getting Started
 
 1. Read `docker/capstone/README.md` — it has the full architecture, API contract, and requirements.
@@ -196,6 +200,8 @@ default port. The database stores data in a named volume so it persists across r
 5. Run `bash docker/capstone/verify.sh` when you think everything is working.
 
 You do NOT need to modify `api/app.js`, `web/index.html`, or `web/nginx.conf`. Those are provided.
+
+<InlineCheck id="capstone-q3" />
 
 ## What You Are Practicing
 
@@ -219,6 +225,8 @@ This capstone deliberately spans all three foundation modules:
 - Named volumes — data persistence across container restarts
 - Dockerfile best practices — layer caching, .dockerignore, HEALTHCHECK
 </Callout>
+
+<InlineCheck id="capstone-q7" />
 
 export const quiz = [
   {

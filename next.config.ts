@@ -16,6 +16,8 @@ const withMDX = createMDX({
 })
 
 const nextConfig = {
+  output: 'export' as const,
+  devIndicators: false as const,
   pageExtensions: ['js', 'jsx', 'md', 'mdx', 'ts', 'tsx'],
   // Disable Turbopack for builds: rehype-pretty-code is incompatible with Turbopack
   // Use `next dev --no-turbopack` for development as well

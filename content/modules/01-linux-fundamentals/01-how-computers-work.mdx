@@ -47,6 +47,8 @@ Modern CPUs don't wait for one instruction to fully complete before starting the
 When `top` shows a process at 100% CPU, it means that process is consuming all available time on one CPU core — the fetch-decode-execute cycle is running as fast as the OS will allow it. A process can use more than 100% if it has multiple threads running on multiple cores simultaneously (you may see 400% on a quad-core system).
 </Callout>
 
+<InlineCheck id="hw-q3" />
+
 ### Memory (RAM)
 
 RAM (Random Access Memory) is where running programs and their data live. It is **volatile** — when power is removed, the contents are lost. This is different from storage (disks), which persists.
@@ -71,6 +73,8 @@ RAM (Random Access Memory) is where running programs and their data live. It is 
 When RAM fills up, the OS uses **swap space** — a reserved area on disk — to store pages of memory that haven't been accessed recently. Accessing swapped-out data requires reading from disk, making it ~1000x slower than RAM. A system that is heavily swapping ("thrashing") will appear frozen. This is why memory pressure monitoring matters in production.
 </Callout>
 
+<InlineCheck id="hw-q5" />
+
 ### Storage
 
 Storage devices hold data persistently — your operating system, program files, logs, databases.
@@ -85,6 +89,8 @@ Storage devices hold data persistently — your operating system, program files,
 If a system is slow and CPU usage is low, the bottleneck is often I/O. `iostat -x 1` shows disk I/O wait time. `iotop` shows which processes are doing the most disk I/O. High `%iowait` in `top` means CPUs are idle waiting for disk operations to complete.
 </Callout>
 
+<InlineCheck id="hw-q7" />
+
 ### I/O: The Glue
 
 I/O (Input/Output) refers to all communication between the CPU/RAM and external devices: disks, network cards, keyboards, displays.
@@ -98,6 +104,8 @@ I/O (Input/Output) refers to all communication between the CPU/RAM and external 
 <Callout type="deep-dive" title="Why I/O Is Usually the Bottleneck">
 Modern CPUs are incredibly fast. Most server applications spend the majority of their time waiting for I/O: waiting for a network response, waiting for a disk read, waiting for a database query. This is why asynchronous I/O (epoll, io_uring) and non-blocking architectures matter — they let one CPU handle thousands of concurrent I/O operations by working on other requests while waiting for I/O to complete.
 </Callout>
+
+<InlineCheck id="hw-q8" />
 
 ## Hands-On Exercise
 
@@ -225,6 +233,8 @@ Modern CPUs are incredibly fast. Most server applications spend the majority of 
     ]}
   />
 </ExerciseCard>
+
+<InlineCheck id="hw-q9" />
 
 ## Quick Reference
 

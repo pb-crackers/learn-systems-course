@@ -33,6 +33,8 @@ GitHub Actions workflows are YAML files in `.github/workflows/` at the root of y
 
 You can have multiple workflows. They run independently and can be triggered by different events.
 
+<InlineCheck id="gha-q1" />
+
 ### The YAML Hierarchy
 
 Every GitHub Actions workflow follows this structure:
@@ -56,6 +58,8 @@ The hierarchy is:
 1. **Workflow** — the file itself. Has a name, triggers, and a map of jobs.
 2. **Job** — a named unit of work that runs on a single machine. Jobs run in parallel by default unless linked with `needs`.
 3. **Step** — a single task within a job. Either `uses` (a reusable action) or `run` (a shell command). Steps run sequentially within a job.
+
+<InlineCheck id="gha-q2" />
 
 ### Triggers (`on:`)
 
@@ -118,6 +122,8 @@ jobs:
 
 Schedule uses standard cron syntax (minute, hour, day-of-month, month, day-of-week). Useful for nightly builds, security scans, or performance benchmarks that would slow down per-commit pipelines.
 
+<InlineCheck id="gha-q6" />
+
 ### Jobs: Running on Machines
 
 Each job runs on a fresh **runner** — a virtual machine spun up by GitHub. The runner is discarded after the job completes. This guarantees a clean environment every time.
@@ -175,6 +181,8 @@ Each job runs on a fresh **runner** — a virtual machine spun up by GitHub. The
 
 The matrix runs one job per combination. With three Node.js versions, you get three parallel test jobs. If the `node-version: 20` job fails but `18` and `22` pass, you know exactly which version has a compatibility issue.
 
+<InlineCheck id="gha-q3" />
+
 ### Steps: Actions vs Shell Commands
 
 Each step is either:
@@ -229,6 +237,8 @@ Reference it as `${{ secrets.GITHUB_TOKEN }}` in your workflow YAML.
       DEPLOY_KEY: \${{ secrets.DEPLOY_PRIVATE_KEY }}  # custom secret you added in Settings`}
 </CodeBlock>
 
+<InlineCheck id="gha-q5" />
+
 ### Context Variables
 
 GitHub Actions provides **context objects** that give access to metadata about the run:
@@ -269,6 +279,8 @@ Jobs run on separate machines. A file created in the `build` job is not automati
 </CodeBlock>
 
 Artifacts are stored by GitHub for 90 days by default. They appear in the workflow run UI and can be downloaded manually. For Docker pipelines, you push the image to a registry instead of uploading it as an artifact — the registry is the artifact store.
+
+<InlineCheck id="gha-q9" />
 
 ### A Minimal "Hello World" Workflow
 

@@ -59,6 +59,8 @@ developers:x:1002:alice,carol,dave
 
 Fields: `groupname : password : GID : member-list`
 
+<InlineCheck id="user-q1" />
+
 ### UID Ranges and Their Meaning
 
 The kernel does not distinguish "user" from "system account" — that is a convention:
@@ -78,6 +80,8 @@ In the Linux Fundamentals lesson on file permissions, you learned that permissio
 
 This has a practical consequence: if you copy files between systems with different `/etc/passwd` configurations, ownership can appear to change — because the same UID now maps to a different username. Always verify ownership by UID number when migrating systems.
 </Callout>
+
+<InlineCheck id="user-q2" />
 
 ### The sudo Mechanism
 
@@ -119,6 +123,8 @@ echo "deploy ALL=(root) NOPASSWD: /bin/systemctl restart myapp" > /etc/sudoers.d
 chmod 440 /etc/sudoers.d/deploy
 ```
 
+<InlineCheck id="user-q3" />
+
 ### useradd vs adduser
 
 **`useradd`** is the low-level system call wrapper — available on all Linux distributions, configurable, but requires explicit flags:
@@ -137,6 +143,8 @@ adduser alice   # prompts for password, GECOS, creates home dir automatically
 ```
 
 For automation and scripts, use `useradd` with explicit flags. For interactive admin tasks on Debian/Ubuntu, `adduser` is faster.
+
+<InlineCheck id="user-q4" />
 
 ## Hands-On Exercise
 
@@ -307,6 +315,8 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
   />
 </ExerciseCard>
 
+<InlineCheck id="user-q9" />
+
 ## Quick Reference
 
 <QuickReference
@@ -350,6 +360,8 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
     }
   ]}
 />
+
+<InlineCheck id="user-q10" />
 
 export const quiz = [
   {

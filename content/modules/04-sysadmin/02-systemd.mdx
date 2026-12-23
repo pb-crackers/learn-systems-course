@@ -38,6 +38,8 @@ Before systemd, this was handled by **SysV init** — a set of shell scripts in 
 - **Unified logging**: all service output goes to journald (structured binary log), accessible via `journalctl`
 - **Automatic restart**: services can be configured to restart on failure with configurable backoff
 
+<InlineCheck id="sysd-q1" />
+
 ### Unit File Anatomy
 
 systemd manages resources through **unit files** — declarative configuration files describing what to start, how to start it, and what it depends on. Unit files live in:
@@ -98,6 +100,8 @@ WantedBy=multi-user.target
 | `WantedBy=multi-user.target` | Enable this service as part of normal multi-user boot |
 | `WantedBy=graphical.target` | Enable for graphical desktop boot |
 
+<InlineCheck id="sysd-q5" />
+
 ### Targets: Replacing Runlevels
 
 SysV init had numbered runlevels (0=halt, 1=single-user, 3=multi-user, 5=graphical, 6=reboot). systemd replaces these with **targets** — named groups of units that represent a system state:
@@ -111,6 +115,8 @@ SysV init had numbered runlevels (0=halt, 1=single-user, 3=multi-user, 5=graphic
 | `reboot.target` | runlevel 6 | Reboot |
 
 When you "enable" a service with `WantedBy=multi-user.target`, systemd creates a symlink in `/etc/systemd/system/multi-user.target.wants/` pointing to your unit file. When the system reaches `multi-user.target`, it starts all units in that directory.
+
+<InlineCheck id="sysd-q8" />
 
 ### Service Lifecycle
 
@@ -127,6 +133,8 @@ loaded
 ```
 
 `systemctl status` shows the current state plus recent journal entries for that unit.
+
+<InlineCheck id="sysd-q3" />
 
 ### journald: Structured Logging
 
@@ -147,6 +155,8 @@ journalctl -u nginx.service --since "2026-01-01" -p warning
 ```
 
 Priority levels (from lowest to highest): `debug`, `info`, `notice`, `warning`, `err`, `crit`, `alert`, `emerg`.
+
+<InlineCheck id="sysd-q7" />
 
 ## Hands-On Exercise
 
@@ -316,6 +326,8 @@ Priority levels (from lowest to highest): `debug`, `info`, `notice`, `warning`, 
     ]}
   />
 </ExerciseCard>
+
+<InlineCheck id="sysd-q2" />
 
 ## Quick Reference
 

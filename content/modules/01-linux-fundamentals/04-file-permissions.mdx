@@ -55,6 +55,8 @@ Fields: groupname:password:GID:member-list
   ]}
 />
 
+<InlineCheck id="perm-q1" />
+
 ### The Permission Model
 
 Every file and directory in Linux has three permission sets:
@@ -128,6 +130,8 @@ owner permissions (rwx)
 
 So `chmod 755` means: owner=7(rwx), group=5(r-x), other=5(r-x).
 
+<InlineCheck id="perm-q2" />
+
 ### chmod: Changing Permissions
 
 **Symbolic mode** — human-readable, modifies specific bits:
@@ -150,6 +154,8 @@ chmod 777 shared/      # rwxrwxrwx — world-writable (avoid)
 <Callout type="warning" title="chmod 777 Is a Security Antipattern">
 Setting permissions to 777 (world-writable) is almost never correct. It means any process running as any user on the system can modify the file. For a web application's upload directory, this means any compromised process (a hacked PHP script, a container escape) can overwrite any file. The minimum permissions that solve a problem are always the right choice. Start with 644 or 755 and add only what is needed.
 </Callout>
+
+<InlineCheck id="perm-q4" />
 
 ### chown and chgrp
 
@@ -193,6 +199,8 @@ Legitimate SUID binaries include: `passwd`, `sudo`, `ping`, `mount`, `su`. Any S
 In containers, SUID binaries are usually stripped or capabilities are used instead (CAP_NET_RAW for ping, etc.).
 </Callout>
 
+<InlineCheck id="perm-q6" />
+
 ### umask: Default Permission Mask
 
 When a new file or directory is created, its initial permissions are determined by the **umask** — a bitmask that removes permissions from the default:
@@ -215,6 +223,8 @@ umask 027      # set umask for current shell session
 ```
 
 The umask is set per-process and inherited by child processes. It is configured system-wide in `/etc/profile` or `/etc/login.defs`.
+
+<InlineCheck id="perm-q8" />
 
 ## Hands-On Exercise
 

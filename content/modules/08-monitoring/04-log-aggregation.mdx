@@ -54,6 +54,8 @@ Each stage has distinct responsibilities:
 
 ELK is a conceptual reference for this course. For local learning labs, the resource requirements make ELK impractical on a developer laptop.
 
+<InlineCheck id="logagg-q5" />
+
 ### Loki + Promtail + Grafana
 
 Loki is Grafana Labs' lightweight alternative to Elasticsearch, designed specifically for log aggregation. It makes a different architectural trade-off: **Loki indexes labels, not log content.**
@@ -89,6 +91,8 @@ count_over_time({container=~"monitoring-app.*"}[5m])
 **Loki strengths:** Lightweight (no JVM, no full-text index), integrates with Grafana you already have, uses the same label model as Prometheus (labels on log streams mirror metric labels), 10x less storage than Elasticsearch for the same log volume.
 
 **Loki tradeoffs:** No full-text index means "find any log containing 'NullPointerException' across all services" requires selecting a broad stream first, then scanning. For narrow, label-targeted queries this is fast. For broad text searches across unlabeled data, it is slower than Elasticsearch.
+
+<InlineCheck id="logagg-q1" />
 
 ### Loki Configuration
 
@@ -136,6 +140,8 @@ Configuration sections:
 - `schema_config` — defines the storage schema: TSDB store (the current recommended index type), filesystem storage for chunk data
 - `storage_config.filesystem.directory` — where log chunks are stored on disk
 - `limits_config.reject_old_samples_max_age: 168h` — reject log lines older than 7 days (prevents accidentally ingesting old historical logs)
+
+<InlineCheck id="logagg-q8" />
 
 ### Promtail Configuration
 
@@ -191,6 +197,8 @@ docker compose --profile loki up -d
 
 Once running, add Loki as a data source in Grafana (Settings > Data Sources > Add > Loki, URL: `http://loki:3100`). Then go to Explore, select the Loki data source, and write LogQL queries to see your container logs.
 </Callout>
+
+<InlineCheck id="logagg-q4" />
 
 ## Hands-On Exercise
 

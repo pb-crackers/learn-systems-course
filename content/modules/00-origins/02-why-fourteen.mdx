@@ -1,0 +1,137 @@
+---
+title: "Why is 2 + 3 * 4 equal to 14?"
+description: "Change a precedence rule, watch the tree move, and find the same decision in Blood's parser."
+module: "Origins"
+moduleSlug: "00-origins"
+lessonSlug: "02-why-fourteen"
+order: 2
+difficulty: "Foundation"
+estimatedMinutes: 7
+prerequisites: ["00-origins/01-from-source-to-silicon"]
+tags: ["parser", "AST", "precedence", "evaluation", "Blood", "TypeScript"]
+---
+
+import { ExpressionTree } from '@/components/figures/Origins'
+import { LabSource } from '@/components/figures/LabSource'
+
+Suppose your calculator returns `20` for `2 + 3 * 4`. You test addition alone and multiplication alone. Both work. **Where would you look next?**
+
+## Give each operator two children
+
+The [scanner](/modules/00-origins/01-from-source-to-silicon#find-the-pieces-before-the-answer) reports the five tokens in order. A **parser** decides which pieces belong together. To see the choice it faces, put your finger on the plus sign. Does its right input end after `3`, or does it extend through `3 * 4`?
+
+Choose `+` in the source below. Look for the double ring on the same operator in the tree. Now switch to **Add first** without selecting another token. Where did that ring go?
+
+<ExpressionTree />
+
+With the ordinary rule, multiplication binds more tightly. The entire product is the right child of `+`. The plus sits at the **root**, the node that describes the whole expression. It is the last operation to finish. The evaluator reads `2`, reads `3` and `4`, combines them into `12`, then adds to get `14`.
+
+Reverse the rule and `+` becomes a child of `*`. Now `2` and `3` give `5`; multiplying by `4` gives `20`. We changed the **precedence** of two operators. We didn't change the scanner, the source spelling or the meaning of multiplication.
+
+A common trap is to say the highest-precedence operator always executes first. Precedence determines **grouping**. Our evaluator still visits the left child of the root first. In `price + 3 * 4`, an unknown `price` can stop evaluation before any multiplication happens.
+
+<InlineCheck id="origins-tree-root" />
+
+## A stopping rule for the parser
+
+Give `+` rank 1 and `*` rank 2. Let `expression(minimum)` read one **atom** (a number, a name or a parenthesized expression). It can keep extending that left side while the next operator meets its minimum. For each accepted operator, it asks another call to read the right side with a slightly higher minimum.
+
+```text
+expression(1) reads 2, accepts + at rank 1
+  expression(2) reads 3, accepts * at rank 2
+    expression(3) reads 4, sees end, returns 4
+  build Multiply(3, 4)
+build Add(2, Multiply(3, 4))
+```
+
+Why raise the minimum? Try `2 + 3 + 4`. The call reading `3` needs rank 2. The second plus only offers rank 1, so that call returns `3` **without consuming the plus**. Its caller builds `Add(2, 3)` and then takes the second plus. This rule groups equal ranks to the left. That's **associativity**. You can inspect the tree even when the final number hides the difference.
+
+Fill in the missing step for `8 * 2 + 5`. The right side of `*` needs rank 3. It reads `2`, sees `+`, and ___ . Which call can legally take that plus?
+
+<InlineCheck id="origins-tree-threshold" />
+
+Parentheses start a fresh call at the lowest threshold and require a closing `)`. With `(2 + 3) * 4`, the entire sum arrives as one atom. The parentheses have done their job. Our **abstract syntax tree**, or AST, can omit them because its branches already preserve their effect.
+
+## Read a real parser without installing it
+
+Open these three passages from Blood at revision `0e9bfe3`. Treat this as a source reading exercise. You can follow an unfamiliar language by tracking the changing cursor, the comparison and the returned value.
+
+**Author claim.** The [comment above parse_data_expr](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/compiler/syntax/parse.blood#L570-L574) describes a manifest value parsed with the same lexer and expression parser as Blood source. It promises a collection of nodes (an *arena*) and the identifier of one root.
+
+**Observed implementation.** Follow [lines 575–580](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/compiler/syntax/parse.blood#L575-L580). After a length check, the function allocates a tree, puts tokens in a cursor at position zero, calls `parse_expr`, and rejects leftover input unless it sees `Tok.End`. It returns `(tree, root)`. Compare our `parse('12 34')`: reading a valid first number is insufficient to accept the whole file.
+
+Now inspect [pratt_emit_group, lines 49–56](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/compiler/syntax/parse/expr/pratt.blood#L49-L56). In the infix case, it looks up an operator level, stops if `2 * level < min`, advances a position and recursively groups the right side with `2 * level + 1`. Only then does it emit a binary node, spanning from the left start to the right end.
+
+**Interpretation.** Doubling the level still leaves the threshold for the recursive call just above the current operator. A second operator of equal level cannot sneak into that right side. Unlike our toy, this routine groups steps in an already collected chain and stores IDs rather than nested JavaScript objects.
+
+**Open question.** What happens if a newline appears before an operator? The grouping loop alone can't tell us whether the operator even reached it. A good next lead is [peek_infix](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/compiler/syntax/parse/expr.blood#L982-L985), which consults a line-prefix predicate. Don't infer a complete newline policy from one comparison.
+
+<ExerciseCard
+  title="Build a parser and change its precedence"
+  difficulty="Foundation"
+  scenario="Part 2 of 3. Continue origins.mts on Node.js 24. If you skipped the first lab, download the part 1 file in the previous lesson."
+  objective="Predict the roots and values of 2 + 3 * 4 and (2 + 3) * 4. Implement the parser and evaluator, then make addition bind tighter without changing the evaluator."
+  steps={[
+    { step: 1, description: "Append a Tree type: either a leaf token or an operator with left and right children. In parse, scan once, keep a cursor and implement peek without consuming. Make atom accept numbers, names and matched parentheses." },
+    { step: 2, description: "Write expression(minimum) using the trace above. Advance past each accepted operator before recursing at its rank plus one. When the outer call finishes, require end. Include the current token span in every syntax error." },
+    { step: 3, description: "Write evaluate to convert numeric leaves, resolve names with a supplied lookup and throw ReferenceError for an undefined result. Visit left then right, then apply the operator. Print the trees with console.dir(parse('2 + 3 * 4'), { depth: null })." },
+    { step: 4, description: "Add a plusFirst switch that exchanges the two ranks. Compare your predictions with both settings and the parenthesized version. Add the negative cases from the reference as assertions, then run all parts so far.", command: "node origins.mts" }
+  ]}
+>
+  <VerificationChecklist items={[
+    { id: "origins-parse-values", label: "I saw 14 for the ordinary rule and 20 with parentheses or reversed precedence." },
+    { id: "origins-parse-spans", label: "My parser rejected 2 + * 4 at [4,5), (2 + 3 at [6,6), and the extra 34 in 12 34." },
+    { id: "origins-parse-name", label: "Parsing 1 + tax succeeded, but evaluation reported an unknown name at [4,7)." }
+  ]} />
+</ExerciseCard>
+
+<LabSource part={2} />
+
+## One new leaf
+
+Imagine `size * 2 + 1`. Draw both possible trees without the plate. Now imagine that looking up `size` means reading a file. Which part of your calculator should be able to do that? [Trace the request](/modules/00-origins/03-permission-to-read).
+
+export const quiz = [
+  {
+    id: 'origins-tree-root',
+    question: 'When multiplication binds tighter, which tree represents 6 + 2 * 5?',
+    options: ['Multiply(Add(6, 2), 5)', 'Add(6, Multiply(2, 5))', 'Multiply(6, Add(2, 5))', 'Add(Multiply(6, 2), 5)'],
+    correctIndex: 1,
+    explanation: 'The product 2 * 5 is one input to addition. The tighter operation goes below the root, not above it.'
+  },
+  {
+    id: 'origins-tree-threshold',
+    question: 'In 8 * 2 + 5 the recursive call needs rank 3. After 2 it sees a rank-1 plus. What should it do?',
+    options: ['Consume the plus and return 2', 'Raise a syntax error', 'Consume the entire sum', 'Return 2 and leave the plus for the outer call'],
+    correctIndex: 3,
+    explanation: 'The operator is legal but too weak for this right side. The outer call at rank 1 builds the product, then accepts the plus to give 21.'
+  },
+  {
+    id: 'origins-tree-switch',
+    question: 'In a language where plus binds tighter than times, what does 5 * 2 + 6 produce?',
+    options: ['16', '22', '40', '60'],
+    correctIndex: 2,
+    explanation: 'The right child of multiplication is the sum 2 + 6. Multiply 5 by 8. The familiar answer 16 uses the opposite precedence.'
+  },
+  {
+    id: 'origins-tree-extra',
+    question: 'A calculator accepts 7 9 and returns 7. Its scanner produced two numbers. Which parser check would reject this?',
+    options: ['Require end after the outer expression', 'Raise the rank of multiplication', 'Allow names as atoms', 'Evaluate both children first'],
+    correctIndex: 0,
+    explanation: 'A valid prefix does not guarantee a valid file. After parsing 7 the cursor still points at 9, not the end marker.'
+  },
+  {
+    id: 'origins-tree-association',
+    question: 'Suppose subtraction is added at rank 1 with the same rank-plus-one rule. How does 10 - 4 - 1 group?',
+    options: ['10 - (4 - 1), giving 7', '(10 - 4) - 1, giving 5', '10 - (4 + 1), because the scanner rewrites minus', 'It is rejected because ranks tie'],
+    correctIndex: 1,
+    explanation: 'The recursive call needs rank 2 and stops before the second minus. The caller builds 10 - 4 first, then subtracts 1.'
+  },
+  {
+    id: 'origins-tree-delayed',
+    question: 'Under ordinary precedence, evaluating absent + 8 * 9 stops at a missing name. Why might no multiplication have happened?',
+    options: ['The scanner must have skipped the star', 'Addition binds more tightly when a name is present', 'The parser evaluated the name before building the tree', 'The evaluator visited the left child of addition before the product'],
+    correctIndex: 3,
+    explanation: 'Grouping puts the product on the right. Traversal order determines when the evaluator gets there, and an error on the left can stop it.'
+  }
+]

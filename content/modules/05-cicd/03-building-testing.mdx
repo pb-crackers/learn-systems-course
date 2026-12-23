@@ -39,6 +39,8 @@ The pipeline uses **ghcr.io** (GitHub Container Registry) rather than Docker Hub
 - **Integrated with GitHub** — images appear in the repository's Packages tab, linked to the code and pull requests that produced them.
 - **Image URL includes the repository** — `ghcr.io/myorg/myapp` makes ownership obvious, compared to `docker.io/myapp` which is ambiguous.
 
+<InlineCheck id="build-q6" />
+
 ### BuildKit and Layer Caching in CI
 
 Without caching, every CI run installs all npm dependencies and rebuilds every Docker layer from scratch. A project with 200 npm dependencies might spend 90 seconds on `npm ci` alone — per run.
@@ -54,6 +56,8 @@ cache-to: type=gha,mode=max  # write all layers to cache (not just final stage)
 
 This is exactly the layer caching concept from Phase 4's Dockerfile optimization: `COPY package*.json ./` and `RUN npm ci` are separate layers. When only `app.js` changes, the `npm ci` layer is served from cache and the build completes in seconds.
 
+<InlineCheck id="build-q5" />
+
 ### Multi-Stage Builds in CI Context
 
 The `Dockerfile.optimized` from Phase 4 uses a multi-stage build:
@@ -67,6 +71,8 @@ In CI, this is critical. The build job runs on a GitHub-hosted runner with 2 vCP
 
 The pipeline doesn't need to know the Dockerfile is multi-stage. `docker/build-push-action@v7` runs `docker build .` and BuildKit handles the stages automatically.
 
+<InlineCheck id="build-q9" />
+
 ### Test Automation: npm ci, npm test, npm run lint
 
 Running tests in CI uses the same commands as local development, but in a controlled sequence:
@@ -78,6 +84,8 @@ Running tests in CI uses the same commands as local development, but in a contro
 **`npm run lint`**: Runs the linter (ESLint, or whichever linter is configured in `package.json`). Lint failures in CI are treated identically to test failures — the pipeline stops.
 
 Running lint before tests is a pipeline convention: linting is faster than tests, so you get feedback sooner if there's a style violation. The pipeline doesn't spend time running a 30-second test suite to discover the code has a syntax error that linting would have caught in 2 seconds.
+
+<InlineCheck id="build-q3" />
 
 ### The Complete Production-Quality Pipeline
 
@@ -186,6 +194,8 @@ For the `build-push` job:
 
 Without `packages: write`, the login succeeds but the push fails. The error message is `denied: installation not allowed to Create organization package`.
 
+<InlineCheck id="build-q2" />
+
 ### The Main-Branch Guard
 
 ```yaml
@@ -223,6 +233,8 @@ For libraries and tools that need to support multiple runtime versions, the matr
 </CodeBlock>
 
 `fail-fast: false` means if the Node.js 18 tests fail, the 20 and 22 jobs still run to completion. You get the full compatibility picture in one run rather than needing to re-run after fixing each version sequentially.
+
+<InlineCheck id="build-q7" />
 
 ## Hands-On Exercise
 

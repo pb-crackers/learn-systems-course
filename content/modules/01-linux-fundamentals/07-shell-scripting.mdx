@@ -69,6 +69,8 @@ readonly MAX_RETRIES=3
 `NAME = "alice"` is not assignment — bash interprets it as running a command named `NAME` with arguments `=` and `"alice"`. Assignment in bash requires NO spaces: `NAME="alice"`. This is one of the most common errors in shell scripting.
 </Callout>
 
+<InlineCheck id="script-q1" />
+
 ### Conditionals: if/elif/else
 
 ```bash filename="conditionals.sh"
@@ -126,6 +128,8 @@ Prefer `[[ ]]` in bash scripts. Use `[ ]` only when writing for `sh` (POSIX port
 | `n1 -eq n2` | Numbers are equal |
 | `n1 -lt n2` | n1 less than n2 |
 | `n1 -gt n2` | n1 greater than n2 |
+
+<InlineCheck id="script-q7" />
 
 ### Loops: for, while, until
 
@@ -238,6 +242,8 @@ echo "Server IP: $SERVER_IP"
 
 **Important:** `return` only returns an exit code (0-255), not a string. To return a string from a function, print it to stdout and capture it with `$()`. This is a fundamental bash pattern.
 
+<InlineCheck id="script-q4" />
+
 ### Error Handling: set -euo pipefail
 
 The most important line in any production bash script:
@@ -269,6 +275,8 @@ rm -rf "$BACKUP_DIR"/*           # rm -rf /* — deletes everything if BACKUP_DI
 # script: line 2: BACKUP_DIR: unbound variable
 # Script exits before the dangerous rm runs
 ```
+
+<InlineCheck id="script-q3" />
 
 ### trap: Cleanup on Exit
 
@@ -316,6 +324,8 @@ trap 'err_handler $LINENO' ERR
 
 `BASH_SOURCE`, `BASH_LINENO`, and `FUNCNAME` are bash arrays that track the call stack. This pattern gives you a Python-like traceback in bash — invaluable when debugging complex scripts in CI/CD systems.
 </Callout>
+
+<InlineCheck id="script-q5" />
 
 ### Script Arguments
 

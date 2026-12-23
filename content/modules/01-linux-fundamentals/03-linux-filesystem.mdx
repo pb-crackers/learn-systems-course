@@ -50,6 +50,8 @@ The FHS defines what each top-level directory contains and why:
 Historically, `/usr` was a separate filesystem mounted later in the boot process. Essential tools (`ls`, `sh`, `mount`) needed to be available before `/usr` was mounted, so they lived in `/bin`. Modern systems (Ubuntu 20.04+, Fedora 17+) have merged them: `/bin` is now a symlink to `/usr/bin`. But the distinction matters when examining older systems or rescue scenarios.
 </Callout>
 
+<InlineCheck id="fs-q2" />
+
 ### Inodes: The Metadata Objects
 
 When you create a file, the filesystem allocates two things: **the data blocks** (the actual file contents) and an **inode** (index node) that describes the file.
@@ -100,6 +102,8 @@ When you delete a file with `rm`, you are removing a directory entry. The inode 
 **Hard link limitations**: You cannot hard link across different filesystems (because inode numbers are only unique within one filesystem). You cannot hard link directories (this would create cycles in the filesystem tree, breaking tools that traverse it). For cross-filesystem or directory links, use soft links.
 </Callout>
 
+<InlineCheck id="fs-q3" />
+
 ### Soft Links (Symbolic Links)
 
 A **symbolic link** (symlink) is a special file that contains a path string. When the kernel resolves a symlink, it follows the path stored inside it. Unlike a hard link, a symlink:
@@ -126,6 +130,8 @@ A **symbolic link** (symlink) is a special file that contains a path string. Whe
     { type: 'output', content: '131098 lrwxrwxrwx 1 root root 18 Mar 18 10:00 /tmp/softlink.txt -> /tmp/original.txt' },
   ]}
 />
+
+<InlineCheck id="fs-q4" />
 
 ### Mount Points: Attaching Filesystems to the Tree
 
@@ -158,6 +164,8 @@ A filesystem has a fixed number of inodes allocated when it is formatted. You ca
 When inodes are exhausted, you cannot create new files even with available disk space. Check inode usage with `df -i`. The error you will see is "No space left on device" — misleading because disk space is not the issue.
 </Callout>
 
+<InlineCheck id="fs-q9" />
+
 ### Everything Is a File
 
 In Linux, the "everything is a file" philosophy means that a wide range of system objects are accessed through the same `open/read/write/close` interface:
@@ -185,6 +193,8 @@ When your program calls `open("/home/alice/file.txt", O_RDONLY)`, the kernel:
 4. Returns a file descriptor
 
 The VFS defines interfaces (as C function pointers: `inode_operations`, `file_operations`, `super_operations`) that each filesystem driver implements. This is why you can `cat` a file on ext4, a file on NFS, and a virtual file in `/proc` with the same command.
+
+<InlineCheck id="fs-q7" />
 
 ## Hands-On Exercise
 

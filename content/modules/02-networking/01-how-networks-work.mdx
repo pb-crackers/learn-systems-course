@@ -29,6 +29,8 @@ All network communication reduces to bits — ones and zeros — encoded as phys
 
 **Bandwidth** is how many bits per second a medium can carry. **Latency** is how long a single bit takes to travel from source to destination. A high-bandwidth satellite link can still have high latency (500ms+) because the signal travels 35,000km to orbit and back.
 
+<InlineCheck id="net-q3" />
+
 ### Ethernet Frames
 
 When two devices communicate on the same local network, they exchange **Ethernet frames**. A frame is the fundamental unit of data at the physical and data-link layers (Layers 1 and 2 of the network model).
@@ -52,6 +54,8 @@ EtherType values:
 MAC addresses are **local** — they are only meaningful within a single network segment. They do not route across the internet. That is what IP addresses are for.
 
 **FCS (Frame Check Sequence)** is a CRC checksum over the frame contents. If a frame is corrupted in transit, the FCS will not match and the receiving device discards the frame silently.
+
+<InlineCheck id="net-q5" />
 
 ### Switches: Learning and Forwarding
 
@@ -83,6 +87,8 @@ Switch MAC Address Table
 **Collision domains and broadcast domains:**
 - Each port on a switch is its own **collision domain** — only one device per port, so no collisions. (Old hubs shared one collision domain for all ports.)
 - A switch defines a single **broadcast domain** — every port receives broadcasts. VLANs divide a switch into multiple broadcast domains.
+
+<InlineCheck id="net-q2" />
 
 ### Routers: Connecting Different Networks
 
@@ -126,6 +132,8 @@ Destination      Gateway         Interface
 ```
 
 The **default route** (`0.0.0.0/0`) matches any destination not explicitly listed — traffic is forwarded to the upstream router (your ISP's gateway).
+
+<InlineCheck id="net-q6" />
 
 ### Packets vs Frames: The Encapsulation Relationship
 
@@ -180,6 +188,8 @@ In Docker, when you create a bridge network (`docker network create mynet`), Doc
 
 When you reach Phase 4 (Docker), you will run `ip link show` on the host and see `docker0` and `br-xxxxxxxx` interfaces. Those ARE the switches for your containers. The mental model is identical.
 </Callout>
+
+<InlineCheck id="net-q10" />
 
 ## Hands-On Exercise
 
@@ -334,6 +344,8 @@ When you reach Phase 4 (Docker), you will run `ip link show` on the host and see
     }
   ]}
 />
+
+<InlineCheck id="net-q1" />
 
 export const quiz = [
   {

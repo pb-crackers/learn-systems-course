@@ -1,56 +1,37 @@
 'use client'
-import { useState } from 'react'
-import { RotateCcw, AlertTriangle } from 'lucide-react'
-import { Button } from '@/components/ui/button'
-import { Separator } from '@/components/ui/separator'
+
+import { useRef, useState } from 'react'
+import { Settings } from 'lucide-react'
 import { useProgress } from '@/hooks/useProgress'
-import { cn } from '@/lib/utils'
 
 export function SidebarFooter() {
-  const { resetProgress } = useProgress()
-  const [confirming, setConfirming] = useState(false)
+  const dialog = useRef<HTMLDialogElement>(null)
+  const { resetProgress, isHydrated } = useProgress()
+  const [state, setState] = useState<'idle' | 'resetting' | 'failed' | 'done'>('idle')
+  const busy = state === 'resetting'
 
-  const handleReset = () => {
-    if (!confirming) {
-      // First click — enter confirmation state, auto-cancel after 3s
-      setConfirming(true)
-      setTimeout(() => setConfirming(false), 3000)
-      return
-    }
-    // Second click — confirmed, execute reset
-    resetProgress()
-    setConfirming(false)
+  async function reset() {
+    setState('resetting')
+    setState(await resetProgress() ? 'done' : 'failed')
   }
 
   return (
-    <div className="shrink-0">
-      <Separator />
-      <div className="px-3 py-3">
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={handleReset}
-          className={cn(
-            'w-full justify-start gap-2 text-xs font-normal h-8',
-            confirming
-              ? 'text-destructive hover:text-destructive hover:bg-destructive/10'
-              : 'text-muted-foreground hover:text-foreground'
-          )}
-          aria-label={confirming ? 'Click again to confirm progress reset' : 'Reset all progress'}
-        >
-          {confirming ? (
-            <>
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-              Click again to confirm
-            </>
-          ) : (
-            <>
-              <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-              Reset Progress
-            </>
-          )}
-        </Button>
-      </div>
-    </div>
+    <>
+      <button type="button" aria-label="Progress settings" onClick={() => { setState('idle'); dialog.current?.showModal() }} className="grid size-11 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground lg:absolute lg:right-3 lg:bottom-2">
+        <Settings size={17} />
+      </button>
+      <dialog ref={dialog} aria-labelledby="reset-title" onCancel={event => { if (busy) event.preventDefault() }} className="m-auto w-[min(26rem,92vw)] rounded-lg border bg-card p-6 text-foreground shadow-xl backdrop:bg-black/45">
+        <h2 id="reset-title" className="font-serif text-2xl">Reset progress</h2>
+        <p className="my-4 leading-relaxed">This permanently clears your reading progress, answers, reviews and lab progress across devices. Your notes stay in your notebook.</p>
+        <p role="status" className="text-sm font-medium">
+          {state === 'failed' && 'Progress wasn’t reset. Connect to the internet, finish syncing and resolve any conflicts before trying again.'}
+          {state === 'done' && 'Progress reset. Your notes were kept.'}
+        </p>
+        <div className="mt-5 flex flex-wrap gap-3 text-sm font-medium">
+          <button autoFocus type="button" disabled={busy} onClick={() => dialog.current?.close()} className="min-h-11 rounded-md border px-4 hover:bg-muted">{state === 'done' ? 'Close' : 'Cancel'}</button>
+          {state !== 'done' && <button type="button" disabled={!isHydrated || busy} onClick={reset} className="min-h-11 rounded-md border border-destructive px-4 text-destructive hover:bg-destructive/10 disabled:opacity-60">{busy ? 'Resetting…' : 'Reset on all devices'}</button>}
+        </div>
+      </dialog>
+    </>
   )
 }

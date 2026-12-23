@@ -1,137 +1,71 @@
 'use client'
-import { createContext, useCallback, type ReactNode } from 'react'
-import { useLocalStorage } from '@/hooks/useLocalStorage'
-import {
-  type ProgressState,
-  type LessonId,
-  INITIAL_PROGRESS,
-  PROGRESS_STORAGE_KEY,
-} from '@/types/progress'
-import {
-  type ExerciseMode,
-  type PreferencesState,
-  PREFERENCES_STORAGE_KEY,
-  INITIAL_PREFERENCES,
-} from '@/types/exercises'
+import { createContext, useCallback, useEffect, useReducer, useState, type ReactNode } from 'react'
+import type { ProgressState } from '@/types/progress'
+import type { Study, UpdateStudy } from '@/types/study'
+import { StudySync, type Status } from '@/lib/sync'
 
 interface ProgressContextValue {
   progress: ProgressState
   isHydrated: boolean
-  markLessonComplete: (lessonId: LessonId) => void
-  markExerciseComplete: (lessonId: LessonId, exerciseId: string) => void
-  resetProgress: () => void
-  preferredMode: ExerciseMode | null
-  setPreferredMode: (mode: ExerciseMode | null) => void
-  markQuizPassed: (lessonId: LessonId) => void
-  isQuizPassed: (lessonId: LessonId) => boolean
+  study: Study
+  updateStudy: UpdateStudy
+  status: Status
+  retry: () => void
+  markLessonComplete: (id: string) => void
+  markQuizPassed: (id: string) => void
+  resetProgress: () => Promise<boolean>
+  preferredMode: Study['mode']
+  setPreferredMode: (mode: Study['mode']) => void
 }
-
 export const ProgressContext = createContext<ProgressContextValue | null>(null)
 
 export function ProgressProvider({ children }: { children: ReactNode }) {
-  const [progress, setProgress, progressHydrated] = useLocalStorage<ProgressState>(
-    PROGRESS_STORAGE_KEY,
-    INITIAL_PROGRESS
-  )
-  const [preferences, setPreferences, prefsHydrated] = useLocalStorage<PreferencesState>(
-    PREFERENCES_STORAGE_KEY,
-    INITIAL_PREFERENCES
-  )
-
-  const isHydrated = progressHydrated && prefsHydrated
-
-  const markLessonComplete = useCallback(
-    (lessonId: LessonId) => {
-      setProgress((prev) => ({
-        ...prev,
-        lessons: {
-          ...prev.lessons,
-          [lessonId]: {
-            ...prev.lessons[lessonId],
-            completed: true,
-            completedAt: new Date().toISOString(),
-            exercisesCompleted: prev.lessons[lessonId]?.exercisesCompleted ?? [],
-          },
-        },
-      }))
-    },
-    [setProgress]
-  )
-
-  const markExerciseComplete = useCallback(
-    (lessonId: LessonId, exerciseId: string) => {
-      setProgress((prev) => {
-        const lesson = prev.lessons[lessonId]
-        const already = lesson?.exercisesCompleted ?? []
-        if (already.includes(exerciseId)) return prev
-        return {
-          ...prev,
-          lessons: {
-            ...prev.lessons,
-            [lessonId]: {
-              ...lesson,
-              completed: lesson?.completed ?? false,
-              exercisesCompleted: [...already, exerciseId],
-            },
-          },
-        }
-      })
-    },
-    [setProgress]
-  )
-
-  const resetProgress = useCallback(() => {
-    setProgress(INITIAL_PROGRESS)
-    if (typeof window !== 'undefined') {
-      window.localStorage.removeItem(PROGRESS_STORAGE_KEY)
+  const [, refresh] = useReducer((n: number) => n + 1, 0)
+  const [sync] = useState(() => new StudySync(refresh))
+  useEffect(() => {
+    void sync.init()
+    const retry = () => {
+      void sync.flush()
     }
-  }, [setProgress])
-
-  const setPreferredMode = useCallback(
-    (mode: ExerciseMode | null) => {
-      setPreferences((prev) => ({ ...prev, preferredMode: mode }))
-    },
-    [setPreferences]
+    window.addEventListener('online', retry)
+    window.addEventListener('focus', retry)
+    return () => {
+      sync.stop()
+      window.removeEventListener('online', retry)
+      window.removeEventListener('focus', retry)
+    }
+  }, [sync])
+  const mark = useCallback(
+    (id: string, quiz: boolean) =>
+      sync.update((state) => {
+        const prior = state.lessons[id] ?? { completed: false, exercisesCompleted: [] }
+        if (quiz ? prior.quizPassed : prior.completed) return state
+        const now = new Date().toISOString()
+        const lesson = quiz
+          ? { ...prior, quizPassed: true, quizPassedAt: now }
+          : { ...prior, completed: true, completedAt: now }
+        return { ...state, lessons: { ...state.lessons, [id]: lesson } }
+      }),
+    [sync],
   )
-
-  const markQuizPassed = useCallback(
-    (lessonId: LessonId) => {
-      setProgress((prev) => ({
-        ...prev,
-        lessons: {
-          ...prev.lessons,
-          [lessonId]: {
-            ...prev.lessons[lessonId],
-            completed: true,
-            quizPassed: true,
-            quizPassedAt: new Date().toISOString(),
-            exercisesCompleted: prev.lessons[lessonId]?.exercisesCompleted ?? [],
-            quizAttempts: (prev.lessons[lessonId]?.quizAttempts ?? 0) + 1,
-          },
-        },
-      }))
-    },
-    [setProgress]
-  )
-
-  const isQuizPassed = useCallback(
-    (lessonId: LessonId): boolean =>
-      progress.lessons[lessonId]?.quizPassed === true,
-    [progress]
-  )
-
+  const markLessonComplete = useCallback((id: string) => mark(id, false), [mark])
+  const markQuizPassed = useCallback((id: string) => mark(id, true), [mark])
+  const study = sync.current
+  const setPreferredMode = useCallback((mode: Study['mode']) => sync.update((s) => ({ ...s, mode })), [sync])
   return (
     <ProgressContext.Provider
       value={{
-        progress,
-        isHydrated,
-        markLessonComplete,
-        markExerciseComplete,
-        resetProgress,
-        preferredMode: preferences.preferredMode,
+        study,
+        updateStudy: sync.update,
+        progress: { version: 3, lessons: study.lessons },
+        isHydrated: sync.ready,
+        status: sync.status,
+        retry: () => void sync.flush(),
+        resetProgress: () => sync.flush(true),
+        preferredMode: study.mode,
         setPreferredMode,
+        markLessonComplete,
         markQuizPassed,
-        isQuizPassed,
       }}
     >
       {children}

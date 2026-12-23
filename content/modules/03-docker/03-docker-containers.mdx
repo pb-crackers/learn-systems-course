@@ -89,6 +89,8 @@ The `--rm` flag automatically removes the container when it exits — useful for
 docker run --rm node:20 node -e "console.log('Node version: ' + process.version)"
 ```
 
+<InlineCheck id="dkr-q2" />
+
 ### Interactive Access: docker exec
 
 `docker exec` runs a new process inside a running container's namespaces. This is the primary debugging tool — get a shell inside a container to inspect its filesystem, environment variables, running processes, and network configuration.
@@ -138,6 +140,8 @@ docker exec debug-app printenv NODE_ENV
 docker exec debug-app node -e "require('./app.js')" 2>&1 | head -5
 ```
 
+<InlineCheck id="dkr-q3" />
+
 ### Logs and Inspection
 
 **Container logs** are whatever the container's PID 1 writes to stdout and stderr. Docker captures this output and stores it per container.
@@ -173,6 +177,8 @@ docker exec debug-app node -e "require('./app.js')" 2>&1 | head -5
 | `.NetworkSettings.IPAddress` | Container's IP on the Docker bridge network |
 | `.Mounts` | Volumes or bind mounts attached to the container |
 | `.HostConfig.Memory` | Memory limit in bytes (0 = unlimited) |
+
+<InlineCheck id="dkr-q5" />
 
 ### Resource Limits: Connecting Back to cgroups
 
@@ -225,6 +231,8 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
     { type: 'command', content: 'docker run --restart=unless-stopped myapp:v1' },
   ]}
 />
+
+<InlineCheck id="dkr-q6" />
 
 ## Hands-On Exercise
 
@@ -371,6 +379,8 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
     ]}
   />
 </ExerciseCard>
+
+<InlineCheck id="dkr-q9" />
 
 ## Quick Reference
 

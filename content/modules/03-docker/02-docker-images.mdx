@@ -65,6 +65,8 @@ You can inspect the layer IDs of any image with `docker image inspect`:
   ]}
 />
 
+<InlineCheck id="img-q1" />
+
 ### Dockerfile Instructions: What Each One Does
 
 A Dockerfile is a text file containing a sequence of instructions. Each instruction either creates a new layer (if it modifies the filesystem) or sets image metadata (no new layer).
@@ -130,6 +132,8 @@ EXPOSE 3000
 CMD ["node", "app.js"]
 ```
 
+<InlineCheck id="img-q3" />
+
 ### The Build Process: Layer Caching
 
 When you run `docker build`, Docker processes each instruction top-to-bottom. It shows the step number and what it's doing:
@@ -190,6 +194,8 @@ This is why `COPY package.json .` comes before `COPY . .` — `package.json` cha
 The `.dockerignore` syntax is identical to `.gitignore`. Always include at minimum: `node_modules`, `.git`, `.env`.
 </Callout>
 
+<InlineCheck id="img-q4" />
+
 ### Registries: Docker Hub and Tagging
 
 Images are stored in and pulled from **registries**. Docker Hub (`docker.io`) is the default public registry. Images are identified by a naming convention:
@@ -227,6 +233,8 @@ Examples:
     { type: 'command', content: 'docker rmi myapp:v1' },
   ]}
 />
+
+<InlineCheck id="img-q9" />
 
 ## Hands-On Exercise
 
@@ -364,6 +372,8 @@ Examples:
     ]}
   />
 </ExerciseCard>
+
+<InlineCheck id="img-q5" />
 
 ## Quick Reference
 

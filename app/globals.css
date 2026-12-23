@@ -1,12 +1,16 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@plugin "@tailwindcss/typography";
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
   /* Typography */
-  --font-sans: var(--font-inter);
-  --font-mono: var(--font-jetbrains-mono);
+  --font-sans: ui-sans-serif, system-ui, sans-serif;
+  --font-serif: Georgia, 'Times New Roman', serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --color-copper: var(--copper);
+  --color-rail: var(--rail);
 
   /* shadcn/ui color tokens mapped to CSS variables */
   --color-background: var(--background);
@@ -41,52 +45,102 @@
   --radius: 0.625rem;
 }
 
-/* Dark-first: :root defines dark theme values (per CONTEXT.md locked decision) */
 :root {
-  --background: oklch(0.09 0 0);
-  --foreground: oklch(0.95 0 0);
-  --card: oklch(0.12 0 0);
-  --card-foreground: oklch(0.95 0 0);
-  --popover: oklch(0.12 0 0);
-  --popover-foreground: oklch(0.95 0 0);
-  --primary: oklch(0.95 0 0);
-  --primary-foreground: oklch(0.09 0 0);
-  --secondary: oklch(0.18 0 0);
-  --secondary-foreground: oklch(0.95 0 0);
-  --muted: oklch(0.18 0 0);
-  --muted-foreground: oklch(0.65 0 0);
-  --accent: oklch(0.18 0 0);
-  --accent-foreground: oklch(0.95 0 0);
-  --destructive: oklch(0.55 0.22 25);
-  --border: oklch(0.22 0 0);
-  --input: oklch(0.22 0 0);
-  --ring: oklch(0.55 0 0);
+  --background: #faf9f4;
+  --foreground: #202825;
+  --card: #fffef9;
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --primary: #18578a;
+  --primary-foreground: #fff;
+  --copper: #a0461c;
+  --rail: #f1f0e9;
+  --secondary: #e9e9e1;
+  --secondary-foreground: var(--foreground);
+  --muted: var(--secondary);
+  --muted-foreground: #59635f;
+  --accent: #dee9f1;
+  --accent-foreground: #164c75;
+  --destructive: #b12624;
+  --border: #d5d7ce;
+  --input: #a4aca7;
+  --ring: var(--primary);
+  --nav-clearance: 0px;
 }
 
-/* Light theme override */
-.light {
-  --background: oklch(0.99 0 0);
-  --foreground: oklch(0.09 0 0);
-  --card: oklch(0.97 0 0);
-  --card-foreground: oklch(0.09 0 0);
-  --popover: oklch(0.97 0 0);
-  --popover-foreground: oklch(0.09 0 0);
-  --primary: oklch(0.09 0 0);
-  --primary-foreground: oklch(0.99 0 0);
-  --secondary: oklch(0.94 0 0);
-  --secondary-foreground: oklch(0.09 0 0);
-  --muted: oklch(0.94 0 0);
-  --muted-foreground: oklch(0.45 0 0);
-  --accent: oklch(0.94 0 0);
-  --accent-foreground: oklch(0.09 0 0);
-  --destructive: oklch(0.55 0.22 25);
-  --border: oklch(0.88 0 0);
-  --input: oklch(0.88 0 0);
-  --ring: oklch(0.55 0 0);
+.dark {
+  --background: #191d1f;
+  --foreground: #f2efe6;
+  --card: #22282b;
+  --primary: #94cbf6;
+  --primary-foreground: #10283c;
+  --copper: #ffa674;
+  --rail: #14181a;
+  --secondary: #2b3134;
+  --muted-foreground: #b4bdbd;
+  --accent: #263e52;
+  --accent-foreground: #b6dcff;
+  --destructive: #ff928a;
+  --border: #3d474a;
+  --input: #69767b;
 }
 
-* {
-  border-color: var(--border);
+@layer base {
+  * {
+    border-color: var(--border);
+    scrollbar-color: var(--input) transparent;
+  }
+  html {
+    scroll-padding-block: 1rem calc(var(--nav-clearance) + 1rem);
+    caret-color: var(--primary);
+    text-underline-offset: 0.2em;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 3px;
+  }
+  ::selection {
+    color: var(--accent-foreground);
+    background: var(--accent);
+  }
+  button:enabled, summary {
+    cursor: pointer;
+  }
+  h1, h2, h3 {
+    font-family: var(--font-serif);
+    text-wrap: balance;
+  }
+  main {
+    overflow-wrap: anywhere;
+  }
+  main pre, .prose table {
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-wrap: normal;
+  }
+  .prose table {
+    display: block;
+  }
+  .prose {
+    line-height: 1.75;
+    font-size: 1.125rem;
+  }
+}
+
+@media (width < 64rem) {
+  :root {
+    --nav-clearance: calc(4.25rem + env(safe-area-inset-bottom));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 body {
@@ -98,7 +152,7 @@ body {
 /* Lesson prose heading styles */
 .prose :where(h2):not(:where([class~="not-prose"],[class~="not-prose"] *)) {
   font-size: 1.625rem;
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: -0.025em;
   margin-top: 2.5rem;
   margin-bottom: 1rem;

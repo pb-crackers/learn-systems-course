@@ -1,9 +1,16 @@
 import type { Module } from '@/types/content'
 
-// Module manifest. Lessons[] starts empty — populated by Phases 2-7.
+// Lesson metadata is discovered from each module directory.
 // accentColor value must match CSS variable suffix in globals.css:
 //   "linux" → --color-module-linux, "networking" → --color-module-networking, etc.
 export const MODULES: Omit<Module, 'lessons'>[] = [
+  {
+    slug: '00-origins',
+    title: 'Origins',
+    description: 'Follow a line of code to the CPU, build a tiny language, and trace its access to files.',
+    order: 0,
+    accentColor: 'networking',
+  },
   {
     slug: '01-linux-fundamentals',
     title: 'Linux Fundamentals',

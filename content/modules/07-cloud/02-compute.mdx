@@ -54,6 +54,8 @@ Containers share the host kernel — `docker run` starts an isolated process usi
 3. VMs start in seconds to minutes. Containers start in milliseconds. For burst traffic that needs thousands of new compute units in seconds, containers win.
 </Callout>
 
+<InlineCheck id="compute-q1" />
+
 ### Tier 2: Managed Container Services
 
 You know how to run `docker compose up` to start multiple services on your local machine. Managed container services do the same thing — but across multiple machines, with automatic load balancing and scaling.
@@ -92,6 +94,8 @@ You do not write `docker run` commands. You write a service definition — eithe
 If you know Docker, managed container services are the fastest path to cloud deployment. VMs are for when you need full OS control. Serverless is for event-driven glue code. For most web applications and APIs that already have a Dockerfile, managed containers are the right choice.
 </Callout>
 
+<InlineCheck id="compute-q2" />
+
 ### Tier 3: Serverless Functions
 
 Serverless has no Docker equivalent. You write a single function — not an application, not a container, just a function — upload it, and the cloud runs it only when triggered. You pay per invocation (each function call), not per hour (like VMs or managed containers).
@@ -127,6 +131,8 @@ The cloud provider manages:
 
 **When serverless is the wrong choice:** Applications with constant traffic (a serverless function that runs 24/7 costs more than a container), long-running connections (WebSockets), or applications that need to hold state in memory between requests.
 
+<InlineCheck id="compute-q4" />
+
 ### The Compute Decision Framework
 
 | Question | Answer | Right Choice |
@@ -136,6 +142,8 @@ The cloud provider manages:
 | Is your workload event-driven, spiky, or infrequent? | Yes | Serverless (Lambda, Cloud Functions, Azure Functions) |
 | Does your app run 24/7 under steady traffic? | Yes | Managed containers (more cost-effective than serverless at scale) |
 | Do you need root access to the OS? | Yes | VM |
+
+<InlineCheck id="compute-q7" />
 
 ## Hands-On Exercise
 

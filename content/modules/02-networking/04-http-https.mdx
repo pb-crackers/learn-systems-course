@@ -56,6 +56,8 @@ Methods define the intended action on the resource. The method is the first word
 
 **Idempotency** matters for reliability: if a network timeout causes you to retry a request, idempotent methods are safe to retry. POST is not — retrying "create order" creates two orders.
 
+<InlineCheck id="http-q2" />
+
 ### HTTP Headers
 
 Headers are key-value pairs that carry metadata about the request or response. They are separate from the body.
@@ -102,6 +104,8 @@ Headers are key-value pairs that carry metadata about the request or response. T
   ]}
 />
 
+<InlineCheck id="http-q3" />
+
 ### Status Codes
 
 The three-digit status code in every response tells you what happened. The first digit is the category:
@@ -135,6 +139,8 @@ The three-digit status code in every response tells you what happened. The first
 <Callout type="tip" title="502 vs 504: Different Problems">
 Most debugging starts with the status code. A **502** means the proxy reached the server but got a bad response — the backend is up but crashing. A **504** means the proxy couldn't get a response at all within the timeout — the backend may be down, overloaded, or the network between them is broken. Same symptom (users can't load the page), different causes, different fixes.
 </Callout>
+
+<InlineCheck id="http-q1" />
 
 ### HTTPS and TLS
 
@@ -180,6 +186,8 @@ The TLS handshake uses **asymmetric encryption** (public/private key pairs) to s
 
 **Certificates and Certificate Authorities (CAs):** A certificate binds a public key to a domain name and is signed by a CA that your browser trusts. If the certificate isn't signed by a trusted CA (a self-signed certificate), browsers and curl warn you because there's no third-party verification that you're talking to who you think you are.
 
+<InlineCheck id="http-q5" />
+
 ### curl: The DevOps Swiss Army Knife
 
 `curl` is the primary tool for testing and debugging HTTP. It speaks every HTTP variant, shows you exactly what was sent and received, and works from any shell.
@@ -219,6 +227,8 @@ curl -H 'Authorization: Bearer mytoken' http://api.example.com/secure
 <Callout type="warning" title="curl -k Skips Authentication">
 The `-k` flag tells curl to ignore TLS certificate errors, including invalid or self-signed certificates. This is necessary for lab environments using self-signed certs, but it disables a critical security check — if you use `-k` against a real server, you cannot verify you're talking to the intended server. An attacker doing a MITM attack could present any certificate and you'd never know. Use `-k` only in trusted lab environments, never in scripts that run against production.
 </Callout>
+
+<InlineCheck id="http-q6" />
 
 ## Hands-On Exercise
 
@@ -383,6 +393,8 @@ The `-k` flag tells curl to ignore TLS certificate errors, including invalid or 
     { type: 'output', content: ' ✔ Network 04-http_lab-net       Removed' },
   ]}
 />
+
+<InlineCheck id="http-q8" />
 
 ## Quick Reference
 

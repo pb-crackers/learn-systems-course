@@ -32,6 +32,8 @@ my-infra/
 
 OpenTofu processes all three files together. A variable declared in `variables.tf` is available in `main.tf`. An output in `outputs.tf` can reference resources in `main.tf`.
 
+<InlineCheck id="hcl-q1" />
+
 ### The terraform{} Block: Required Providers
 
 Every configuration starts with a `terraform {}` block that declares which providers it needs:
@@ -52,6 +54,8 @@ terraform {
 **Version:** Pins the provider to an exact version. `3.9.0` means exactly that version, not newer. This matters because `v4.0.0-beta2` of the Docker provider was released with breaking changes — a loose constraint like `~> 3.0` should be safe under SemVer, but explicit pinning removes all ambiguity and is the right practice for learners and production configs alike.
 
 **Note on `terraform {}` vs `opentofu {}`:** OpenTofu 1.x accepts both `terraform {}` and `opentofu {}` as the root block name. Use `terraform {}` — it works in both tools and is what you will see in every codebase and job posting.
+
+<InlineCheck id="hcl-q2" />
 
 ### The provider{} Block: Configuring the Provider
 
@@ -105,6 +109,8 @@ resource "docker_container" "web" {
 
 Notice `docker_image.nginx.image_id` — this is a **resource reference**. It refers to the `image_id` attribute of the `docker_image` resource named `nginx`. OpenTofu uses these references to determine dependency order: it creates the image resource before the container because the container depends on the image's ID.
 
+<InlineCheck id="hcl-q3" />
+
 ### Variable Blocks: Parameterizing Configurations
 
 Hard-coding values in `main.tf` makes configurations inflexible — you would need a different configuration for every environment. Variables let you parameterize values:
@@ -138,6 +144,8 @@ You reference variables with `var.name` syntax: `var.container_name`, `var.exter
 3. Environment variable: `TF_VAR_external_port=9090`
 4. Default value in the `variable` block
 
+<InlineCheck id="hcl-q5" />
+
 ### Output Blocks: Exposing Values
 
 Outputs expose values from your configuration — useful for seeing what was created, and essential for module composition (covered in lesson 4):
@@ -155,6 +163,8 @@ output "container_name" {
 ```
 
 After `tofu apply`, outputs are printed to the terminal. You can also query them explicitly: `tofu output container_name`.
+
+<InlineCheck id="hcl-q9" />
 
 ### The Complete Workflow
 
@@ -186,6 +196,8 @@ For Rancher Desktop: `~/.rd/docker.sock`. For OrbStack: `/var/run/docker.sock` (
 <Callout type="warning" title="Use registry.opentofu.org, Not registry.terraform.io">
 Use `registry.opentofu.org/kreuzwerker/docker` as the source in your `required_providers` block — not `registry.terraform.io/kreuzwerker/docker`. The Terraform registry has had GPG key verification issues with the kreuzwerker Docker provider since v3.7.0. The OpenTofu registry resolves these cleanly. This is the correct source for OpenTofu configurations.
 </Callout>
+
+<InlineCheck id="hcl-q8" />
 
 ### Complete Example: main.tf, variables.tf, outputs.tf
 

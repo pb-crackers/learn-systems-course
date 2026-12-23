@@ -52,6 +52,8 @@ Understanding the flow from metric threshold to notification is essential for de
 
 The PENDING → FIRING distinction is important: an alert in PENDING state is "this condition is true right now but hasn't been sustained long enough to page someone." A spike that lasts 90 seconds will go PENDING and then resolve before it ever FIRES — the on-call engineer is not notified.
 
+<InlineCheck id="ir-q1" />
+
 ### Alertmanager Configuration
 
 Alertmanager handles the notification side: receiving firing alerts from Prometheus, grouping related alerts, deduplicating repeated notifications, and routing to the appropriate notification channel.
@@ -82,6 +84,8 @@ Route configuration:
 - `repeat_interval: 1h` — if an alert is still firing, re-notify after 1 hour. Prevents silent alerts that stay FIRING for hours without reminding the on-call engineer.
 
 For the learning lab, the webhook receiver points to the monitored app itself (`http://app:3000/alert-webhook`). When an alert fires, Alertmanager POSTs the alert JSON to the app, and the app logs it. This creates a visible notification path without requiring Slack credentials or a PagerDuty account. In production, you would configure `slack_configs` or `pagerduty_configs` receivers instead.
+
+<InlineCheck id="ir-q2" />
 
 ### Runbooks
 
@@ -129,6 +133,8 @@ The key structural elements of a runbook:
 2. **Diagnosis steps** — a decision tree that narrows down the root cause
 3. **Resolution actions** — concrete actions for each root cause
 4. **Escalation** — who to call and when, with time bounds
+
+<InlineCheck id="ir-q6" />
 
 ### Postmortems
 
@@ -201,6 +207,8 @@ You now have the full observability toolkit: metrics (Prometheus), dashboards (G
 
 In the advanced capstone, you will put it all together. You will deploy a full application with a CI/CD pipeline, provision the monitoring stack with OpenTofu, and then diagnose an intentional failure — a memory leak that manifests as steadily rising `nodejs_heap_used_bytes` in Prometheus. The capstone requires applying everything you have learned across the entire course: Docker, CI/CD, IaC, and observability.
 </Callout>
+
+<InlineCheck id="ir-q8" />
 
 ## Hands-On Exercise
 

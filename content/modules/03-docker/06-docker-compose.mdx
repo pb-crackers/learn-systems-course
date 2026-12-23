@@ -91,6 +91,8 @@ volumes:
 
 The `services:`, `networks:`, and `volumes:` blocks at the top level of `compose.yml` each manage a different Docker object type. Service-level `volumes:` and `networks:` keys reference the top-level declarations.
 
+<InlineCheck id="compose-q1" />
+
 ### depends_on and Healthchecks
 
 `depends_on` controls the **start order** of services. Without it, Compose starts all services simultaneously — which can cause an API container to crash because its database is not yet accepting connections.
@@ -137,6 +139,8 @@ services:
 `depends_on: db` (without a `condition`) only waits for the `db` container to START — the Docker daemon started the container process. It does not wait for PostgreSQL, MySQL, or any service inside the container to be ready to accept connections. Always use `condition: service_healthy` with a `healthcheck` when your service needs a dependency to be functionally ready before starting.
 </Callout>
 
+<InlineCheck id="compose-q2" />
+
 ### Environment Variables
 
 Compose offers three ways to provide environment variables to services:
@@ -164,6 +168,8 @@ environment:
 Docker Compose automatically loads a file named `.env` in the same directory as `compose.yml` for **variable substitution** (the `${VAR}` syntax). The `env_file:` key in a service definition loads a file directly as environment variables **inside the container**. These are different mechanisms. A value in `.env` is used to expand `${VAR}` in `compose.yml` but is not automatically injected into the container unless you also reference it in the `environment:` block.
 </Callout>
 
+<InlineCheck id="compose-q4" />
+
 ### Named Volumes in Compose
 
 Named volumes in Compose require two declarations: the top-level `volumes:` block registers the volume, and each service's `volumes:` key mounts it.
@@ -188,6 +194,8 @@ The **data persistence behavior** across Compose lifecycle commands is critical 
 | `docker compose restart` | Restarted | Preserved | Preserved |
 
 Data in named volumes survives `docker compose down` — you can bring the stack back up and pick up where you left off. Use `docker compose down -v` only when you want a completely clean slate.
+
+<InlineCheck id="compose-q8" />
 
 ### Profiles
 
@@ -214,6 +222,8 @@ docker compose up -d
 # Start with debug profile — debug-shell is included
 docker compose --profile debug up -d
 ```
+
+<InlineCheck id="compose-q6" />
 
 ## Hands-On Exercise
 
