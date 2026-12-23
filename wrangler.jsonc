@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "learn-systems",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": { "directory": "./out", "binding": "ASSETS", "run_worker_first": true },
+  "d1_databases": [{"binding":"DB", "database_name":"learn-systems-study", "database_id":"906dac9a-71d4-49c4-8ee0-bd25891b9382"}],
+  "ai": { "binding":"AI", "remote":true },
+  "ratelimits": [{"name":"LIMIT", "namespace_id":"18423", "simple":{"limit":20,"period":60}}]
+}

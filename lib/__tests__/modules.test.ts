@@ -1,14 +1,10 @@
 import { getAllModules, getModuleBySlug, getAllLessonPaths } from '../modules'
 
 describe('getAllModules', () => {
-  it('returns exactly 8 modules', () => {
-    expect(getAllModules()).toHaveLength(8)
-  })
-
-  it('returns modules in correct order', () => {
+  it('starts with the interactive introduction before Linux', () => {
     const modules = getAllModules()
-    expect(modules[0].slug).toBe('01-linux-fundamentals')
-    expect(modules[7].slug).toBe('08-monitoring')
+    expect(modules[0].lessons[0].id).toBe('00-origins/01-from-source-to-silicon')
+    expect(modules[1].slug).toBe('01-linux-fundamentals')
   })
 
   it('each module has required fields', () => {

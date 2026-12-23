@@ -56,6 +56,8 @@ When you run `docker rm` (or `docker run --rm`), the writable layer is discarded
   ]}
 />
 
+<InlineCheck id="vol-q1" />
+
 ### Bind Mounts
 
 A bind mount connects a directory on the **host filesystem** directly into the container. The host path and the container path point to the same underlying storage — changes made from either side are immediately visible to the other.
@@ -84,6 +86,8 @@ This is what makes bind mounts ideal for **development workflows**: you edit sou
 <Callout type="warning" title="Bind Mounts Give the Container Full Host Path Access">
 When you bind-mount a directory, the container process has the same access to that path as the user who started Docker. If you mount `/home/user` and the container runs as root, it can read and write everything in your home directory. Keep bind mounts scoped to project directories, never to sensitive paths like `/`, `/etc`, or your SSH keys directory.
 </Callout>
+
+<InlineCheck id="vol-q5" />
 
 ### Named Volumes
 
@@ -123,6 +127,8 @@ The key distinction: the data in a named volume **outlives the container**. You 
   ]}
 />
 
+<InlineCheck id="vol-q3" />
+
 ### Bind Mount vs Named Volume: Choosing the Right Strategy
 
 | Property | Bind Mount | Named Volume |
@@ -138,6 +144,8 @@ The key distinction: the data in a named volume **outlives the container**. You 
 **Rule of thumb:**
 - Development: bind mount your source code directory
 - Production data (databases, file uploads, logs): named volumes
+
+<InlineCheck id="vol-q6" />
 
 ### tmpfs Mounts
 

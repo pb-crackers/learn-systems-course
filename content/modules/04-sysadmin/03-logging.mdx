@@ -40,6 +40,8 @@ Application stdout/stderr
 
 Applications can also write directly to the **syslog socket** (`/dev/log`) — this is how older applications log without being started by systemd. When an application opens `/dev/log` and writes a syslog-format message, journald (or rsyslog, depending on configuration) picks it up.
 
+<InlineCheck id="log-q1" />
+
 ### The syslog Protocol (RFC 5424)
 
 The syslog protocol defines a **facility** (what kind of thing is logging) and a **severity** (how serious) for every log message. These two values encode context without requiring you to parse the message text.
@@ -67,6 +69,8 @@ The syslog protocol defines a **facility** (what kind of thing is logging) and a
 
 journalctl's `-p` flag filters by severity: `journalctl -p err` shows errors and above (err, crit, alert, emerg).
 
+<InlineCheck id="log-q2" />
+
 ### journald: The Primary Log Store
 
 journald is the systemd logging daemon. It captures log output from:
@@ -92,6 +96,8 @@ On modern Ubuntu, `/var/log/syslog` is populated by rsyslog reading FROM journal
 
 You can verify this by checking rsyslog's configuration: `grep -r 'imjournal\|journal' /etc/rsyslog.conf /etc/rsyslog.d/` — on Ubuntu 22.04 you will find the `imjournal` module loading journald entries.
 </Callout>
+
+<InlineCheck id="log-q3" />
 
 ### /var/log/ Directory Structure
 
@@ -151,6 +157,8 @@ logrotate runs daily via a cron job at `/etc/cron.daily/logrotate`. You can forc
 logrotate --force /etc/logrotate.d/nginx   # force-rotate one config
 logrotate --debug /etc/logrotate.conf      # dry-run to see what would happen
 ```
+
+<InlineCheck id="log-q4" />
 
 ### Centralized Logging: Why Single-Machine Logs Break at Scale
 

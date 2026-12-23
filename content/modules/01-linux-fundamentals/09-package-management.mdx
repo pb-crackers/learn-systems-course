@@ -94,6 +94,8 @@ RUN apt-get update && apt-get install -y curl
 A single RUN layer means the index is always fresh when the install runs. This is the official Docker best practice.
 </Callout>
 
+<InlineCheck id="pkg-q1" />
+
 ### apt-get install: Dependency Resolution
 
 When you run `apt-get install nginx`, apt performs these steps:
@@ -143,6 +145,8 @@ apt-cache policy nginx
 
 `apt-cache` reads from the local index (built by `apt-get update`). It never makes network requests.
 
+<InlineCheck id="pkg-q5" />
+
 ### dpkg: Low-Level Package Queries
 
 Once packages are installed, `dpkg` is your tool for inspecting them:
@@ -167,6 +171,8 @@ dpkg -i mypackage.deb
 
 `dpkg -L` is particularly useful when you need to know where a package put its binaries, config files, or library files.
 
+<InlineCheck id="pkg-q3" />
+
 ### Version Pinning
 
 In production environments, reproducibility matters. Installing the latest version of a package every time can cause unexpected behavior changes. Version pinning ensures every deployment gets exactly the same package version:
@@ -180,6 +186,8 @@ apt-cache policy nginx
 ```
 
 For more complex pinning (like "always prefer packages from a specific repository"), use `/etc/apt/preferences`. This is advanced but important for maintaining stable server configurations.
+
+<InlineCheck id="pkg-q6" />
 
 ### Removing Packages
 
@@ -236,6 +244,8 @@ When apt says "The following packages have unmet dependencies," it means the con
     { type: 'output', content: '  Depends: zlib1g' },
   ]}
 />
+
+<InlineCheck id="pkg-q4" />
 
 ## Hands-On Exercise
 

@@ -46,6 +46,8 @@ Remember the DNS resolution chain from the networking module? Cloud providers ha
 Inside a VPC, cloud providers also run an embedded resolver (similar to Docker's `127.0.0.11`). On AWS, it sits at the base of your VPC CIDR + 2 (e.g., `10.0.0.2` for a `10.0.0.0/16` VPC). When an EC2 instance looks up `api.internal`, the VPC resolver handles it. This is the cloud equivalent of the Docker embedded DNS you observed in `docker exec web cat /etc/resolv.conf`.
 </Callout>
 
+<InlineCheck id="cnet-q1" />
+
 ### Subnets = Docker Network --subnet
 
 In the networking module, you learned that subnets partition an IP range — a `/24` subnet gives you 256 addresses, a `/16` gives you 65,536. Cloud subnets do the same partitioning, but with two additional properties that Docker network subnets do not have:
@@ -73,6 +75,8 @@ VPC: 10.0.0.0/16
 The public/private distinction is the primary security boundary for cloud networking. Your database should always be in a private subnet — it is never directly internet-accessible, only reachable from your application servers in the private subnet.
 
 This mirrors the Docker network isolation pattern you practiced: containers on `backend-net` (the database) were only reachable from containers also on `backend-net` (the API), not from the frontend.
+
+<InlineCheck id="cnet-q3" />
 
 ### Load Balancers = nginx Reverse Proxy
 
@@ -116,6 +120,8 @@ The cloud load balancer receives traffic on a public IP, performs health checks 
 | GCP | Cloud Load Balancing | Layer 7 (global) |
 | Azure | Azure Load Balancer / Application Gateway | L4/L7 |
 
+<InlineCheck id="cnet-q4" />
+
 ### Security Groups = iptables / ufw Rules
 
 In the firewall lesson, you wrote `iptables` rules to control inbound and outbound traffic. Cloud security groups are the same concept — a stateful firewall attached to each instance (or service) that controls which traffic is allowed.
@@ -139,6 +145,8 @@ Security Group: sg-database
 ```
 
 The security group for the database references `sg-api` as the source — not an IP range. This means "allow traffic from anything that has the `sg-api` security group attached." If you add more API instances, they automatically get database access because they attach the same security group. No IP management needed.
+
+<InlineCheck id="cnet-q5" />
 
 ## Hands-On Exercise
 
@@ -204,6 +212,8 @@ The security group for the database references `sg-api` as the source — not an
     ]}
   />
 </ExerciseCard>
+
+<InlineCheck id="cnet-q6" />
 
 ## Quick Reference
 

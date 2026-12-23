@@ -2,13 +2,12 @@ import { Sidebar } from './Sidebar'
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   return (
-    <div className="flex min-h-screen">
-      {/* Desktop sidebar — hidden on mobile */}
-      <aside className="hidden md:flex md:w-72 md:flex-col md:fixed md:inset-y-0 md:z-50">
-        <Sidebar />
-      </aside>
-      {/* Main content — offset by sidebar width on desktop */}
-      <main className="flex-1 md:ml-72 min-h-screen">
+    <div className="min-h-dvh lg:pl-64">
+      <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:bg-card focus:p-3">
+        Skip to content
+      </a>
+      <Sidebar />
+      <main id="main" tabIndex={-1} className="pb-(--nav-clearance) focus:outline-none">
         {children}
       </main>
     </div>

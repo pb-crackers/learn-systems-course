@@ -1,6 +1,7 @@
 import type { MDXComponents } from 'mdx/types'
 import type { ReactNode } from 'react'
 import { CodeBlock } from '@/components/content/CodeBlock'
+import { InlineCheck } from '@/components/lesson/QuizSection'
 import { Callout } from '@/components/content/Callout'
 import { ExerciseCard } from '@/components/content/ExerciseCard'
 import { TerminalBlock } from '@/components/content/TerminalBlock'
@@ -37,15 +38,10 @@ function Heading({
   const slug = slugify(text)
   const Tag = `h${level}` as 'h2' | 'h3'
   return (
-    <Tag id={slug} className="group relative">
-      <a
-        href={`#${slug}`}
-        className="absolute -left-5 top-0 opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground"
-        aria-hidden="true"
-      >
-        #
+    <Tag id={slug} className={level === 2 ? 'font-[Georgia,serif] !font-normal !text-3xl' : undefined}>
+      <a href={`#${slug}`} className="!font-[inherit] !text-inherit no-underline hover:underline">
+        {children}
       </a>
-      {children}
     </Tag>
   )
 }
@@ -58,6 +54,7 @@ export function useMDXComponents(components: MDXComponents): MDXComponents {
     h2: (props: any) => <Heading level={2} {...props} />,
     h3: (props: any) => <Heading level={3} {...props} />,
     // Named components available in all .mdx files:
+    InlineCheck,
     Callout,
     ExerciseCard,
     TerminalBlock,

@@ -71,6 +71,8 @@ The different inode numbers (e.g., `net:[4026532346]` vs `net:[4026531992]`) pro
 In the Networking module you learned about network interfaces — each device has its own interfaces and routing table. Each container gets its own NET namespace with its own virtual ethernet interface (typically named `eth0` inside the container). Docker creates a `veth` pair — one end inside the container namespace, one end attached to the `docker0` bridge on the host. When you run `ip link show` on the host after starting a container, you will see `docker0` and a `veth...` interface. That IS the container's network plumbing.
 </Callout>
 
+<InlineCheck id="container-q3" />
+
 ### Control Groups (cgroups): Resource Limits
 
 Namespaces provide isolation — but an isolated process could still consume all available CPU or memory, starving other processes. **Control Groups (cgroups)** are the kernel mechanism that limits, accounts for, and isolates resource usage of process groups.
@@ -114,6 +116,8 @@ Each file is a text file you can read (and, as root, write). Docker writes to th
 Older systems use cgroup v1, which has a different hierarchy (separate directories per subsystem under `/sys/fs/cgroup/memory/`, `/sys/fs/cgroup/cpu/`, etc.). Modern Linux distributions (Ubuntu 22.04+, Fedora 31+) use cgroup v2, which unifies all resource controllers under a single hierarchy. Docker 20.10+ supports both. The concepts are identical — only the file paths differ.
 </Callout>
 
+<InlineCheck id="container-q5" />
+
 ### Union/Overlay Filesystem: Image Layers
 
 The third kernel feature containers rely on is the **overlay filesystem** (overlayfs). This is what makes Docker image layers possible.
@@ -148,6 +152,8 @@ Overlay FS Structure
 
 When a container is deleted, its upper (writable) layer is discarded. The lower layers remain — they are the image, and they are shared by every container based on that image.
 
+<InlineCheck id="container-q7" />
+
 ### Putting It Together: What `docker run` Actually Does
 
 When you run `docker run -d ubuntu:22.04 sleep infinity`, here is the sequence:
@@ -179,6 +185,8 @@ docker run sequence
 ```
 
 The container process is a regular Linux process. It has a PID on the host. It is visible in `ps` output from the host. The only difference from a non-containerized process is: it sees isolated namespaces, it is subject to cgroup limits, and its root filesystem is an overlay mount.
+
+<InlineCheck id="container-q1" />
 
 ## Hands-On Exercise
 
@@ -298,6 +306,8 @@ The container process is a regular Linux process. It has a PID on the host. It i
     ]}
   />
 </ExerciseCard>
+
+<InlineCheck id="container-q4" />
 
 ## Quick Reference
 

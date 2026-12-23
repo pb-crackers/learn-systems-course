@@ -34,6 +34,8 @@ The capstone integrates all eight modules into a complete system:
 - **Monitoring:** Prometheus scraping app metrics, Grafana dashboards, Alertmanager routing (from Module 8)
 - **The Challenge:** An intentional failure hidden in the application that you must diagnose using your monitoring stack
 
+<InlineCheck id="advcap-q1" />
+
 ### Architecture
 
 ```
@@ -63,6 +65,8 @@ All four services run in a single Docker Compose network called `capstone`. Prom
 the app's `/metrics` endpoint every 15 seconds. Alert rules evaluate on the same interval.
 When an alert fires, Alertmanager routes it to a webhook receiver on the app itself — creating
 a visible notification loop without requiring Slack or PagerDuty credentials.
+
+<InlineCheck id="advcap-q8" />
 
 ## The Capstone Brief
 
@@ -207,6 +211,8 @@ a visible notification loop without requiring Slack or PagerDuty credentials.
   />
 </ExerciseCard>
 
+<InlineCheck id="advcap-q7" />
+
 ## Skills Integrated
 
 <Callout type="deep-dive" title="Eight Modules in One Project">
@@ -224,6 +230,8 @@ Count the modules you are applying in this capstone:
 This is what real-world DevOps looks like. Not one tool, not one module — the whole stack working together.
 </Callout>
 
+<InlineCheck id="advcap-q5" />
+
 ## Quick Reference
 
 <QuickReference title="Capstone Module-to-Skill Map">
@@ -239,6 +247,7 @@ This is what real-world DevOps looks like. Not one tool, not one module — the 
   | 08 — Monitoring | Prometheus, Grafana, Alertmanager, postmortem | The entire capstone monitoring stack |
 </QuickReference>
 
+<InlineCheck id="advcap-q4" />
 <Callout type="tip" title="Congratulations on Completing Learn Systems">
 You have built the entire stack from bare Linux concepts to production monitoring. Every tool
 you used — Docker, Prometheus, Grafana, OpenTofu, GitHub Actions — is the same toolchain used

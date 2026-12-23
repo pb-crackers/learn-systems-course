@@ -45,6 +45,8 @@ sda      8:0    0   20G  0 disk
 sdb      8:16   0  100G  0 disk    ← unpartitioned second disk
 ```
 
+<InlineCheck id="disk-q1" />
+
 ### Partitions: Dividing a Disk
 
 A **partition** is a logically isolated region of a disk, defined by a start sector and end sector in the partition table. The partition table lives in the first sector(s) of the disk.
@@ -70,6 +72,8 @@ fdisk /dev/sdb       # open interactive partition editor
 # q  — quit WITHOUT writing
 ```
 
+<InlineCheck id="disk-q7" />
+
 ### Filesystems: Structure on a Partition
 
 A raw partition is just a sequence of blocks — no directories, no files, no names. A **filesystem** provides the structure: a way to organize blocks into files and directories, track free space, store metadata (permissions, timestamps, ownership).
@@ -83,6 +87,8 @@ mkfs.vfat /dev/sdb1        # create FAT32 (for USB drives, cross-platform)
 ```
 
 **ext4** is the standard Linux filesystem (Ubuntu default). **XFS** is used for large-scale deployments (databases, large files). Once created, the filesystem type is recorded in the partition and can be detected automatically.
+
+<InlineCheck id="disk-q4" />
 
 ### The Mount Operation
 
@@ -141,6 +147,8 @@ Test procedure:
 Also use the `nofail` option for non-critical mounts (external drives, secondary data volumes). With `nofail`, if the device is absent at boot (disconnected drive, unattached cloud volume), the system boots normally instead of entering emergency mode.
 </Callout>
 
+<InlineCheck id="disk-q6" />
+
 ### df vs du: Two Views of Storage Usage
 
 These tools answer fundamentally different questions:
@@ -183,6 +191,8 @@ LVM allows:
 - **Spanning**: one logical volume can span multiple physical disks
 
 Full LVM administration (vgcreate, lvcreate, lvextend, pvmove) is a topic for advanced system administration. The key concept to understand now: when you see `/dev/mapper/ubuntu--vg-ubuntu--lv` as a root device, you are on an LVM system — the `vg-data` volume group contains `lv-ubuntu` which is the actual logical volume your filesystem lives on.
+
+<InlineCheck id="disk-q8" />
 
 ## Hands-On Exercise
 

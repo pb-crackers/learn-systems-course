@@ -47,6 +47,8 @@ A metric can tell you: "There were 2,400 requests in the last minute, and 48 of 
 
 **Tool:** Prometheus (covered in the next lesson).
 
+<InlineCheck id="obs-q2" />
+
 ### Pillar 2: Logs
 
 **Logs are timestamped text records of discrete events.** A log line says something happened: "2026-03-15T14:23:01Z ERROR Query timeout after 3002ms on /api/orders."
@@ -63,6 +65,8 @@ The analogy: a flight recorder's black box. Every event is captured in full deta
 A log can tell you: "The query that timed out was `SELECT * FROM orders WHERE user_id = 12345 ORDER BY created_at` — it ran for 3 seconds and exceeded the 2-second timeout." Now you know not just that something failed, but exactly what failed and what the application was doing.
 
 **Tool:** Loki, ELK stack (covered in Lesson 4).
+
+<InlineCheck id="obs-q8" />
 
 ### Pillar 3: Traces
 
@@ -96,6 +100,8 @@ Prometheus extends this to application-level metrics: how many HTTP requests per
 The two levels complement each other. If Prometheus shows high request latency AND `vmstat` shows high `%wa`, you know the application is slow because the disk is slow. If Prometheus shows high latency but `top` shows idle CPU and low I/O wait, the bottleneck is elsewhere — a downstream service, a slow query, a network hop.
 </Callout>
 
+<InlineCheck id="obs-q5" />
+
 ### When to Use Which Pillar
 
 The three pillars are not competing alternatives — they are a debugging sequence:
@@ -114,6 +120,8 @@ The three pillars are not competing alternatives — they are a debugging sequen
 ```
 
 Metrics are the cheapest data type to collect and store — they are just numbers. Alert on metrics. Logs are expensive at scale because they are text — do not query logs unless metrics pointed you there. Traces are the most expensive to collect because they require instrumentation across every service — use them to diagnose latency problems in distributed systems.
+
+<InlineCheck id="obs-q6" />
 
 ## Hands-On Exercise
 
@@ -227,6 +235,8 @@ Metrics are the cheapest data type to collect and store — they are just number
     }
   ]}
 />
+
+<InlineCheck id="obs-q1" />
 
 export const quiz = [
   {

@@ -45,6 +45,8 @@ aws iam add-user-to-group --user-name alice --group-name Developers
 | Group (GID) | IAM Group | Google Group | Azure AD Group |
 | `/etc/passwd` | IAM User database | Cloud Identity | Azure Active Directory |
 
+<InlineCheck id="iam-q1" />
+
 ### IAM Policies = chmod / chown
 
 In the Linux permissions lesson, `chmod 640 config.txt` granted the owner read/write, the group read-only, and others nothing — for a specific file. An IAM policy does the same thing for cloud resources: it defines who (principal) can do what (action) on which resource.
@@ -95,6 +97,8 @@ IAM policies are documents — JSON files that describe permissions. You attach 
 <Callout type="warning" title="The Most Common Cloud Security Mistake">
 Granting `*` (all permissions on all resources) to get something working quickly and never tightening it. You learned not to run everything as root on Linux — the same principle applies in the cloud. A web server should not have permission to delete databases. An application that reads from S3 should not have permission to create EC2 instances. Start with no access and add only what is needed. This is least privilege.
 </Callout>
+
+<InlineCheck id="iam-q2" />
 
 ### IAM Roles = sudo
 
@@ -161,6 +165,8 @@ On Linux, `/etc/sudoers` controls who can sudo. In AWS, a Trust Policy on a role
 ```
 </Callout>
 
+<InlineCheck id="iam-q3" />
+
 ### Least Privilege in Practice
 
 Least privilege means granting the minimum permissions required for a task — nothing more. You applied this on Linux: you did not add your deploy user to the `sudo` group (all permissions), you created a sudoers drop-in file granting exactly `NOPASSWD: /bin/systemctl restart myapp`.
@@ -182,6 +188,8 @@ The same discipline applies in the cloud:
 | `sudo` | IAM Role Assumption (STS AssumeRole) |
 | `/etc/sudoers` | IAM Trust Policy |
 | `!` prefix in `/etc/shadow` (locked account) | IAM user with no policies attached (no permissions) |
+
+<InlineCheck id="iam-q6" />
 
 ## Hands-On Exercise
 
@@ -288,6 +296,8 @@ The same discipline applies in the cloud:
     }
   ]}
 />
+
+<InlineCheck id="iam-q8" />
 
 export const quiz = [
   {

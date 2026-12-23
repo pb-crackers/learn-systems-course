@@ -66,6 +66,8 @@ Outgoing packet
 
 For most service-hardening scenarios, you work with the **INPUT** chain — controlling what traffic can reach your machine — and the **OUTPUT** chain for what your machine can send. FORWARD is used on routers.
 
+<InlineCheck id="fw-q6" />
+
 ### iptables Rules
 
 Each iptables rule has four parts: the **table**, the **chain**, **match criteria**, and a **target**.
@@ -131,6 +133,8 @@ iptables -A INPUT -s 10.0.0.0/24 -j DROP
 # because the subnet rule matches first
 ```
 
+<InlineCheck id="fw-q4" />
+
 ### iptables Tables
 
 iptables has multiple **tables** for different purposes. The default table (used when you omit `-t`) is the **filter** table:
@@ -185,6 +189,8 @@ ufw reset
 `ufw` is what you'll use day-to-day on Ubuntu servers — it has a clean syntax, tracks rules persistently across reboots, and handles edge cases correctly. `iptables` is what you need to understand when debugging why ufw rules aren't working as expected, or when working on systems that don't have ufw installed. When a ufw rule doesn't seem to be working, run `iptables -L -n -v` to see exactly what rules are in place and which ones are matching traffic.
 </Callout>
 
+<InlineCheck id="fw-q5" />
+
 ### Security Groups (Cloud Context)
 
 In AWS, GCP, and Azure, **security groups** are the cloud-native equivalent of iptables rules. They are stateful firewall rules attached to network interfaces (or VMs directly).
@@ -196,6 +202,8 @@ In AWS, GCP, and Azure, **security groups** are the cloud-native equivalent of i
 <Callout type="tip" title="Security Groups Are Stateful iptables">
 When you see "Security Group" in AWS, think "stateful iptables rules attached to a network interface." The mental model is the same: you define which source IPs, protocols, and ports are allowed. The main differences are that cloud security groups are always stateful (no need for ESTABLISHED rules), are applied outside the OS (can't be bypassed by a compromised process inside the VM), and are managed through the cloud API rather than iptables commands.
 </Callout>
+
+<InlineCheck id="fw-q7" />
 
 ## Hands-On Exercise
 

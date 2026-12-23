@@ -1,219 +1,112 @@
-import { quizReducer, type QuizMachineState, type QuizAction } from '../Quiz'
+import { useState } from 'react'
+import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { vi } from 'vitest'
+import { ExitCheck, InlineCheck, QuizSection } from '../QuizSection'
+import { fresh, type Study, type UpdateStudy } from '@/types/study'
 import type { QuizQuestion } from '@/types/quiz'
 
-const FIXTURE_QUESTIONS: QuizQuestion[] = [
-  {
-    id: 'q1',
-    question: 'What does ls do?',
-    options: ['List files', 'Remove files', 'Copy files', 'Move files'],
-    correctIndex: 0,
-    explanation: 'ls lists directory contents.',
-  },
-  {
-    id: 'q2',
-    question: 'What does cd do?',
-    options: ['Copy dir', 'Change dir', 'Create dir', 'Delete dir'],
-    correctIndex: 1,
-    explanation: 'cd changes the working directory.',
-  },
-  {
-    id: 'q3',
-    question: 'What does pwd do?',
-    options: ['Print users', 'Print date', 'Print working directory', 'Print disk'],
-    correctIndex: 2,
-    explanation: 'pwd prints the current working directory.',
-  },
-]
+vi.mock('@/hooks/useProgress', () => ({ useProgress: () => progress }))
 
-describe('quizReducer', () => {
-  const idle: QuizMachineState = { phase: 'idle' }
-
-  it('START from idle transitions to active with attempts=1', () => {
-    const result = quizReducer(idle, { type: 'START' })
-    expect(result).toEqual({ phase: 'active', currentIndex: 0, attempts: 1 })
-  })
-
-  it('START from failed increments attempts', () => {
-    const failed: QuizMachineState = { phase: 'failed', attempts: 2 }
-    const result = quizReducer(failed, { type: 'START' })
-    expect(result).toEqual({ phase: 'active', currentIndex: 0, attempts: 3 })
-  })
-
-  it('SELECT_ANSWER correct on non-last question transitions to answering', () => {
-    const active: QuizMachineState = { phase: 'active', currentIndex: 0, attempts: 1 }
-    const result = quizReducer(active, {
-      type: 'SELECT_ANSWER',
-      selectedIndex: 0,
-      correctIndex: 0,
-      isLast: false,
-    })
-    expect(result).toEqual({
-      phase: 'answering',
-      currentIndex: 0,
-      attempts: 1,
-      selectedIndex: 0,
-      isCorrect: true,
-      isLast: false,
-    })
-  })
-
-  it('SELECT_ANSWER correct on last question sets isLast=true', () => {
-    const active: QuizMachineState = { phase: 'active', currentIndex: 2, attempts: 1 }
-    const result = quizReducer(active, {
-      type: 'SELECT_ANSWER',
-      selectedIndex: 1,
-      correctIndex: 1,
-      isLast: true,
-    })
-    expect(result).toEqual({
-      phase: 'answering',
-      currentIndex: 2,
-      attempts: 1,
-      selectedIndex: 1,
-      isCorrect: true,
-      isLast: true,
-    })
-  })
-
-  it('SELECT_ANSWER incorrect transitions to failed', () => {
-    const active: QuizMachineState = { phase: 'active', currentIndex: 0, attempts: 1 }
-    const result = quizReducer(active, {
-      type: 'SELECT_ANSWER',
-      selectedIndex: 2,
-      correctIndex: 0,
-      isLast: false,
-    })
-    expect(result).toEqual({ phase: 'failed', attempts: 1 })
-  })
-
-  it('NEXT_QUESTION advances currentIndex', () => {
-    const answering: QuizMachineState = {
-      phase: 'answering',
-      currentIndex: 0,
-      attempts: 1,
-      selectedIndex: 0,
-      isCorrect: true,
-      isLast: false,
-    }
-    const result = quizReducer(answering, { type: 'NEXT_QUESTION' })
-    expect(result).toEqual({ phase: 'active', currentIndex: 1, attempts: 1 })
-  })
-
-  it('NEXT_QUESTION on isLast transitions to passed', () => {
-    const answering: QuizMachineState = {
-      phase: 'answering',
-      currentIndex: 2,
-      attempts: 2,
-      selectedIndex: 2,
-      isCorrect: true,
-      isLast: true,
-    }
-    const result = quizReducer(answering, { type: 'NEXT_QUESTION' })
-    expect(result).toEqual({ phase: 'passed', attempts: 2 })
-  })
-
-  it('ignores SELECT_ANSWER when not in active phase', () => {
-    const result = quizReducer(idle, {
-      type: 'SELECT_ANSWER',
-      selectedIndex: 0,
-      correctIndex: 0,
-      isLast: false,
-    })
-    expect(result).toEqual(idle)
-  })
-})
-
-export { FIXTURE_QUESTIONS }
-
-// ---------------------------------------------------------------------------
-// Integration tests
-// ---------------------------------------------------------------------------
-
-import { render, screen } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
-import { Quiz } from '../Quiz'
-
-vi.mock('@/hooks/useProgress', () => ({
-  useProgress: () => ({
-    markQuizPassed: vi.fn(),
-    isQuizPassed: () => false,
-    isHydrated: true,
-    progress: { lessons: {}, version: 2 },
-  }),
+const lessonId = 'linux/shell'
+const questions = [
+  { id: 'ls', question: 'What does ls do?', correctIndex: 0, explanation: 'ls lists directory contents.' },
+  { id: 'cd', question: 'What does cd do?', correctIndex: 1, explanation: 'cd changes the working directory.' },
+  { id: 'pwd', question: 'What does pwd do?', correctIndex: 2, explanation: 'pwd prints the current working directory.' },
+  { id: 'rm-delayed', question: 'What does rm do?', correctIndex: 3, explanation: 'rm removes files.' },
+] satisfies Omit<QuizQuestion, 'options'>[]
+const quiz = questions.map<QuizQuestion>(q => ({
+  ...q,
+  options: ['List files', 'Change directory', 'Print directory', 'Remove files'],
 }))
 
-describe('Quiz component', () => {
-  it('renders Start Quiz button in idle state', () => {
-    render(<Quiz questions={FIXTURE_QUESTIONS} lessonId="test-lesson" />)
-    expect(screen.getByRole('button', { name: /start quiz/i })).toBeInTheDocument()
-  })
+let progress: {
+  study: Study
+  updateStudy: UpdateStudy
+  isHydrated: boolean
+  markQuizPassed: (id: string) => void
+}
 
-  it('renders first question after clicking Start Quiz', async () => {
-    const user = userEvent.setup()
-    render(<Quiz questions={FIXTURE_QUESTIONS} lessonId="test-lesson" />)
-    await user.click(screen.getByRole('button', { name: /start quiz/i }))
-    expect(screen.getByText(FIXTURE_QUESTIONS[0].question)).toBeInTheDocument()
-  })
+function Lesson({ snapshot }: { snapshot: Study }) {
+  const [study, updateStudy] = useState(snapshot)
+  progress = {
+    study, updateStudy, isHydrated: true,
+    markQuizPassed: id => updateStudy(prev => ({
+      ...prev,
+      lessons: { ...prev.lessons, [id]: { completed: false, exercisesCompleted: [], quizPassed: true } },
+    })),
+  }
+  return (
+    <article>
+      <QuizSection questions={quiz} lessonId={lessonId}>
+        <InlineCheck id="ls" />
+        <ExitCheck />
+      </QuizSection>
+    </article>
+  )
+}
 
-  it('shows Incorrect banner on wrong answer', async () => {
-    const user = userEvent.setup()
-    render(<Quiz questions={FIXTURE_QUESTIONS} lessonId="test-lesson" />)
-    await user.click(screen.getByRole('button', { name: /start quiz/i }))
-    // Click wrong option (index 1 = 'Remove files', correctIndex is 0)
-    await user.click(screen.getByRole('button', { name: /b\. remove files/i }))
-    expect(screen.getByText(/incorrect/i)).toBeInTheDocument()
-  })
+const exit = () => within(screen.getByRole('region', { name: 'Exit check' }))
+const inline = () => within(screen.getByRole('region', { name: 'Quick check' }))
 
-  it('shows explanation on correct answer', async () => {
-    const user = userEvent.setup()
-    render(<Quiz questions={FIXTURE_QUESTIONS} lessonId="test-lesson" />)
-    await user.click(screen.getByRole('button', { name: /start quiz/i }))
-    // Click correct option (index 0 = 'List files', correctIndex is 0)
-    await user.click(screen.getByRole('button', { name: /a\. list files/i }))
-    expect(screen.getByText(FIXTURE_QUESTIONS[0].explanation)).toBeInTheDocument()
-  })
+it('keeps a miss and its correction without losing a previous answer across reloads', async () => {
+  const user = userEvent.setup()
+  const page = render(<Lesson snapshot={fresh} />)
+  expect(exit().getByText('Question 1 of 2')).toBeVisible()
+  await user.click(exit().getByLabelText('Change directory'))
+  expect(progress.study.attempts).toEqual({})
+  await user.click(exit().getByText('Check answer'))
+  expect(exit().getByText('cd changes the working directory.')).toBeVisible()
+  const section = screen.getByRole('region', { name: 'Exit check' })
+  section.scrollIntoView = vi.fn()
+  await user.click(exit().getByRole('button', { name: 'Next question' }))
+  expect(exit().getByText('What does pwd do?')).toBeVisible()
+  expect(exit().getByText('Check answer')).toBeDisabled()
+  page.unmount()
 
-  it('shows Next Question button on correct answer', async () => {
-    const user = userEvent.setup()
-    render(<Quiz questions={FIXTURE_QUESTIONS} lessonId="test-lesson" />)
-    await user.click(screen.getByRole('button', { name: /start quiz/i }))
-    await user.click(screen.getByRole('button', { name: /a\. list files/i }))
-    expect(screen.getByRole('button', { name: /next question/i })).toBeInTheDocument()
-  })
+  const resumed = render(<Lesson snapshot={progress.study} />)
+  expect(exit().getByText('What does pwd do?')).toBeVisible()
+  await user.click(exit().getByLabelText('Change directory'))
+  await user.click(exit().getByText('Check answer'))
+  expect(exit().getByText('pwd prints the current working directory.')).toBeVisible()
+  expect(progress.study.lessons[lessonId]?.quizPassed).toBeFalsy()
+  resumed.unmount()
 
-  it('shows pass screen after answering all correctly', async () => {
-    const user = userEvent.setup()
-    render(<Quiz questions={FIXTURE_QUESTIONS} lessonId="test-lesson" />)
-    await user.click(screen.getByRole('button', { name: /start quiz/i }))
-    // Q1: correctIndex=0 → 'List files'
-    await user.click(screen.getByRole('button', { name: /a\. list files/i }))
-    await user.click(screen.getByRole('button', { name: /next question/i }))
-    // Q2: correctIndex=1 → 'Change dir'
-    await user.click(screen.getByRole('button', { name: /b\. change dir/i }))
-    await user.click(screen.getByRole('button', { name: /next question/i }))
-    // Q3: correctIndex=2 → 'Print working directory'
-    await user.click(screen.getByRole('button', { name: /c\. print working directory/i }))
-    await user.click(screen.getByRole('button', { name: /finish quiz/i }))
-    expect(screen.getByText(/quiz complete/i)).toBeInTheDocument()
-  })
+  const retry = render(<Lesson snapshot={progress.study} />)
+  await user.click(exit().getByText('Try again'))
+  await user.click(exit().getByLabelText('Print directory'))
+  await user.click(exit().getByText('Check answer'))
+  expect(Object.values(progress.study.attempts).map(a => [a.questionId, a.correct])).toEqual([
+    ['cd', true], ['pwd', false], ['pwd', true],
+  ])
+  expect(progress.study.cursor?.section).toBe('exit-check')
+  retry.unmount()
 
-  it('shows Continue to Next Lesson button on pass', async () => {
-    const user = userEvent.setup()
-    render(<Quiz questions={FIXTURE_QUESTIONS} lessonId="test-lesson" />)
-    await user.click(screen.getByRole('button', { name: /start quiz/i }))
-    await user.click(screen.getByRole('button', { name: /a\. list files/i }))
-    await user.click(screen.getByRole('button', { name: /next question/i }))
-    await user.click(screen.getByRole('button', { name: /b\. change dir/i }))
-    await user.click(screen.getByRole('button', { name: /next question/i }))
-    await user.click(screen.getByRole('button', { name: /c\. print working directory/i }))
-    await user.click(screen.getByRole('button', { name: /finish quiz/i }))
-    expect(screen.getByRole('button', { name: /continue to next lesson/i })).toBeInTheDocument()
-  })
+  render(<Lesson snapshot={progress.study} />)
+  expect(exit().getByText(/All 2 answers correct/)).toBeVisible()
+  expect(exit().queryByRole('radio')).not.toBeInTheDocument()
+})
 
-  it('displays attempt count', async () => {
-    const user = userEvent.setup()
-    render(<Quiz questions={FIXTURE_QUESTIONS} lessonId="test-lesson" />)
-    await user.click(screen.getByRole('button', { name: /start quiz/i }))
-    expect(screen.getByText(/attempt 1/i)).toBeInTheDocument()
-  })
+it('does not reopen a corrected question when a stale device submits a later miss', () => {
+  render(<Lesson snapshot={{ ...fresh, attempts: {
+    correction: { lessonId, kind: 'exit', questionId: 'cd', correct: true, at: 1, choice: 1 },
+    stale: { lessonId, kind: 'exit', questionId: 'cd', correct: false, at: 2, choice: 0 },
+  } }} />)
+  expect(exit().getByText('What does pwd do?')).toBeVisible()
+})
+
+it('keeps inline feedback separate from exit checks, practice and other lessons', async () => {
+  const user = userEvent.setup()
+  const page = render(<Lesson snapshot={{ ...fresh, attempts: {
+    review: { lessonId, kind: 'review', questionId: 'cd', correct: true, at: 1, choice: 1 },
+    elsewhere: { lessonId: 'other', kind: 'inline', questionId: 'ls', correct: true, at: 2, choice: 0 },
+  } }} />)
+  await user.click(inline().getByLabelText('Remove files'))
+  await user.click(inline().getByText('Check answer'))
+  page.unmount()
+  render(<Lesson snapshot={progress.study} />)
+  expect(inline().getByText(/Not quite/)).toBeVisible()
+  expect(inline().getByText('ls lists directory contents.')).toBeVisible()
+  expect(exit().getByText('What does cd do?')).toBeVisible()
+  expect(progress.study.cursor?.section).toBe('check-ls')
 })

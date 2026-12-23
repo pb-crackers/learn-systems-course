@@ -47,6 +47,8 @@ volumes:
 
 The limitation is the host itself. If the machine dies, so do your containers, your database volume, and your users' requests. Cloud compute lets you run these same containers across multiple independent machines so a single hardware failure does not take you down.
 
+<InlineCheck id="cloud-q1" />
+
 ### Service Models: IaaS, PaaS, and SaaS
 
 Every cloud offering fits into one of three abstraction levels. The higher the abstraction, the less you manage — and the less control you have.
@@ -66,6 +68,8 @@ Every cloud offering fits into one of three abstraction levels. The higher the a
 <Callout type="deep-dive" title="You Already Know IaC from the Previous Module">
 Cloud providers are just very large providers for OpenTofu. Instead of `provider "docker" {}` you write `provider "aws" {}` or `provider "google" {}`, and resources map to cloud services instead of local containers. The plan/apply cycle, state management, and drift detection all work identically. When you see a cloud architecture in HCL, you will already understand the structure — only the resource names are new.
 </Callout>
+
+<InlineCheck id="cloud-q2" />
 
 ### Regions and Availability Zones
 
@@ -90,6 +94,8 @@ Region: us-east-1 (Northern Virginia, AWS)
 
 **Why multi-AZ matters:** If your API runs in a single AZ and that AZ has a hardware failure, your app goes down. If your API runs across two AZs with a load balancer distributing traffic, one AZ failing means the load balancer routes all traffic to the healthy AZ — no downtime for users.
 
+<InlineCheck id="cloud-q5" />
+
 ### The Three Major Providers
 
 This course is provider-agnostic. Cloud concepts are identical across providers — only service names differ. When you understand VPCs, you understand VPCs on AWS, GCP, and Azure. The mapping table in each lesson shows you the name each provider uses.
@@ -99,6 +105,8 @@ This course is provider-agnostic. Cloud concepts are identical across providers 
 | **AWS** (Amazon Web Services) | 2006 | Largest market share | Widest service breadth, oldest ecosystem |
 | **GCP** (Google Cloud Platform) | 2011 | Strong in data/ML | Google's network infrastructure |
 | **Azure** (Microsoft Azure) | 2010 | Enterprise adoption | Active Directory integration, hybrid cloud |
+
+<InlineCheck id="cloud-q6" />
 
 ## Hands-On Exercise
 

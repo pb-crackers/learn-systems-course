@@ -59,17 +59,3 @@ export const DIFFICULTY_MODE_DEFAULT: Record<Difficulty, ExerciseMode> = {
  */
 export const FOUNDATION_SAFETY_NET = true
 
-// --- Preference types ---
-
-export const PREFERENCES_STORAGE_KEY = 'learn-systems-preferences'
-
-export interface PreferencesState {
-  /** Learner's preferred exercise mode. null = use difficulty default. */
-  preferredMode: ExerciseMode | null
-  version: number
-}
-
-export const INITIAL_PREFERENCES: PreferencesState = {
-  preferredMode: null,
-  version: 1,
-}

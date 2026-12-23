@@ -47,6 +47,8 @@ This is the most important architectural division in Unix-like systems.
 A segmentation fault occurs when a program in user space tries to access a memory address it doesn't have permission to access. The CPU raises a hardware exception, the kernel catches it and sends `SIGSEGV` to the process, the process terminates. This is the protection model working correctly — preventing one bad program from corrupting system memory.
 </Callout>
 
+<InlineCheck id="os-q2" />
+
 ### System Calls: Crossing the Boundary
 
 User-space code cannot directly access hardware. To do anything useful — read a file, send a network packet, create a new process — it must ask the kernel. This request is a **system call**.
@@ -95,6 +97,8 @@ The syscall table for x86-64 Linux has ~350 entries, documented in `man 2 <sysca
 `strace` works by attaching to a process via `ptrace()` and intercepting every system call. This causes a context switch overhead on every syscall, which can slow a process by 10-100x. Never attach strace to a production service without understanding this impact. Use it in staging, or briefly on a single process instance in production if you absolutely must.
 </Callout>
 
+<InlineCheck id="os-q3" />
+
 ### The Linux Boot Process
 
 Understanding the boot sequence tells you where things can go wrong and where to look for problems:
@@ -108,6 +112,8 @@ Understanding the boot sequence tells you where things can go wrong and where to
 <Callout type="tip" title="PID 1 in Containers">
 In a Docker container, the first process started (from `CMD` or `ENTRYPOINT`) becomes PID 1. This matters because PID 1 is responsible for reaping zombie processes. If your container's entrypoint is a shell script and it doesn't handle SIGTERM correctly, your container may take 30 seconds to stop (the Docker timeout before SIGKILL). This is why `tini` or proper signal handling matters in containers.
 </Callout>
+
+<InlineCheck id="os-q4" />
 
 ### /proc and /sys: Windows Into the Kernel
 
@@ -149,6 +155,8 @@ The `/proc` filesystem is a **virtual filesystem** — it has no data on disk. T
     { type: 'output', content: '  0.00    0.000000           0         9           openat' },
   ]}
 />
+
+<InlineCheck id="os-q6" />
 
 ## Hands-On Exercise
 

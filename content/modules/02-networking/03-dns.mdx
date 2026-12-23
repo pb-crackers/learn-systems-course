@@ -25,6 +25,8 @@ This lesson explains how domain names map to IP addresses: the resolution chain 
 
 Without DNS, you would need to memorize IP addresses for every service you connect to, and every address change would break every client. DNS decouples names from addresses, allowing IPs to change without updating clients.
 
+<InlineCheck id="dns-q8" />
+
 ### The Resolution Chain
 
 DNS resolution is not a single lookup — it is a chain of queries that traverses the DNS hierarchy from root to authoritative nameserver:
@@ -74,6 +76,8 @@ DNS Resolution for "app.example.com"
 
 The answer travels back through the recursive resolver to your OS, which caches it for the TTL duration. Your application never sees this chain — it just gets the IP address back from the OS `getaddrinfo()` syscall.
 
+<InlineCheck id="dns-q2" />
+
 ### DNS Record Types
 
 DNS zones contain different record types for different purposes:
@@ -94,6 +98,8 @@ DNS zones contain different record types for different purposes:
 **MX records** have a priority number. Lower numbers mean higher priority. If `mail.example.com` is down, mail is retried at the next-highest priority MX.
 
 **PTR records** (reverse DNS) live in the special `in-addr.arpa` zone. The IP address is written backwards: `93.184.216.34` becomes `34.216.184.93.in-addr.arpa`. PTR records are used by mail servers to verify that a sending IP maps back to the expected hostname.
+
+<InlineCheck id="dns-q4" />
 
 ### DNS Caching
 
@@ -140,6 +146,8 @@ Standard DNS has no authentication — a resolver cannot verify that a response 
 
 DNSSEC is not universally deployed — many domains do not sign their zones, and many resolvers do not validate signatures. It also does not encrypt DNS traffic (that is what DNS over HTTPS/DNS over TLS does). DNSSEC is beyond the scope of these exercises but understanding the threat model (unauthenticated DNS responses) explains why it exists.
 </Callout>
+
+<InlineCheck id="dns-q3" />
 
 ## Hands-On Exercise
 
@@ -338,6 +346,8 @@ DNSSEC is not universally deployed — many domains do not sign their zones, and
   ]}
 />
 
+<InlineCheck id="dns-q5" />
+
 ## Quick Reference
 
 <QuickReference
@@ -379,6 +389,8 @@ DNSSEC is not universally deployed — many domains do not sign their zones, and
     }
   ]}
 />
+
+<InlineCheck id="dns-q9" />
 
 export const quiz = [
   {

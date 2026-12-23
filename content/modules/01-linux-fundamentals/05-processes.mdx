@@ -61,6 +61,8 @@ The pipe is set up by the parent (bash) and inherited by both children. Neither 
 This also explains why shell variables are not inherited by child processes: exec() replaces the process image, so bash's internal state is gone. Only environment variables (`export VAR=val`) survive exec.
 </Callout>
 
+<InlineCheck id="proc-q1" />
+
 ### PID 1 and the Process Tree
 
 Every process except PID 1 has a parent. All processes form a tree rooted at PID 1.
@@ -120,6 +122,8 @@ A process in state `D` (uninterruptible sleep) cannot be killed. It is waiting f
 
 `ps aux | awk '$8 == "D"'` shows all processes in uninterruptible sleep. If you see many of these, investigate disk health with `dmesg | grep -i error` and I/O wait with `iostat -x 1`.
 </Callout>
+
+<InlineCheck id="proc-q3" />
 
 ### /proc/[pid]/: Per-Process Kernel Interface
 
@@ -184,6 +188,8 @@ fi
 This is far more reliable than `ps aux | grep <name>` which can match the grep process itself.
 </Callout>
 
+<InlineCheck id="proc-q4" />
+
 ### Process Monitoring Tools
 
 **`ps aux`** — snapshot of all processes at a point in time:
@@ -203,6 +209,8 @@ ps -p 1234 -o pid,ppid,stat,cmd  # specific PID, custom columns
 - Press `f` to configure displayed columns
 
 **`/proc/loadavg`** — the three load average numbers represent the average number of processes in the run queue (running or waiting to run) over the last 1, 5, and 15 minutes. A load average equal to your CPU core count means 100% utilization. Greater than core count means demand exceeds capacity.
+
+<InlineCheck id="proc-q7" />
 
 ### Background Processes and Job Control
 
@@ -226,6 +234,8 @@ nohup long-running-script.sh &
 # Remove a job from the shell's job table (won't get SIGHUP when shell exits)
 disown %1
 ```
+
+<InlineCheck id="proc-q8" />
 
 ## Hands-On Exercise
 

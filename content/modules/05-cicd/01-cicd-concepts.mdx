@@ -32,6 +32,8 @@ Without automation, software delivery has predictable failure modes:
 
 CI/CD solves this by making integration and deployment routine, automated, and small.
 
+<InlineCheck id="cicd-q6" />
+
 ### Continuous Integration (CI)
 
 **Continuous Integration** means every code push to the shared repository triggers an automated build and test run. The system validates the code immediately, before anyone else pulls it.
@@ -43,6 +45,8 @@ The key properties:
 
 CI catches integration bugs in minutes instead of days. When every developer integrates their changes multiple times per day against a known-good baseline, the scope of any conflict is tiny.
 
+<InlineCheck id="cicd-q1" />
+
 ### Continuous Delivery vs Continuous Deployment
 
 "CD" is used for two related but distinct practices:
@@ -52,6 +56,8 @@ CI catches integration bugs in minutes instead of days. When every developer int
 **Continuous Deployment:** Goes one step further. If the build and tests pass, the artifact is automatically deployed to production. No human approval step. This requires high confidence in the test suite.
 
 Most organizations practice Continuous Delivery. Continuous Deployment is common for SaaS products with strong test coverage and mature monitoring.
+
+<InlineCheck id="cicd-q2" />
 
 ### Pipeline Stages
 
@@ -93,6 +99,8 @@ A deployment step is essentially: stop the old service, pull the new artifact, s
 A pipeline is just an automated sysadmin.
 </Callout>
 
+<InlineCheck id="cicd-q4" />
+
 ### The Feedback Loop: Why Speed Matters
 
 The value of CI/CD is proportional to how fast the feedback loop is. A pipeline that takes 45 minutes to run is better than no pipeline, but not much. A pipeline that reports results in 3 minutes changes how developers work.
@@ -103,6 +111,8 @@ When feedback is fast:
 - Frequent small deployments become normal — the "scary deployment" problem disappears
 
 Pipeline speed is an engineering investment. Caching dependencies, running tests in parallel, and keeping build images small all exist to keep the feedback loop tight.
+
+<InlineCheck id="cicd-q7" />
 
 ## Hands-On Exercise
 

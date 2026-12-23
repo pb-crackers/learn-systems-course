@@ -1,11 +1,14 @@
+import Link from 'next/link'
+import { ArrowRight } from 'lucide-react'
 import type { LessonFrontmatter } from '@/types/content'
 import type { QuizQuestion } from '@/types/quiz'
+import { LessonNote } from '@/components/content/LessonNote'
 import { ScrollProgressBar } from './ScrollProgressBar'
 import { TableOfContents } from './TableOfContents'
 import { PrerequisiteBanner } from './PrerequisiteBanner'
 import { MarkCompleteButton } from './MarkCompleteButton'
 import { DifficultyToggle } from './DifficultyToggle'
-import { QuizSection } from './QuizSection'
+import { ExitCheck, QuizSection } from './QuizSection'
 
 interface LessonLayoutProps {
   frontmatter: LessonFrontmatter
@@ -16,76 +19,44 @@ interface LessonLayoutProps {
 
 export function LessonLayout({ frontmatter, children, quiz, nextLessonHref }: LessonLayoutProps) {
   const lessonId = `${frontmatter.moduleSlug}/${frontmatter.lessonSlug}`
+  const moduleHref = `/modules/${frontmatter.moduleSlug}`
 
   return (
-    <>
+    <div className="mx-auto flex max-w-5xl justify-center gap-12 px-4 py-7 sm:px-8 sm:py-12">
       <ScrollProgressBar />
-      <div className="flex gap-8 max-w-5xl mx-auto px-6 py-10">
-        {/* Main lesson content */}
-        <article className="flex-1 min-w-0">
-          {/* Breadcrumb */}
-          <div className="mb-6 text-sm text-muted-foreground">
-            <span>{frontmatter.module}</span>
-            <span className="mx-2">›</span>
-            <span className="text-foreground">{frontmatter.title}</span>
+      <article className="min-w-0 max-w-[68ch] flex-1 text-[1.125rem] [overflow-wrap:anywhere]">
+        <header id="lesson" className="mb-8 scroll-mt-24 border-b border-border pb-7">
+          <nav aria-label="Breadcrumb" className="mb-6 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+            <Link href="/course" className="hover:underline">Course</Link>
+            <span aria-hidden="true">/</span>
+            <Link href={moduleHref} className="hover:underline">{frontmatter.module}</Link>
+          </nav>
+          <h1 className="text-balance font-[Georgia,serif] text-4xl leading-[1.1] tracking-tight sm:text-5xl">{frontmatter.title}</h1>
+          <p className="mt-4 text-pretty leading-relaxed text-muted-foreground">{frontmatter.description}</p>
+          <div className="mt-5 flex flex-wrap items-center gap-4 text-sm">
+            <span className="font-mono text-muted-foreground">Lesson {frontmatter.order} · {frontmatter.difficulty}</span>
+            {frontmatter.difficulty === 'Challenge' && <DifficultyToggle />}
           </div>
-
-          {/* Lesson header */}
-          <div className="mb-10 space-y-4 border-b border-border pb-6">
-            <h1 className="text-4xl font-bold tracking-tight leading-tight">{frontmatter.title}</h1>
-            <p className="text-muted-foreground text-lg">{frontmatter.description}</p>
-            <div className="flex items-center gap-4 text-sm text-muted-foreground">
-              <span className="flex items-center gap-1.5">
-                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-muted-foreground"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></svg>
-                {frontmatter.estimatedMinutes} min read
-              </span>
-              <span>·</span>
-              <span
-                className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                  frontmatter.difficulty === 'Foundation'
-                    ? 'text-green-400 bg-green-400/10'
-                    : frontmatter.difficulty === 'Intermediate'
-                      ? 'text-amber-400 bg-amber-400/10'
-                      : 'text-red-400 bg-red-400/10'
-                }`}
-              >
-                {frontmatter.difficulty}
-              </span>
-            </div>
-            {frontmatter.difficulty === 'Challenge' && (
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-muted-foreground">Mode:</span>
-                <DifficultyToggle />
-              </div>
-            )}
-          </div>
-
-          {/* Prerequisites banner — shows warning if prerequisites not complete */}
-          <PrerequisiteBanner prerequisites={frontmatter.prerequisites} />
-
-          {/* MDX lesson content with prose styling */}
-          <div className="prose prose-invert max-w-none [&_pre]:my-0 prose-p:leading-7 prose-p:mb-5 prose-headings:scroll-mt-20">
+        </header>
+        <PrerequisiteBanner prerequisites={frontmatter.prerequisites} />
+        <QuizSection key={lessonId} lessonId={lessonId} questions={quiz ?? []}>
+          <div className="prose max-w-none text-[1.0625rem] leading-[1.75] text-foreground sm:text-lg dark:prose-invert prose-headings:scroll-mt-24 prose-headings:text-foreground prose-a:text-primary prose-strong:text-foreground prose-code:text-foreground prose-code:before:content-none prose-code:after:content-none [&_pre]:my-0 [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:overflow-x-auto [&_table]:[overflow-wrap:normal] [&_table]:text-sm [&_table_td]:min-w-32 [&_figure]:overflow-x-auto">
             {children}
           </div>
-
-          {/* Quiz section (quiz-enabled lessons) or mark complete button (non-quiz lessons) */}
-          {quiz && quiz.length > 0 && (
-            <QuizSection
-              questions={quiz}
-              lessonId={lessonId}
-              nextLessonHref={nextLessonHref ?? `/modules/${frontmatter.moduleSlug}`}
-            />
-          )}
-          {!quiz && <MarkCompleteButton lessonId={lessonId} />}
-        </article>
-
-        {/* Sticky sidebar: ToC on desktop */}
-        <aside className="hidden lg:block w-56 shrink-0">
-          <div className="sticky top-10">
-            <TableOfContents />
-          </div>
-        </aside>
-      </div>
-    </>
+          <LessonNote lessonId={lessonId} />
+          <MarkCompleteButton lessonId={lessonId} />
+          {!!quiz?.length && <ExitCheck />}
+        </QuizSection>
+        <footer className="mt-9 flex flex-wrap items-center justify-between gap-x-6 border-t border-border py-5 text-base">
+          <Link href="/practice" className="py-3 text-muted-foreground hover:underline">Practice</Link>
+          <Link href={nextLessonHref ?? moduleHref} className="inline-flex items-center gap-2 py-3 font-medium text-primary hover:underline">
+            {nextLessonHref && nextLessonHref !== moduleHref ? 'Next lesson' : 'Back to module'} <ArrowRight size={18} aria-hidden />
+          </Link>
+        </footer>
+      </article>
+      <aside className="hidden w-52 shrink-0 xl:block">
+        <TableOfContents key={lessonId} lessonId={lessonId} />
+      </aside>
+    </div>
   )
 }

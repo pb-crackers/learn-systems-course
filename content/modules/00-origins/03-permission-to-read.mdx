@@ -1,0 +1,151 @@
+---
+title: "What should a program be allowed to do?"
+description: "Give the evaluator a file-backed name, exchange a real reader for memory, and distinguish a dependency from permission."
+module: "Origins"
+moduleSlug: "00-origins"
+lessonSlug: "03-permission-to-read"
+order: 3
+difficulty: "Foundation"
+estimatedMinutes: 6
+prerequisites: ["00-origins/02-why-fourteen"]
+tags: ["Blood", "needs", "provide", "effects", "filesystem", "permissions", "TypeScript"]
+---
+
+import { ReaderBoundary } from '@/components/figures/Origins'
+import { LabSource } from '@/components/figures/LabSource'
+
+Your calculator is going into a report generator. Someone wants `size + 2` to mean “two more than the page size in our settings file.” **Does every formula now get to open any file on your computer?**
+
+## Follow one read
+
+The [parser](/modules/00-origins/02-why-fourteen) already knows how to build `Add(Name(size), Number(2))`. Keep it unchanged. When evaluation reaches `size`, the evaluator asks a lookup function for a number. That function can choose to consult a file. Reading is an **effect**: it observes something outside the calculation, something that could change even if the expression stays the same.
+
+Start with the memory reader. Before changing to **File denied**, predict whether the evaluator will add two to zero, add two to the last good value, or stop.
+
+<ReaderBoundary />
+
+Our lookup has no fallback. The reader throws, so the left child never supplies a number. A denied read, a file containing `0`, and a name the calculator doesn't recognize are three different events. Collapsing all three into zero makes the most serious mistakes look like successful reports.
+
+## Hand over a function, not a directory
+
+Here's the boundary in TypeScript. Read the type aloud: a reader accepts a path and returns text. This type doesn't promise that the call will succeed.
+
+```ts
+type ReadText = (path: string) => string
+
+function pageSize(read: ReadText): number {
+  const text = read('page_size.txt').trim()
+  const size = Number(text)
+  if (!/^[0-9]+$/.test(text) || !Number.isSafeInteger(size)) {
+    throw new RangeError('Expected a safe nonnegative integer')
+  }
+  return size
+}
+```
+
+The caller supplies the implementation. For a test, `pageSize(() => '50\n')` returns `50` without touching disk. For a local program, the caller could pass `path => readFileSync(path, 'utf8')` using Node's `node:fs` module. Notice what changed: the function that obtains text, not the rules for interpreting it.
+
+Why check the spelling as well as the number? `Number('')` is `0`. A blank settings file would quietly turn into a valid size. Our rule demands at least one decimal digit after trimming and a value small enough to represent as a safe integer.
+
+Now remove one step. You want an unknown name to fail *without even trying a read*. Which branch should ask for the file?
+
+<InlineCheck id="origins-access-lookup" />
+
+## Compare Blood's service boundary
+
+A language can make dependencies visible in a function declaration. Read the [Blood project's own example](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/README.md#L64-L80) at revision `0e9bfe3`. The two lines to find are the function signature and the block inside its test:
+
+```text
+fn page_size() -> u64 needs { std.sys.Fs }
+provide { std.sys.MemFs }
+```
+
+**What the authors say.** The example describes replacing a filesystem service in a test. The project [labels this version early pre-alpha](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/README.md#L12-L15). Read the pinned example rather than installing a moving toolchain.
+
+**What the example shows.** The function declares `std.sys.Fs` in `needs`. Its body requests `page_size.txt`. The test enters a `provide` block, writes the text `50` followed by a newline to an in-memory filesystem and asserts that `page_size()` returns `50`. Unlike our TypeScript function, the example uses fallbacks: a failed read yields empty text, and failed unsigned parsing yields `25`.
+
+**How to interpret it.** In our TypeScript call, you can point to the reader in the argument list. In the Blood example, look at the declared service and then outward to the providing block. Both give the test a place to substitute memory for a real file. The Blood example also makes a separate policy choice: the report can use a default. A default might be fine for pagination and disastrous for a payment amount.
+
+**What remains open.** What diagnostic would this particular compiler produce if a required service were missing? The successful test in the README doesn't answer that. Nor does it establish which native operations a provider can perform. Those are separate questions for compiler and runtime source or a controlled experiment.
+
+<InlineCheck id="origins-access-provider" />
+
+## Who can actually say no?
+
+Consider two paths through the same declaration. A memory provider can answer from a map, so there's no need to ask the kernel to open `page_size.txt`. A disk provider has to ask the operating system. On Linux the kernel can deny the open because the process lacks permission to search a directory on the path, even if the final file's own mode would allow reading. See [open(2), EACCES](https://man7.org/linux/man-pages/man2/open.2.html#ERRORS).
+
+A **declared dependency** tells you what the code asks for. A **provider** determines how to answer. **Enforcement** determines what an attempted operation can actually do. Installing a disk provider doesn't grant your process extra rights. Passing a narrow function doesn't revoke rights the rest of a Node process already has, either.
+
+Suppose you run formulas supplied by strangers. Our grammar has no JavaScript calls, and our lookup recognizes only `size`. That's a useful limit on what formulas can express. It is not a sandbox for arbitrary plugins. A plugin running ordinary Node code could import its own filesystem functions. An untrusted code runner needs an independently enforced boundary and resource limits; don't run such code as a test of this lesson.
+
+<ExerciseCard
+  title="Give one name a controlled reader"
+  difficulty="Foundation"
+  scenario="Part 3 of 3. Continue origins.mts in Node.js 24. The part 2 download includes the scanner, parser, evaluator and tests. No real files or permission changes are needed."
+  objective="Predict the result of size + 2 for readers returning 50, returning 0 and throwing Denied. Prove that an unknown name never calls the reader."
+  steps={[
+    { step: 1, description: "Append ReadText and pageSize from this lesson. Write run(source, read) to parse the source and pass a lookup to evaluate. Return pageSize(read) only for size; return undefined for any other name." },
+    { step: 2, description: "Pass a reader that records each requested path in an array and returns 50 followed by a newline. Assert that size + 2 is 52 and the only read was page_size.txt." },
+    { step: 3, description: "Repeat with text 0, malformed text 50px, and a reader that throws Error('Denied'). Assert the correct result or error for each. Use a reader that fails the test if called when evaluating tax." },
+    { step: 4, description: "Run the cumulative tests. Compare your results with your prediction. Then try size + size with the recording reader. Explain why two lookups could observe different values.", command: "node origins.mts" }
+  ]}
+>
+  <VerificationChecklist items={[
+    { id: "origins-access-values", label: "I compared the predicted 52 and 2 with actual results and checked the requested path." },
+    { id: "origins-access-errors", label: "Malformed text and a denied read produced distinct errors, not a numeric answer." },
+    { id: "origins-access-isolation", label: "An unknown name raised ReferenceError without a read, and the earlier scanner and parser tests still passed." }
+  ]} />
+</ExerciseCard>
+
+<LabSource part={3} />
+
+## Take it beyond files
+
+A booking service calls `now()` twice: once to price a ticket and again to print the receipt. Midnight falls between the calls. Would a clock provider alone ensure the same date on both documents? Sketch where you would sample the clock **once** and pass the resulting value onward.
+
+You've gone from reading a line to deciding what its interpreter can ask of the machine. To see the other side of that boundary, [look inside the computer](/modules/01-linux-fundamentals/01-how-computers-work).
+
+export const quiz = [
+  {
+    id: 'origins-access-lookup',
+    question: 'Only size should read settings. Which lookup keeps an unknown name from touching the reader?',
+    options: ['Read first and then check the name', 'Pass every name directly to read', 'Check for size before calling pageSize; otherwise return undefined', 'Read once and use zero for every unknown name'],
+    correctIndex: 2,
+    explanation: 'Decide whether a name is supported before invoking the effect. Discarding the result of a read cannot undo the read.'
+  },
+  {
+    id: 'origins-access-provider',
+    question: 'In the pinned Blood example, what makes the test read its in-memory file?',
+    options: ['The provide block selects MemFs for the service', 'The u64 return type prevents disk reads', 'The needs clause grants kernel access', 'The fallback value creates a file'],
+    correctIndex: 0,
+    explanation: 'The declaration names a required service. The block supplies its memory implementation, which the test seeds with text before calling the function.'
+  },
+  {
+    id: 'origins-access-denied',
+    question: 'A real reader is supplied, but a Linux process cannot search the parent directory of a readable file. Which outcome is possible?',
+    options: ['The reader automatically gains search rights', 'The OS can deny the open before any data arrives', 'The file must be returned as empty text', 'The function signature changes at runtime'],
+    correctIndex: 1,
+    explanation: 'Directory traversal has its own permission checks. Satisfying a programming-language dependency does not override the kernel.'
+  },
+  {
+    id: 'origins-access-default',
+    question: 'A settings file contains only spaces. Compare the pinned Blood page_size example with our strict TypeScript pageSize.',
+    options: ['Both return 0', 'Both return 25', 'Blood rejects the file and TypeScript returns 0', 'Blood falls back to 25 and TypeScript reports invalid input'],
+    correctIndex: 3,
+    explanation: 'Trimming leaves no digits. The example supplies a parse fallback, whereas our explicit spelling check rejects empty text before returning a number.'
+  },
+  {
+    id: 'origins-access-clock',
+    question: 'A receipt and a price must use one instant even across midnight. Which change ensures it?',
+    options: ['Read the clock once and pass the value to both operations', 'Give both operations the same live clock function', 'Declare both functions need a clock', 'Run the two reads in alphabetical order'],
+    correctIndex: 0,
+    explanation: 'Sharing a provider does not freeze its answers. Sharing a sampled value fixes the instant for this transaction.'
+  },
+  {
+    id: 'origins-access-delayed',
+    question: 'A test supplies an in-memory mail sender. What can a passing test establish about production network permissions?',
+    options: ['Production can reach the mail server', 'The process is forbidden from networking', 'Nothing by itself, because the test never exercised the real network path', 'All senders have identical permissions'],
+    correctIndex: 2,
+    explanation: 'A substitute can validate the message handed to it. Only the production path encounters its actual network policy and service credentials.'
+  }
+]

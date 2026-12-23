@@ -92,6 +92,8 @@ rtt min/avg/max/mdev = 0.387/0.400/0.412/0.010 ms
 | Replies with high packet loss | Network congestion, flaky link, or overloaded host |
 | Replies with consistently high RTT | Congested or distant path |
 
+<InlineCheck id="netdbg-q1" />
+
 ### traceroute: Tracing the Path
 
 `traceroute` reveals the hop-by-hop path packets take to reach a destination. It works by sending packets with increasing TTL values — each router decrements TTL; when it reaches 0, the router sends back an ICMP "Time Exceeded" message, revealing its address.
@@ -120,6 +122,8 @@ traceroute to webserver (10.0.0.3), 30 hops max
 - Three RTT measurements are shown per hop
 - `* * *` means the router at that hop didn't respond — this is common and doesn't necessarily indicate a problem (many routers filter ICMP Time Exceeded). If the **final destination** is reachable (last line has an IP and RTT), intermediate `* * *` hops are irrelevant.
 - **Where to look for problems**: If traceroute stops at a specific hop with `* * *` and doesn't reach the destination, that hop is where routing breaks or a firewall is blocking traffic.
+
+<InlineCheck id="netdbg-q4" />
 
 ### ss: Socket Statistics
 
@@ -161,6 +165,8 @@ ss -tlnp | grep ':80 '
 # Show all established connections to port 443
 ss -tnp state established '( dport = :443 )'
 ```
+
+<InlineCheck id="netdbg-q5" />
 
 ### tcpdump: Packet Capture and Analysis
 
@@ -220,6 +226,8 @@ Never run `tcpdump` without a filter on a busy network interface. On a productio
 | `[S]` then `[R]` | Connection refused — port not listening |
 | `[S]` repeated, no response | Firewall DROP — SYN timeout |
 
+<InlineCheck id="netdbg-q6" />
+
 ### curl for Application Debugging
 
 Once you've confirmed the service is listening (ss) and the network path is clear (ping), curl confirms whether the application is responding correctly:
@@ -248,6 +256,8 @@ curl -I http://webserver/api/health
 | `SSL certificate error` | TLS cert is invalid/expired (use -k to test without validation) |
 | HTTP 502 | Proxy reached backend but got bad response (backend is up but crashing) |
 | HTTP 504 | Proxy timed out waiting for backend (backend is slow or down) |
+
+<InlineCheck id="netdbg-q7" />
 
 ### Systematic Checklist
 

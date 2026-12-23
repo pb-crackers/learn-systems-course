@@ -33,14 +33,14 @@ export function TerminalBlock({ lines, title, className }: TerminalBlockProps) {
             {line.type === 'command' && (
               <>
                 <span className="text-green-400 shrink-0 select-none">{line.prompt ?? '$ '}</span>
-                <span className="text-foreground">{line.content}</span>
+                <span className="text-slate-100">{line.content}</span>
               </>
             )}
             {line.type === 'output' && (
-              <span className="text-muted-foreground ml-4">{line.content}</span>
+              <span className="ml-4 text-slate-300">{line.content}</span>
             )}
             {line.type === 'comment' && (
-              <span className="text-muted-foreground/60 italic"># {line.content}</span>
+              <span className="italic text-slate-400"># {line.content}</span>
             )}
           </div>
         ))}

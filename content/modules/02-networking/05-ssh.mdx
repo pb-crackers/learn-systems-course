@@ -78,6 +78,8 @@ Client                                     Server
 
 Only the holder of the private key can decrypt the server's challenge and produce the correct response. This proves identity without the private key ever leaving the client.
 
+<InlineCheck id="ssh-q6" />
+
 ### SSH Config File
 
 Repeatedly typing `ssh -i ~/.ssh/my_key -p 2222 deploy@long.hostname.example.com` is error-prone. `~/.ssh/config` lets you define named hosts with their settings:
@@ -108,6 +110,8 @@ Host dev
 ```
 
 With this config, `ssh app-server` automatically connects through the bastion with the correct key — no flags needed. The `ProxyJump` directive tells SSH to first connect to `bastion`, then from there SSH to the internal address.
+
+<InlineCheck id="ssh-q3" />
 
 ### SSH Tunneling
 
@@ -149,6 +153,8 @@ localhost:3000 ◄──SSH tunnel── :22
 `ssh -D 1080 user@server` creates a SOCKS proxy on localhost port 1080. Your applications can send TCP traffic of any kind through this proxy, and it exits at the remote server. This is useful for routing browser traffic through a remote machine (essentially a VPN-lite). Configure your browser's proxy settings to use SOCKS5 at `127.0.0.1:1080` and your browsing traffic exits from the SSH server's IP address.
 </Callout>
 
+<InlineCheck id="ssh-q2" />
+
 ### Agent Forwarding
 
 When you're on a bastion host and need to SSH further to an internal server, you have two options: copy your private key to the bastion (bad — exposes your key on a shared machine), or use agent forwarding.
@@ -167,6 +173,8 @@ ssh user@internal-server    # Works! Your local key authenticates.
 <Callout type="warning" title="Agent Forwarding Security Risk">
 Never use agent forwarding (`-A`) to servers you don't fully trust. When agent forwarding is enabled, the remote machine's root user can use your forwarded agent to authenticate as you to any server that has your public key. An attacker who compromises root on the bastion can SSH anywhere your key has access, without ever seeing your private key. Use `ProxyJump` instead of agent forwarding — it proxies the connection through the bastion without exposing your agent to it.
 </Callout>
+
+<InlineCheck id="ssh-q5" />
 
 ### Host Key Verification
 
@@ -191,6 +199,8 @@ This is a security warning — it means either:
 2. Someone is performing a man-in-the-middle attack (malicious)
 
 For containers that get recreated frequently, this is a nuisance. You can remove the old entry: `ssh-keygen -R server.example.com`. In production, treat this warning seriously and verify through a separate channel before proceeding.
+
+<InlineCheck id="ssh-q1" />
 
 ## Hands-On Exercise
 

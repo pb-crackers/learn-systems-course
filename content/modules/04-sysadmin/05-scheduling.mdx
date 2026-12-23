@@ -32,6 +32,8 @@ cron reads job schedules from multiple locations:
 | `/etc/cron.monthly/` | System | Shell scripts run once per month |
 | `/etc/crontab` | Root only | System crontab with an extra username field |
 
+<InlineCheck id="sched-q8" />
+
 ### crontab Schedule Syntax
 
 A crontab line has five time fields followed by the command:
@@ -76,6 +78,8 @@ crontab -l -u alice  # list another user's crontab (requires root)
 ```
 
 **Critical cron pitfall:** cron runs jobs in a minimal environment. The `$PATH` is typically `/usr/bin:/bin` — not your full login shell `$PATH`. Scripts that work in your terminal may fail silently in cron because a command is not in cron's `$PATH`. Always use absolute paths in crontab entries or set `PATH` at the top of the crontab.
+
+<InlineCheck id="sched-q9" />
 
 ### systemd Timers: The Modern Alternative
 
@@ -146,6 +150,8 @@ systemctl status backup.timer          # when last triggered, next trigger
 journalctl -u backup.service           # view output from previous runs
 ```
 
+<InlineCheck id="sched-q3" />
+
 ### cron vs systemd Timers: When to Use Each
 
 | Feature | cron | systemd timer |
@@ -176,6 +182,8 @@ atq                        # list pending at jobs
 atrm 3                     # remove at job number 3
 ```
 
+<InlineCheck id="sched-q7" />
+
 ### nice and renice: Process Priority
 
 All processes compete for CPU time. The kernel scheduler uses **priority values** (nice values) to determine how much CPU time each process gets.
@@ -205,6 +213,8 @@ renice 10 -u nobody        # change all processes owned by user 'nobody'
 ```
 
 **Practical use:** Background batch jobs (backups, log processing, report generation) should run at positive nice values (10-19). This ensures they yield CPU time to interactive processes and production services when load increases. A backup running at nice 0 can compete with database queries; at nice 15, the database always wins.
+
+<InlineCheck id="sched-q4" />
 
 ## Hands-On Exercise
 

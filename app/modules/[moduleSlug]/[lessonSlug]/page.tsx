@@ -3,6 +3,7 @@ import { getLessonContent } from '@/lib/mdx'
 import { getAllLessonPaths, getModuleBySlug } from '@/lib/modules'
 import { LessonLayout } from '@/components/lesson/LessonLayout'
 
+export const dynamicParams = false
 interface Props {
   params: Promise<{ moduleSlug: string; lessonSlug: string }>
 }

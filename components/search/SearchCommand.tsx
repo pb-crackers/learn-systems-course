@@ -39,7 +39,7 @@ export function SearchCommand({ open, onOpenChange }: SearchCommandProps) {
   useEffect(() => {
     if (!open || index) return  // Already loaded or modal closed
     setLoading(true)
-    fetch('/api/search-index')
+    fetch('/search-index.json')
       .then((res) => res.json())
       .then((json) => {
         setIndex(createSearchIndex(json))

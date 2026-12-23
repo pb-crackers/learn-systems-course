@@ -83,6 +83,8 @@ The `serial` counter increments with every apply. The `lineage` is a UUID genera
 After running `tofu apply`, open `terraform.tfstate` in your editor. Find the `resources` array. Each entry has a `type` (like `docker_container`), a `name` (like `web`), and an `instances` array with the actual infrastructure attributes. The `id` in `attributes` is the real Docker container ID — run `docker inspect <that-id>` and you will see the same container that `docker ps` shows. This is the bridge between your HCL code and reality: OpenTofu stores every attribute it knows about the real object, not just what you declared.
 </Callout>
 
+<InlineCheck id="tfstate-q2" />
+
 ### The Refresh Cycle: How OpenTofu Detects Drift
 
 On every `tofu plan` run, OpenTofu performs a three-step process:
@@ -107,6 +109,8 @@ Plan: 1 to add, 0 to change, 1 to destroy.
 The `-/+` symbol means "destroy and recreate." The `~` on `id` means that attribute will change. This is drift detection: OpenTofu found that the real state (container gone) differs from the desired state (container should exist) and computed the plan to fix it.
 
 If someone only stopped the container (not removed it), OpenTofu detects the stopped state and plans to recreate it in the running state. The plan shows the container must be replaced because the running state is part of its desired attributes.
+
+<InlineCheck id="tfstate-q3" />
 
 ### tofu state Subcommands: Inspecting and Managing State
 
@@ -153,6 +157,8 @@ Never open `terraform.tfstate` in a text editor and modify it by hand. The file 
 
 Use `tofu state` subcommands for any state modifications. They validate the changes and update the checksum correctly.
 </Callout>
+
+<InlineCheck id="tfstate-q6" />
 
 ### Remote Backends: State for Teams
 
@@ -204,6 +210,8 @@ terraform {
 
 You do not need a cloud account to understand why remote backends exist — the concept is the same as any shared database. Instead of each team member having their own copy of state, there is one authoritative copy in a central location.
 
+<InlineCheck id="tfstate-q7" />
+
 ### State Locking: Preventing Simultaneous Apply
 
 **State locking** prevents two people from running `tofu apply` simultaneously against the same state file. Without locking:
@@ -236,6 +244,8 @@ Add `terraform.tfstate` and `terraform.tfstate.backup` to `.gitignore`. State fi
 
 In production, use a remote backend instead of committing state to git. For the exercises in this course, the state files are local and contain no sensitive data, but the `.gitignore` habit is important to build now.
 </Callout>
+
+<InlineCheck id="tfstate-q8" />
 
 ## Hands-On Exercise
 
@@ -365,6 +375,8 @@ In production, use a remote backend instead of committing state to git. For the 
     }
   ]}
 />
+
+<InlineCheck id="tfstate-q9" />
 
 export const quiz = [
   {

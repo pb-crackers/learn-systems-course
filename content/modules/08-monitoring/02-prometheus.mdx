@@ -50,6 +50,8 @@ process_resident_memory_bytes 45678592
 
 Each line is a metric name, a label set in `{}`, and a value. The `# HELP` and `# TYPE` comments provide metadata. This is the Prometheus text format — a plain-text protocol that any application can implement.
 
+<InlineCheck id="prom-q1" />
+
 ### Time-Series Storage (TSDB)
 
 Prometheus stores each unique combination of metric name + label set as a time-series. Each time-series gets a sequence of (timestamp, value) pairs — one per scrape.
@@ -125,6 +127,8 @@ This returns: "95% of requests complete in X seconds or less, broken down by rou
 
 Summaries are similar to histograms but calculate quantiles client-side. They are useful when you need accurate quantiles for a single instance, but they cannot be aggregated across instances. For multi-instance deployments, always prefer histograms — they aggregate correctly.
 
+<InlineCheck id="prom-q5" />
+
 ### Essential PromQL Patterns
 
 PromQL (Prometheus Query Language) is a functional query language for time-series data. Every PromQL expression returns either an instant vector (one value per time-series, right now) or a range vector (multiple values per time-series over a time window).
@@ -162,6 +166,8 @@ Key PromQL rules:
 - Use raw gauge values. Never use `rate()` with gauges — a rate of memory usage change is rarely what you want.
 - `rate()` requires a range vector (the `[5m]` suffix). `sum()`, `avg()`, and aggregations work on instant vectors.
 - The `by (label)` clause preserves labels in aggregations. Without it, all labels are dropped.
+
+<InlineCheck id="prom-q6" />
 
 ### Alert Rules
 
@@ -253,6 +259,8 @@ rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m]
 
 The `up` metric tells you Prometheus can reach the app. Your error rate metric tells you the app is actually working.
 </Callout>
+
+<InlineCheck id="prom-q7" />
 
 ## Hands-On Exercise
 
@@ -416,6 +424,8 @@ The `up` metric tells you Prometheus can reach the app. Your error rate metric t
   />
 </ExerciseCard>
 
+<InlineCheck id="prom-q4" />
+
 ## Quick Reference
 
 <QuickReference
@@ -448,6 +458,8 @@ The `up` metric tells you Prometheus can reach the app. Your error rate metric t
     }
   ]}
 />
+
+<InlineCheck id="prom-q10" />
 
 export const quiz = [
   {

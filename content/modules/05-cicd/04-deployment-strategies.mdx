@@ -37,6 +37,8 @@ Even if the image is already cached locally, starting a new container is not ins
 
 The strategies below eliminate this gap by ensuring the old version keeps serving traffic until the new version is confirmed healthy.
 
+<InlineCheck id="deploy-q1" />
+
 ### Blue/Green Deployment
 
 Blue/green maintains **two complete, identical environments** at all times. One is live (serving production traffic), one is idle (standing by).
@@ -76,6 +78,8 @@ The load balancer switch is the only moment that matters — it is a single conf
 
 Database migrations are the main complication. If Green requires a new database column, and then you switch back to Blue, Blue doesn't know about that column. Blue/green works cleanly for stateless application changes; it requires careful sequencing for schema changes.
 
+<InlineCheck id="deploy-q3" />
+
 ### Rolling Deployment
 
 Rolling deployment replaces instances **one at a time** (or in small batches). At any point during the rollout, both old and new versions are running simultaneously.
@@ -109,6 +113,8 @@ At each step, the load balancer routes traffic to all running instances — both
 The database constraint is more severe than blue/green. In blue/green, the overlap is brief (time between deploy to Green and load balancer switch). In rolling, v1 and v2 might coexist for 20-30 minutes. Any database migration must be backward-compatible for that entire window.
 
 Rolling deployment is the default strategy for Kubernetes (the `RollingUpdate` strategy in a Deployment spec) because it requires no extra infrastructure. Kubernetes orchestrates the replacement sequence automatically.
+
+<InlineCheck id="deploy-q4" />
 
 ### Canary Deployment
 
@@ -154,6 +160,8 @@ When you see "blue/green deployment" in a job description, now you know exactly 
 The concepts are the prerequisite. The implementation comes with the production systems you'll work on after this course.
 </Callout>
 
+<InlineCheck id="deploy-q5" />
+
 ### Choosing a Strategy: Decision Factors
 
 No strategy is universally best. The right choice depends on the application's requirements:
@@ -177,6 +185,8 @@ Every deployment strategy must answer: what happens when the new version is brok
 | Canary | Route all traffic to v1 instances | Seconds (but only if canary is caught early) |
 
 Blue/green's instant rollback is its defining advantage. The old environment is never torn down until the new version is fully verified. This is why teams that have experienced painful 3am rollback scenarios often choose blue/green — even though it doubles infrastructure cost.
+
+<InlineCheck id="deploy-q6" />
 
 ## Hands-On Exercise
 

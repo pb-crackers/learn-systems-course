@@ -1,132 +1,114 @@
 'use client'
-import type { Module } from '@/types/content'
+
+import Link from 'next/link'
+import { ArrowRight, ArrowUpRight, BookOpenCheck, Layers, SquareTerminal } from 'lucide-react'
 import { useProgress } from '@/hooks/useProgress'
-import { courseCompletionPercent, moduleCompletionPercent } from '@/lib/progress'
-import { Progress } from '@/components/ui/progress'
-import { cn } from '@/lib/utils'
+import { dueCount } from '@/lib/review'
+import type { Lesson, Module } from '@/types/content'
+import type { Study } from '@/types/study'
+import { EvaluationPlate } from './EvaluationPlate'
+import { CourseMap } from './CourseMap'
+import { currentQuestion } from './questions'
+
+const firstLesson = '00-origins/01-from-source-to-silicon'
+
+function nextReading(lessons: Lesson[], study: Study) {
+  const cursor = lessons.findIndex(lesson => lesson.id === study.cursor?.lessonId)
+  const start = cursor < 0 ? 0 : cursor
+  for (let offset = 0; offset < lessons.length; offset++) {
+    const lesson = lessons[(start + offset) % lessons.length]
+    if (!study.lessons[lesson.id]?.completed || !study.lessons[lesson.id]?.quizPassed) return lesson
+  }
+}
+
+function latestEvidence(study: Study, lessons: Lesson[]) {
+  let at = -1
+  let evidence: { lesson: Lesson; label: string; href: string } | undefined
+  for (const lesson of lessons) {
+    const lab = study.labs[lesson.id]
+    if (lab?.status === 'complete' && lab.at > at) {
+      at = lab.at
+      evidence = { lesson, label: 'You confirmed the lab result', href: `/modules/${lesson.id}#lab` }
+    }
+  }
+  for (const attempt of Object.values(study.attempts)) {
+    if (!attempt.correct || attempt.at <= at) continue
+    const lesson = lessons.find(item => item.id === attempt.lessonId)
+    if (!lesson) continue
+    at = attempt.at
+    const label = {
+      inline: 'You answered a reading check correctly',
+      exit: 'You answered an exit question correctly',
+      review: 'You answered a review question correctly',
+      explain: 'You explained an answer correctly',
+    }[attempt.kind]
+    evidence = { lesson, label, href: `/modules/${lesson.id}` }
+  }
+  return evidence
+}
 
 export function CourseDashboard({ modules }: { modules: Module[] }) {
-  const { progress, isHydrated } = useProgress()
-  const overallPct = isHydrated ? courseCompletionPercent(modules, progress) : 0
+  const { study, isHydrated } = useProgress()
+  if (!isHydrated) {
+    return <p role="status" className="mx-auto max-w-6xl p-8 text-muted-foreground">Finding your place…</p>
+  }
+
+  const lessons = modules.flatMap(mod => mod.lessons)
+  const lesson = nextReading(lessons, study)
+  const resume = lesson && study.cursor?.lessonId === lesson.id
+  const checking = lesson && study.lessons[lesson.id]?.completed && !study.lessons[lesson.id]?.quizPassed
+  const section = checking ? 'exit-check' : resume && study.cursor?.section
+  const due = dueCount(study)
+  const queued = Object.values(study.labs).filter(lab => lab.status !== 'complete').length
+  const evidence = latestEvidence(study, lessons)
+  const openLabs = queued > 0 && !due
+  const href = lesson ? `/modules/${lesson.id}${section ? `#${encodeURIComponent(section)}` : ''}` : openLabs ? '/labs' : '/practice'
+  const question = lesson ? currentQuestion(lesson) : openLabs ? 'What can you build next?' : 'What can you recall?'
 
   return (
-    <div className="max-w-4xl mx-auto px-6 py-12 space-y-10">
-      {/* Header */}
-      <div className="space-y-2">
-        <h1 className="text-3xl font-bold tracking-tight">Learn Systems</h1>
-        <p className="text-muted-foreground text-lg leading-relaxed">
-          Hands-on systems engineering and DevOps — from Linux fundamentals to production monitoring.
-        </p>
+    <div className="mx-auto max-w-[76rem] px-5 pt-6 pb-16 sm:px-10 sm:pt-10 xl:px-14">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-foreground/45 pb-3">
+        <span className="font-serif text-2xl tracking-tight">Today</span>
+        {lesson && <Link href={`/modules/${lesson.moduleSlug}`} className="font-mono text-xs text-muted-foreground hover:text-primary hover:underline">{lesson.frontmatter.module} · Lesson {String(lesson.frontmatter.order).padStart(2, '0')}</Link>}
       </div>
-
-      {/* Overall progress */}
-      {isHydrated && (
-        <div className="rounded-xl border border-border bg-card p-6 space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-sm font-medium">Overall Progress</span>
-            <span className="text-sm font-semibold tabular-nums">{overallPct}%</span>
-          </div>
-          <Progress value={overallPct} className="h-2" />
-          <p className="text-xs text-muted-foreground">
-            {overallPct === 0
-              ? 'Start with Linux Fundamentals below'
-              : overallPct === 100
-                ? 'Course complete — congratulations!'
-                : `${modules.filter((m) => moduleCompletionPercent(m, progress) === 100).length} of ${modules.length} modules complete`}
+      <section className="grid items-center gap-9 py-8 md:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)] md:py-12 xl:gap-16 xl:py-16">
+        <div>
+          <h1 className={`font-serif leading-[1.03] tracking-[-0.04em] ${question.length > 36 ? 'text-4xl sm:text-5xl xl:text-6xl' : 'text-5xl sm:text-6xl xl:text-7xl'}`}>
+            {lesson?.id === firstLesson ? <>How does <em>code</em> run?</> : question}
+          </h1>
+          <p className="mt-5 max-w-[42ch] text-[1.075rem] leading-relaxed text-muted-foreground sm:text-lg">
+            {lesson?.id === firstLesson ? 'Follow a line of TypeScript from source text to CPU instructions. Then build a tiny interpreter of your own.' : lesson ? lesson.frontmatter.description : 'You’ve read every published lesson. Revisit a question or put a saved experiment to work.'}
           </p>
+          <Link href={href} prefetch={false} className="mt-7 inline-flex min-h-12 max-w-full items-center gap-4 rounded-md bg-primary px-5 py-3 font-medium text-primary-foreground hover:bg-primary/90">
+            <span>{lesson ? checking ? 'Finish exit check' : resume ? 'Resume lesson' : 'Begin lesson' : openLabs ? 'Continue saved labs' : 'Open review'}</span><ArrowRight size={18} className="shrink-0" />
+          </Link>
         </div>
+        <EvaluationPlate />
+      </section>
+      {evidence && (
+        <Link href={evidence.href} className="flex items-center gap-3 border-t py-5 hover:text-primary">
+          <BookOpenCheck className="shrink-0 text-primary" size={21} />
+          <span className="flex-1">{evidence.label} in <strong className="font-semibold">{evidence.lesson.frontmatter.title}</strong>.</span>
+          <ArrowUpRight size={18} />
+        </Link>
       )}
-
-      {/* Module grid — 2 columns on sm+, 1 on mobile */}
-      <div className="grid gap-4 sm:grid-cols-2">
-        {modules.map((mod, index) => {
-          const modPct = isHydrated ? moduleCompletionPercent(mod, progress) : 0
-          const isUnlocked = index === 0 || moduleCompletionPercent(modules[index - 1], progress) === 100
-
-          return (
-            <div
-              key={mod.slug}
-              className={cn(
-                'group relative rounded-xl border bg-card p-5 space-y-3 transition-colors',
-                isUnlocked
-                  ? 'border-border hover:border-border/80 hover:bg-card/80 cursor-default'
-                  : 'border-border/40 opacity-60'
-              )}
-              style={
-                isUnlocked && modPct > 0
-                  ? { borderColor: `color-mix(in oklch, var(--color-module-${mod.accentColor}) 30%, var(--border))` }
-                  : undefined
-              }
-            >
-              {/* Module accent bar */}
-              <div
-                className="absolute top-0 left-0 right-0 h-0.5 rounded-t-xl"
-                style={{
-                  backgroundColor: isUnlocked
-                    ? `var(--color-module-${mod.accentColor})`
-                    : 'transparent',
-                  opacity: modPct > 0 ? 1 : 0.35,
-                }}
-              />
-
-              <div className="flex items-start justify-between gap-2 pt-1">
-                <div className="flex items-center gap-2">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0 mt-0.5"
-                    style={{ backgroundColor: `var(--color-module-${mod.accentColor})` }}
-                  />
-                  <span className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-                    Module {mod.order}
-                  </span>
-                </div>
-                {isHydrated && modPct > 0 && (
-                  <span
-                    className="text-xs font-semibold tabular-nums"
-                    style={{ color: `var(--color-module-${mod.accentColor})` }}
-                  >
-                    {modPct}%
-                  </span>
-                )}
-              </div>
-
-              <div className="space-y-1">
-                <h2 className="font-semibold leading-tight">{mod.title}</h2>
-                <p className="text-xs text-muted-foreground leading-relaxed">{mod.description}</p>
-              </div>
-
-              <div className="flex items-center justify-between text-xs text-muted-foreground">
-                <span>
-                  {mod.lessons.length === 0 ? 'Coming soon' : `${mod.lessons.length} lessons`}
-                </span>
-                {!isUnlocked && (
-                  <span className="flex items-center gap-1 text-muted-foreground/60">
-                    <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-                      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                    </svg>
-                    Locked
-                  </span>
-                )}
-              </div>
-
-              {/* Per-module progress bar */}
-              {isHydrated && isUnlocked && modPct > 0 && modPct < 100 && (
-                <div
-                  className="h-1 rounded-full bg-muted overflow-hidden"
-                >
-                  <div
-                    className="h-full rounded-full transition-all duration-500"
-                    style={{
-                      width: `${modPct}%`,
-                      backgroundColor: `var(--color-module-${mod.accentColor})`,
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-          )
-        })}
+      <div className="grid divide-y border-y border-foreground/35 sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+        <Link href="/practice" prefetch={false} className="group py-6 sm:pr-8">
+          <h2 className="flex items-center gap-3 font-serif text-2xl group-hover:text-primary"><Layers size={20} className="text-primary" />Daily review<ArrowUpRight size={17} className="ml-auto text-primary" /></h2>
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{due ? `${due} ${due === 1 ? 'prompt' : 'prompts'} due. Start with ${Math.min(5, due)}.` : 'Nothing due. Practice a topic at your own pace.'}</p>
+        </Link>
+        <Link href="/labs" className="group py-6 sm:pl-8">
+          <h2 className="flex items-center gap-3 font-serif text-2xl group-hover:text-primary"><SquareTerminal size={20} className="text-primary" />Workbench<ArrowUpRight size={17} className="ml-auto text-primary" /></h2>
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{queued ? `${queued} saved ${queued === 1 ? 'lab is' : 'labs are'} ready to continue.` : 'Save a lab from a lesson to work on it at your computer.'}</p>
+        </Link>
       </div>
+      <section className="mt-12">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+          <h2 className="font-serif text-3xl tracking-tight">Course map</h2>
+          <Link href="/course" className="inline-flex min-h-11 items-center gap-2 text-sm font-medium text-primary hover:underline">Full roadmap <ArrowRight size={16} /></Link>
+        </div>
+        <CourseMap modules={modules} />
+      </section>
     </div>
   )
 }

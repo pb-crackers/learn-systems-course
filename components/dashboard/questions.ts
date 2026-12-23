@@ -1,0 +1,60 @@
+import type { Lesson } from '@/types/content'
+
+// The origins lessons already use questions as titles. Older library titles name a topic.
+const questions: Record<string, string> = {
+  '01-how-computers-work': 'What does a busy CPU actually do?',
+  '02-operating-systems': 'How do programs share one machine?',
+  '03-linux-filesystem': 'Where does Linux keep configuration and data?',
+  '04-file-permissions': 'Who can change this file?',
+  '05-processes': 'What survives exec?',
+  '06-shell-fundamentals': 'How does a shell connect two commands?',
+  '07-shell-scripting': 'How can a script detect failure?',
+  '08-text-processing': 'How do you find a pattern in a log?',
+  '09-package-management': 'What happens when you install a package?',
+  '01-how-networks-work': 'How does a packet reach another machine?',
+  '02-tcp-ip-stack': 'How does TCP deliver bytes in order?',
+  '03-dns': 'How does a name become an address?',
+  '04-http-https': 'What does HTTPS protect?',
+  '05-ssh': 'How does SSH know who connected?',
+  '06-firewalls': 'Which packets should pass through?',
+  '07-troubleshooting': 'Where did the connection fail?',
+  '01-what-are-containers': 'What isolates a container?',
+  '02-docker-images': 'Which layers must Docker rebuild?',
+  '03-docker-containers': 'Why did the container stop?',
+  '04-docker-volumes': 'What survives a container replacement?',
+  '05-docker-networking': 'How do containers find each other?',
+  '06-docker-compose': 'How do you start several services together?',
+  '07-docker-best-practices': 'What belongs in a production image?',
+  '09-foundation-capstone': 'How do you deploy a containerized app?',
+  '01-user-management': 'How should Linux grant access?',
+  '02-systemd': 'What starts a service after a reboot?',
+  '03-logging': 'Which logs explain a service failure?',
+  '04-disk-management': 'How does a disk become a directory?',
+  '05-scheduling': 'When will this job run?',
+  '06-system-monitoring': 'Which resource is slowing things down?',
+  '01-cicd-concepts': 'What should happen after a push?',
+  '02-github-actions': 'What triggers a workflow?',
+  '03-building-testing': 'How do tests protect a build?',
+  '04-deployment-strategies': 'How can a release avoid downtime?',
+  '01-iac-concepts': 'How do you reproduce infrastructure?',
+  '02-hcl-basics': 'How does configuration describe a resource?',
+  '03-terraform-state': 'How does Terraform track real resources?',
+  '04-modules': 'What makes infrastructure reusable?',
+  '01-cloud-concepts': 'What are you renting in the cloud?',
+  '02-cloud-compute': 'When should you run a virtual machine?',
+  '03-cloud-networking': 'What separates a public subnet from a private one?',
+  '04-cloud-storage': 'Where should a cloud service keep its data?',
+  '05-iam': 'Which permissions does this service need?',
+  '01-observability-concepts': 'Which signal explains a slow request?',
+  '02-prometheus': 'How does Prometheus collect metrics?',
+  '03-grafana': 'How can a dashboard expose a bottleneck?',
+  '04-log-aggregation': 'How do you search logs across machines?',
+  '05-incident-response': 'What should happen when an alert fires?',
+  '07-advanced-capstone': 'How can you observe a whole application?',
+}
+
+export function currentQuestion(lesson: Lesson) {
+  const { title, module } = lesson.frontmatter
+  if (title.endsWith('?')) return title
+  return questions[lesson.slug] ?? `Which ${module} commands do you need?`
+}

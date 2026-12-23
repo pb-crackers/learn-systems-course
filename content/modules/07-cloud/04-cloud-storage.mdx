@@ -73,6 +73,8 @@ Key limitation: a block volume attaches to **one instance at a time**. You canno
 Remember Docker's overlay filesystem and storage driver from the container internals lesson? Cloud VMs use a similar layered approach. The root volume of an EC2 instance (the disk that contains the OS) is an EBS volume backed by a snapshot. Additional volumes are attached as block devices — `/dev/xvdf`, `/dev/xvdg`, etc. The `df` and `mount` commands you learned in sysadmin work identically on cloud VMs. When you run `df -h` on an EC2 instance, you see EBS volumes listed like physical disks.
 </Callout>
 
+<InlineCheck id="cstor-q1" />
+
 ### Object Storage = No Direct Docker Equivalent
 
 This is where cloud genuinely adds something new. Object storage stores files as key-value pairs accessible via HTTP URLs — no filesystem, no mount points, no directories, no `ls` command, no `chmod`. Just a flat namespace of objects with globally unique identifiers.
@@ -108,6 +110,8 @@ This matters for two reasons:
 Using block storage (an EBS volume or a named Docker volume) to store files that should be in object storage. If your files are accessed via HTTP and do not need filesystem operations (`ls`, `chmod`, `grep`), use object storage. It scales infinitely and costs significantly less per GB. Block storage is for databases and applications that need a local filesystem. Object storage is for anything users or services retrieve over HTTP — user uploads, static assets, reports, backups, logs.
 </Callout>
 
+<InlineCheck id="cstor-q2" />
+
 ### File Storage = Network-Mounted Filesystem
 
 File storage bridges block and object. It is a managed NFS server — multiple instances mount the same filesystem simultaneously, and they all see each other's changes in real-time. No copy-on-write, no HTTP — just a networked filesystem.
@@ -133,6 +137,8 @@ The key differentiation from block storage: multiple instances can mount the sam
 | GCP | Filestore | NFS v3/v4 |
 | Azure | Azure Files | SMB / NFS |
 
+<InlineCheck id="cstor-q3" />
+
 ### The Storage Decision Framework
 
 | Workload | Storage Type | Why |
@@ -144,6 +150,8 @@ The key differentiation from block storage: multiple instances can mount the sam
 | Shared config files for multiple app servers | File (NFS) | Multiple instances need simultaneous read access |
 | Container/VM root disk | Block | OS needs a filesystem to boot from |
 | ML training datasets | Object | Large files, batch access, HTTP from compute cluster |
+
+<InlineCheck id="cstor-q8" />
 
 ## Hands-On Exercise
 

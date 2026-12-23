@@ -101,6 +101,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 To discover where a command lives: `which ls` returns `/usr/bin/ls`. `type ls` gives more detail including aliases.
 
+<InlineCheck id="shell-q1" />
+
 ### Command Types: Built-ins vs External Commands
 
 Not all commands work the same way:
@@ -109,6 +111,8 @@ Not all commands work the same way:
 - **Built-in commands** (`cd`, `echo`, `export`, `source`, `type`): implemented inside bash itself
 
 **Why does `cd` have to be a built-in?** If `cd` were an external binary, bash would fork a child process to run it, that child would change its own working directory, then exit. The parent shell's working directory would be unchanged — `cd` would do nothing. Because `cd` is a built-in, it runs inside the shell process itself, changing the shell's own state.
+
+<InlineCheck id="shell-q3" />
 
 ### Pipes: Connecting Processes
 
@@ -169,6 +173,8 @@ make build &> build.log
 sort < unsorted.txt > sorted.txt
 ```
 
+<InlineCheck id="shell-q4" />
+
 ### Command Substitution
 
 Command substitution captures a command's stdout as a string value:
@@ -212,6 +218,8 @@ echo '$USER'  # prints literally: $USER
 echo "$USER"  # prints: phillip
 ```
 
+<InlineCheck id="shell-q6" />
+
 ### Exit Codes and Control Operators
 
 Every command exits with a numeric code: `0` means success, anything else means failure. The special variable `$?` holds the last command's exit code.
@@ -245,6 +253,8 @@ apt-get update && apt-get install -y nginx && systemctl start nginx
     { type: 'output', content: 'Directory created' },
   ]}
 />
+
+<InlineCheck id="shell-q7" />
 
 ## Hands-On Exercise
 
