@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev --webpack -p 8080",
     "build": "next build --webpack",
-    "start": "wrangler dev --local-protocol https --ip localhost",
+    "start": "wrangler dev worker/local.ts --name learn-systems-local --local-protocol https --ip localhost",
     "deploy": "npm run build && wrangler d1 migrations apply DB --remote && wrangler deploy",
     "test": "vitest run",
     "test:watch": "vitest",
