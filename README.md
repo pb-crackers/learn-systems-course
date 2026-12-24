@@ -4,17 +4,18 @@ Open **Today** to resume, **Practice** to revisit due questions or explain an an
 
 ## Run locally
 
-Install dependencies with `npm ci`. `npm run dev` opens the static course editor preview on http://localhost:8080 with browser-only progress. For login, database and tutor flows use the Worker:
+Install dependencies with `npm ci`. `npm run dev` opens the static course editor preview on http://localhost:8080 with browser-only progress. For database and tutor flows use the local Worker:
 
 ```sh
 npm run build
 npx wrangler d1 migrations apply DB --local
-(umask 077; printf 'COURSE_KEY=%s\n' "$(openssl rand -hex 16)" > .dev.vars)
 npm start
 ```
 
-Use localhost and the access code from `.dev.vars`. Local Worker progress uses local D1. Workers AI calls use the signed-in Cloudflare account and may incur charges. Use `npm test` for the automated checks. The Docker exercises run on your computer, not on the Worker.
+`npm start` uses a localhost-only entry point without Cloudflare sign-in. Never publish `worker/local.ts`. Local Worker progress uses local D1. Workers AI calls use the signed-in Cloudflare account and may incur charges. Use `npm test` for the automated checks. The Docker exercises run on your computer, not on the Worker.
 
 ## Deploy
 
-This is a single-owner site: everyone with the access code shares the same progress. Keep the code in a password manager. Configure a private D1 binding in `wrangler.jsonc` for your own deployment, choose a unique Worker name, and use `npx wrangler secret put COURSE_KEY` to set a random access code of at least 32 characters. Changing the secret signs out existing devices. No key belongs in the repository or client bundle. Run `npm run deploy` to build, apply database migrations and publish. Only the exported assets and Worker are deployed. Sign in again after 30 days. Keep a pending device open until **Synced** before clearing its storage.
+This is a single-owner site. For a new deployment, choose a unique Worker name and private D1 binding in `wrangler.jsonc`. Protect **all traffic** with [Cloudflare Access](https://developers.cloudflare.com/workers/configuration/cloudflare-access/#protect-one-worker) and allow only your email. Set the matching team issuer and application audience in `worker/index.ts` and run `npx wrangler secret put OWNER_EMAIL` with the allowed address. The Worker verifies Access on every request. Changing the owner email transfers access to the same progress and notebook.
+
+Run `npm run deploy` to build, apply database migrations and publish. Reload to sign in again when the Access session expires. Keep a pending device open until **Synced** before clearing its storage.
