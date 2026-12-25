@@ -2,6 +2,7 @@
 
 import Link from 'next/link'
 import { Bookmark, ArrowRight } from 'lucide-react'
+import { Drawing } from '@/components/layout/Drawing'
 import { useProgress } from '@/hooks/useProgress'
 
 interface Lab {
@@ -64,11 +65,17 @@ export function Workbench({ labs }: { labs: Lab[] }) {
 
   return (
     <div className="mx-auto max-w-4xl px-5 py-8 [overflow-wrap:anywhere] sm:px-8 sm:py-14">
-      <h1 className="font-[family-name:Georgia,serif] text-4xl tracking-tight sm:text-5xl">Labs</h1>
+      <header className="draft-title">
+        <h1 className="font-serif text-4xl tracking-tight sm:text-5xl">Labs</h1>
+        <Drawing subject="labs" />
+      </header>
       {!isHydrated ? <p role="status" className="mt-6">Loading workbench…</p> : (
         <>
           <section className="mt-8" id="workbench">
-            <h2 className="mb-4 text-lg font-semibold">Your workbench</h2>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xl font-semibold">Your workbench</h2>
+              <Link href="/notebook" className="inline-flex min-h-11 items-center gap-2 text-sm text-primary hover:underline">Open notebook <ArrowRight size={16} /></Link>
+            </div>
             {queue.length === 0 && (
               <p className="max-w-prose border-t border-border pt-4 text-[1.0625rem] leading-relaxed text-muted-foreground">
                 {built.length ? 'No labs in progress. Choose another experiment below.' : 'Save a lab here or from a lesson. When you’re at your computer, pick up with your prediction and checklist.'}

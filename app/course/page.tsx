@@ -1,4 +1,5 @@
 import { CourseMap } from '@/components/dashboard/CourseMap'
+import { Drawing } from '@/components/layout/Drawing'
 import { getAllModules } from '@/lib/modules'
 
 export const metadata = { title: 'Course map' }
@@ -21,7 +22,10 @@ export default function CoursePage() {
   const total = modules.reduce((count, mod) => count + mod.lessons.length, 0)
   return (
     <div className="mx-auto max-w-4xl px-5 py-10 sm:px-10 sm:py-16">
-      <h1 className="font-serif text-5xl tracking-tight sm:text-6xl">Course map</h1>
+      <header className="draft-title">
+        <h1 className="font-serif text-4xl tracking-tight sm:text-6xl">Course map</h1>
+        <Drawing subject="course" />
+      </header>
       <p className="mt-5 mb-9 max-w-[60ch] text-lg leading-relaxed text-muted-foreground">
         Start with a tiny interpreter, or go straight to the system it runs on. All {total} published lessons are open in any order.
       </p>

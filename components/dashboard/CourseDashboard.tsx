@@ -71,7 +71,7 @@ export function CourseDashboard({ modules }: { modules: Module[] }) {
         <span className="font-serif text-2xl tracking-tight">Today</span>
         {lesson && <Link href={`/modules/${lesson.moduleSlug}`} className="font-mono text-xs text-muted-foreground hover:text-primary hover:underline">{lesson.frontmatter.module} · Lesson {String(lesson.frontmatter.order).padStart(2, '0')}</Link>}
       </div>
-      <section className="grid items-center gap-9 py-8 md:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)] md:py-12 xl:gap-16 xl:py-16">
+      <section className="desk-hero grid items-center gap-9 py-8 md:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)] md:py-12 xl:gap-14">
         <div>
           <h1 className={`font-serif leading-[1.03] tracking-[-0.04em] ${question.length > 36 ? 'text-4xl sm:text-5xl xl:text-6xl' : 'text-5xl sm:text-6xl xl:text-7xl'}`}>
             {lesson?.id === firstLesson ? <>How does <em>code</em> run?</> : question}
@@ -92,7 +92,7 @@ export function CourseDashboard({ modules }: { modules: Module[] }) {
           <ArrowUpRight size={18} />
         </Link>
       )}
-      <div className="grid divide-y border-y border-foreground/35 sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+      <div className="paper grid divide-y px-5 sm:grid-cols-2 sm:divide-x sm:divide-y-0 sm:px-7">
         <Link href="/practice" prefetch={false} className="group py-6 sm:pr-8">
           <h2 className="flex items-center gap-3 font-serif text-2xl group-hover:text-primary"><Layers size={20} className="text-primary" />Daily review<ArrowUpRight size={17} className="ml-auto text-primary" /></h2>
           <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{due ? `${due} ${due === 1 ? 'prompt' : 'prompts'} due. Start with ${Math.min(5, due)}.` : 'Nothing due. Practice a topic at your own pace.'}</p>

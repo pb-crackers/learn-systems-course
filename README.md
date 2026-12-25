@@ -2,6 +2,8 @@
 
 Open **Today** to resume, **Practice** to revisit due questions or explain an answer to the tutor, and **Labs** to pick up computer experiments you saved on your phone. Reading, quiz results, lab steps and notes sync independently. Review gaps after independent recall are 1, 3, 7, 14 and 30 days; a miss comes back the next day. Open responses and follow-up messages go to Cloudflare Workers AI only when submitted. Check the reference before relying on feedback. The notebook and original explanations are private to the course owner; chat history lasts for the current exercise.
 
+Open **Notes** in a lesson to keep one running page alongside the text. On phones it opens from the bottom. Use **Notebook → New note** for an unrelated idea. Both editors autosave. At the start of a line, type `##` followed by a space for a heading or `-` followed by a space for a bullet. Check **Synced** before switching devices.
+
 ## Run locally
 
 Install dependencies with `npm ci`. `npm run dev` opens the static course editor preview on http://localhost:8080 with browser-only progress. For database and tutor flows use the local Worker:

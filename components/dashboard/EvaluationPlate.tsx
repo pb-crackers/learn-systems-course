@@ -26,7 +26,7 @@ export function EvaluationPlate() {
   const active = traversal[step - 1]
 
   return (
-    <figure className="mx-auto w-full max-w-lg border-y border-primary/40 text-primary">
+    <figure className="paper mx-auto w-full max-w-lg px-3 text-primary sm:px-5">
       <figcaption className="flex flex-wrap items-baseline justify-between gap-1 py-3 font-mono text-xs">
         <span>Fig. 01 · Expression tree</span>
         <span className="text-muted-foreground">Select a token</span>

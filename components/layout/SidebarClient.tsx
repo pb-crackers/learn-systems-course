@@ -25,7 +25,7 @@ export function SidebarClient({ modules }: { modules: Pick<Module, 'order' | 'sl
   return (
     <header className="border-b bg-rail pt-[env(safe-area-inset-top)] lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:w-64 lg:flex-col lg:border-r lg:border-b-0 lg:px-4">
       <div className="flex items-center gap-1 px-3 py-1 lg:block lg:px-1 lg:pt-7 lg:pb-4">
-        <Link href="/" className="mr-auto flex min-h-11 items-center gap-2 font-serif text-lg tracking-tight lg:text-2xl">
+        <Link href="/" className="mr-auto flex min-h-11 items-center gap-2 font-serif text-lg tracking-tight lg:w-fit lg:text-[1.375rem]">
           <svg viewBox="0 0 32 32" aria-hidden="true" className="size-7 shrink-0 text-primary lg:size-8" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" fill="none">
             <path d="m2 10 14-8 14 8-14 8z" fill="currentColor" />
             <path d="m2 15 14 8 14-8m-28 5 14 8 14-8" />
