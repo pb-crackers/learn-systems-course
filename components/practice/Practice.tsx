@@ -7,6 +7,7 @@ import { useProgress } from '@/hooks/useProgress'
 import { practiceQueue } from '@/lib/review'
 import type { Question } from '@/types/study'
 import { PracticeQuestion } from './PracticeQuestion'
+import { Drawing } from '@/components/layout/Drawing'
 
 type Props = { bank: Question[] }
 
@@ -14,7 +15,10 @@ export function Practice({ bank }: Props) {
   const { isHydrated } = useProgress()
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pt-8 pb-28 text-foreground [overflow-wrap:anywhere] sm:px-8 sm:pt-14">
-      <h1 className="font-[Georgia,serif] text-4xl tracking-tight sm:text-5xl">Daily practice</h1>
+      <header className="draft-title">
+        <h1 className="font-serif text-4xl tracking-tight sm:text-5xl">Daily practice</h1>
+        <Drawing subject="review" />
+      </header>
       {isHydrated ? <Session bank={bank} /> : <p role="status" className="mt-4 text-muted-foreground">Loading your review…</p>}
     </div>
   )
