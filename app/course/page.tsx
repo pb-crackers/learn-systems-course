@@ -27,7 +27,7 @@ export default function CoursePage() {
         <Drawing subject="course" />
       </header>
       <p className="mt-5 mb-9 max-w-[60ch] text-lg leading-relaxed text-muted-foreground">
-        Start with a tiny interpreter, or go straight to the system it runs on. All {total} published lessons are open in any order.
+        Start with a saved file, follow it to the CPU, then build a language of your own. All {total} published lessons are open in any order.
       </p>
       <CourseMap modules={modules} />
       <section className="mt-14">

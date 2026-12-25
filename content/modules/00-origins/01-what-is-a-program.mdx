@@ -1,0 +1,86 @@
+---
+title: "What is a program?"
+description: "Save a five-character file. Inspect every byte. Find out why changing the file doesn’t change the answer on screen."
+module: "Origins"
+moduleSlug: "00-origins"
+lessonSlug: "01-what-is-a-program"
+order: 1
+difficulty: "Foundation"
+estimatedMinutes: 4
+prerequisites: []
+tags: ["source", "bytes", "UTF-8", "execution", "storage"]
+---
+
+import { SourceBytes } from '@/components/figures/Origins'
+
+Open a text editor, type `6 + 1` and save it as `sum.js`. Close the editor. **Where is the seven?**
+
+Nowhere in that file. You saved a description of work. Nobody had to do the addition to save it.
+
+We're going to follow that gap all the way down to a circuit that adds numbers. Then we'll reverse direction and build a tiny language that can turn text into a calculation. Today the only distinction you need is **what was saved versus what happened when it ran**.
+
+## What did the editor save?
+
+In this example the file contains exactly five characters, including two spaces and no final newline. Those characters are the **source code**: the human-readable form of the program.
+
+Storage holds patterns of bits. A **bit** has two possible values, written `0` and `1`. Eight bits make a **byte**. The same byte can be written as eight binary digits or as one decimal number. For instance `00110110` is 32 + 16 + 4 + 2, or `54`.
+
+Why 54? We need an agreement about which patterns represent which characters. Our editor uses **UTF-8**, an encoding that assigns the character `6` the byte `54`. The arithmetic value six would be `00000110` in an eight-bit unsigned integer. **The digit and the quantity are different representations.**
+
+Try this in order: press **Run saved file**. Then save `6 + 2` but don't run it yet. Watch the last byte and the last result. Which one changed?
+
+<SourceBytes />
+
+Saving changes the final byte from `49` (the digit `1`) to `50` (the digit `2`). The old run still says `7`. Only the next run produces `8`. This simulator shows the result of the expression; running a JavaScript file in Node does not automatically print every result.
+
+<InlineCheck id="source-save" />
+
+## What actually does the work?
+
+Imagine running `node sum.js`. Node is **another program**, already built for your machine. The operating system starts it and gives it access to the file. Node reads the bytes as source text and uses its JavaScript engine to work out what the text means. The CPU, the part of the computer that carries out machine instructions, does work throughout this process.
+
+The same five bytes opened in an editor produce visible characters instead. That's why it matters **which program receives the bytes**. The `.js` ending is a useful convention for tools, not an instruction to a chip.
+
+<Walkthrough title="One file, two different readers" steps={[
+  {label: 'Saved file', value: '54 32 43 32 49', detail: 'These five decimal byte values encode 6, a space, +, a space and 1. Nothing here records a previous answer.'},
+  {label: 'Open in an editor', value: '6 + 1', detail: 'The editor decodes the bytes and draws the characters. It need not perform any arithmetic on the numbers in the file.'},
+  {label: 'Run as JavaScript', value: '6 + 1 evaluates to 7', detail: 'The engine treats the digits as numbers and the plus as addition here. Unless the program prints, stores or uses the result, you may see nothing.'}
+]} />
+
+An editor with a live preview might run your code on save. That adds a second action: a watcher notices the change and triggers a run. You can turn the watcher off without changing the file format.
+
+<InlineCheck id="source-reader" />
+
+## Look at the real bytes
+
+Try predicting what happens if you remove both spaces. The file will shrink to three bytes. JavaScript still sees the same two numbers and addition. That's a claim about **this expression**, not a rule that spaces never matter.
+
+<ExerciseCard
+  title="Inspect a file, then run it"
+  difficulty="Foundation"
+  scenario="Use a terminal with Node.js 24 or newer. Step 2 reads sum.js as data. Step 3 asks Node to execute the same file."
+  objective="Compare the bytes of two spellings of the same calculation, then make the result visible."
+  steps={[
+    { step: 1, description: 'Make a new empty directory. If this name already exists, pick another name rather than using an old file.', command: 'mkdir sum-experiment && cd sum-experiment' },
+    { step: 2, description: 'Run this in that new directory. The wx option refuses to overwrite an existing file. The brackets spread the bytes into a list of decimal values.', command: `node -e "const fs=require('node:fs'); fs.writeFileSync('sum.js','6 + 1',{flag:'wx'}); console.log([...fs.readFileSync('sum.js')])"` },
+    { step: 3, description: 'Compare the printed bytes with 54, 32, 43, 32, 49. Now run the file. Expect a quiet return to your prompt.', command: 'node sum.js' },
+    { step: 4, description: 'This time print the bytes of the shorter text and the result of the actual calculation. Which part of this command makes the answer visible?', command: `node -e "console.log([...Buffer.from('6+1')]); console.log(6+1)"` }
+  ]}
+>
+  <VerificationChecklist items={[
+    {id: 'source-bytes', label: 'I saw two spaces encoded as 32 in the file and no 32 in the shorter spelling.'},
+    {id: 'source-print', label: 'I can explain why running sum.js is quiet but console.log(6+1) prints 7.'}
+  ]} />
+</ExerciseCard>
+
+## The question we have left
+
+If the source file contains the character `+` as byte `43`, does a CPU look for `43` to know when to add? [Follow one machine instruction](/modules/00-origins/02-machine-instructions).
+
+export const quiz = [
+  {id:'source-save', question:'A script printed 7. You edit the file and save it without running it again. No watcher is running. What changed?',options:['The saved bytes, not the old output','The old output, not the file','Both the old output and the file','Neither until you restart the computer'],correctIndex:0,explanation:'Saving writes a new representation. It does not repeat an earlier execution.'},
+  {id:'source-reader', question:'An editor shows 6+1 while a JavaScript console evaluates the same text to 7. What accounts for that difference?',options:['The disk adds numbers on the second read','The CPU treats every plus byte as addition','The two programs interpret the same input differently','The file extension changed its contents'],correctIndex:2,explanation:'One program displays characters; the other applies the rules of JavaScript to them.'},
+  {id:'source-digit', question:'A UTF-8 file contains only the digit 6. A byte viewer shows 54. What did the viewer measure?',options:['The length of the file','The byte that represents the character','The number of instructions to run','The value of the expression times nine'],correctIndex:1,explanation:'The character 6 has encoding 54 in UTF-8. Reading a numeral as a number is another step.'},
+  {id:'source-empty', question:'A file contains just 9 + 1. Node exits successfully without printing 10. What is the simplest way to display the result?',options:['Rename the file','Save it twice','Remove spaces','Write console.log(9 + 1)'],correctIndex:3,explanation:'Computing a value and sending it to an output stream are separate actions.'},
+  {id:'source-delayed', question:'Your dev server reloads after every save. You stop the watcher and save again. Which outcome is consistent with how files and programs work?',options:['Saving requires a running server','The file changes, but there is no automatic reload','The saved file loses its encoding','The last server response changes retroactively'],correctIndex:1,explanation:'The watcher is the program that connects a filesystem change to an action.'}
+]

@@ -13,15 +13,29 @@ tags: ["users", "groups", "useradd", "passwd", "shadow", "sudo", "sudoers"]
 
 ## Overview
 
-A developer accidentally runs `sudo rm -rf /` and destroys the server. The post-mortem reveals that every engineer had unrestricted sudo access because "it was easier to set up." Understanding how Linux identity and privilege actually work is not optional for system administration — it is the first thing you configure when a server is provisioned.
+Your Python app reads `settings.json` in a build job, then gets `PermissionError` on the server. Same bytes, same path. **Which process asked to open the file?** A successful read by the deployment tool says nothing about a read by the running app.
 
-Linux does not think in usernames. The kernel thinks in numbers. Every access decision at the kernel level uses UIDs and GIDs. Usernames are a human-readable convenience layer on top of those numbers. This lesson explains the mechanism first, then shows you how to configure it correctly.
+The **kernel** is the privileged part of Linux that mediates access to files and devices. Programs outside it, in **user space**, include Python, your shell and account management tools. A login program or service manager sets up numeric credentials for a process: a user ID (UID), primary group ID (GID) and possibly extra groups. Children normally inherit these. When Python requests an open via a **system call** (an entry point into the kernel), the kernel checks the process credentials, not a username in an environment variable.
+
+Recall `640`: owner can read and write, group can read, everyone else has no access. Assume ordinary unprivileged processes, searchable parent directories and no additional access rules. Predict which process can read **before** a group change, then watch what changes **after** it.
+
+<Walkthrough title="One file, two readers" steps={[
+  {label: 'Inspect ownership', value: '640   1001:2000   settings.json', detail: 'ls -ln displays numbers. Owner UID 1001 wrote the file. Its owning group is 2000.'},
+  {label: 'Build succeeds', value: 'UID 1001 → owner rw-', detail: 'The build process matches the owner, so Linux uses the owner bits. It can read.'},
+  {label: 'App fails', value: 'UID 1008, groups 1008 → ---', detail: 'Neither owner nor group matches. The other bits deny read. The kernel returns EACCES, which Python exposes as PermissionError.'},
+  {label: 'Edit membership', value: 'id app → groups 1008,2000', detail: 'Adding app to group 2000 changes the account database. The old process still has only group 1008.'},
+  {label: 'Launch afresh', value: 'UID 1008, groups 1008,2000 → r--', detail: 'A manager that initializes groups from the updated database now starts a reader that matches group 2000. No need to make the file public.'}
+]} />
+
+`id app` queries account information; `id` without a name reports the current process identity. On Linux, `Uid:`, `Gid:` and `Groups:` in `/proc/PID/status` describe a live process (substitute its process number for `PID`). Compare those with `ls -ln` before changing permissions.
+
+<InlineCheck id="user-q9" />
 
 ## How It Works
 
 ### The Identity Database: /etc/passwd, /etc/shadow, /etc/group
 
-**`/etc/passwd`** is the primary user database. Despite the name, it has not stored passwords since the 1980s. It has seven colon-separated fields:
+**`/etc/passwd`** lists local accounts. `getent passwd alice` asks the system's configured lookup sources, which can also include a central directory. Read a local entry left to right, splitting on each colon:
 
 ```
 root:x:0:0:root:/root:/bin/bash
@@ -36,10 +50,10 @@ daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
 | UID | `1001` | Numeric user identity — what the kernel uses |
 | GID | `1001` | Primary group ID |
 | GECOS | `Alice Smith` | Comment field — full name, contact info |
-| home | `/home/alice` | Home directory created at login |
+| home | `/home/alice` | Configured home path; the directory may not exist yet |
 | shell | `/bin/bash` | Default shell (use `/usr/sbin/nologin` for service accounts) |
 
-The `x` in the password field means "check `/etc/shadow`." The shadow file is readable only by root (mode 640, owned by root:shadow):
+The `x` points to `/etc/shadow` for local password information. Access is restricted (for example, `640` owned by `root:shadow` also permits the `shadow` group to read). Here is a fictional entry, not something to paste into a support ticket:
 
 ```
 alice:$6$rounds=656000$salt$hash...:19000:0:99999:7:::
@@ -47,7 +61,9 @@ alice:$6$rounds=656000$salt$hash...:19000:0:99999:7:::
 
 Fields: `username : hashed-password : last-change : min-days : max-days : warn-days : inactive : expire : reserved`
 
-The hash prefix `$6$` identifies SHA-512 (the current standard). `$5$` is SHA-256. `$y$` is yescrypt (Ubuntu 22.04+, more resistant to GPU cracking). A `!` prefix means the account is locked.
+The prefix identifies a password hashing scheme: `$6$` for SHA-512-crypt, `$5$` for SHA-256-crypt, `$y$` for yescrypt. A leading `!` locks password authentication; other routes such as keys may still work.
+
+<InlineCheck id="user-q1" />
 
 **`/etc/group`** maps group names to GIDs and member lists:
 
@@ -59,7 +75,7 @@ developers:x:1002:alice,carol,dave
 
 Fields: `groupname : password : GID : member-list`
 
-<InlineCheck id="user-q1" />
+Alice's primary GID comes from her account entry, so she need not appear in that group's member list. Membership can be powerful: access to a root-operated Docker daemon can effectively grant host administration rights.
 
 ### UID Ranges and Their Meaning
 
@@ -67,16 +83,16 @@ The kernel does not distinguish "user" from "system account" — that is a conve
 
 | Range | Convention | Examples |
 |-------|------------|---------|
-| 0 | Root | `root` — unrestricted kernel access |
-| 1–99 | Static system accounts | `daemon`, `bin`, `sys` (allocated by distro) |
-| 100–999 | Dynamic system accounts | `www-data`, `mysql`, `docker` (created by packages) |
-| 1000+ | Regular user accounts | `alice`, `bob` — interactive human users |
-| 65534 | Nobody | `nobody` — processes that should have no access |
+| 0 | Root | Traditionally privileged; containers can limit or remap this ID |
+| 1–99 | Static system accounts | `daemon`, `bin`, `sys` on many distributions |
+| 100–999 | Package accounts | Often allocated when installing services |
+| 1000+ | Common starting point for human accounts | Check local allocation policy; some IDs are reserved |
+| 65534 | Nobody | `nobody` still has access to public files |
 
 When `ls -l` shows `alice` as owner, it is looking up UID 1001 in `/etc/passwd` and printing the username. If the file was created on a different system where UID 1001 belonged to someone else, you will see that different username — the UID is what the kernel stored, not the name.
 
 <Callout type="deep-dive" title="UIDs, GIDs, and File Permissions">
-In the Linux Fundamentals lesson on file permissions, you learned that permission checks compare UIDs and GIDs — not names. That same principle applies here: when the kernel evaluates whether process UID 1001 can read a file owned by UID 1001, it sees a match and grants access. The mapping from UID 1001 to username `alice` is only used by tools like `ls -l` to display human-readable output.
+A match selects a permission class; it does not grant access on its own. Even if everyone else can read, an ordinary owner facing mode `004` gets the owner bits `---`, not a second try with the other bits.
 
 This has a practical consequence: if you copy files between systems with different `/etc/passwd` configurations, ownership can appear to change — because the same UID now maps to a different username. Always verify ownership by UID number when migrating systems.
 </Callout>
@@ -88,10 +104,10 @@ This has a practical consequence: if you copy files between systems with differe
 `sudo` allows a user to run a command with elevated privileges (typically as root). The mechanism:
 
 1. You run `sudo systemctl restart nginx`
-2. `sudo` reads `/etc/sudoers` to check if your user is allowed to run that command
-3. PAM authenticates you (typically by checking your password against `/etc/shadow`)
-4. If both checks pass, `sudo` forks a child process with UID 0 (root) and executes the command
-5. The parent (`sudo`) logs the action to syslog
+2. `sudo`, normally installed to run with special privileges, consults its policy (often `/etc/sudoers`). **Authorization** asks whether you may run this exact command as the target user.
+3. **Authentication** asks who you are. When required, PAM (pluggable authentication modules) can check your password. A cached authorization timestamp or `NOPASSWD` can avoid a prompt.
+4. If allowed, `sudo` arranges for the command to run with the target credentials. Your shell keeps its original UID. Here `systemctl` asks a separate service manager to perform the restart.
+5. The configured logging backend can record the invocation. That record alone doesn't prove the app came back healthy.
 
 The `/etc/sudoers` file controls exactly who can do what:
 
@@ -112,22 +128,22 @@ alice   ALL=(root) NOPASSWD: /bin/systemctl restart nginx
 ```
 
 <Callout type="warning" title="Never Edit /etc/sudoers Directly">
-Always use `visudo` to edit `/etc/sudoers`. `visudo` opens the file in your editor and validates syntax before saving. A syntax error in `/etc/sudoers` causes `sudo` to refuse ALL commands — including attempts to fix the file. Without `sudo`, you cannot become root unless you have direct root access or can boot into recovery mode. The `visudo` validation step is what prevents this lockout scenario.
+Use `visudo` for syntax validation and locking. A bad policy can lock you out even if its syntax is valid. Keep a recovery session open while checking the effective grants with `sudo -l -U deploy`.
 </Callout>
 
-The preferred pattern for managing sudo grants is drop-in files in `/etc/sudoers.d/`. Each file in that directory is included automatically. This avoids touching the main sudoers file:
+If the main policy includes `/etc/sudoers.d`, isolate the grant with `visudo -f /etc/sudoers.d/deploy`, then check the combined policy with `visudo -c`. Use a root-owned file with mode `0440`; names containing a dot or ending in `~` are normally skipped. A typical entry on a systemd host:
 
-```bash
-# Create a drop-in file for the deploy user
-echo "deploy ALL=(root) NOPASSWD: /bin/systemctl restart myapp" > /etc/sudoers.d/deploy
-chmod 440 /etc/sudoers.d/deploy
+```text
+deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapp.service
 ```
+
+Check the executable path locally. A continuous integration and delivery (CI/CD) pipeline might test code as one user, deploy it as `deploy`, then run it as `app`. Keep the unit and any privileged startup code outside the deploy user's write access. Permission to restart a root service **plus** permission to replace its program effectively grants root. Also check for broader grants: in the earlier example Alice already belongs to `%sudo`.
 
 <InlineCheck id="user-q3" />
 
 ### useradd vs adduser
 
-**`useradd`** is the low-level system call wrapper — available on all Linux distributions, configurable, but requires explicit flags:
+**`useradd`** is a user-space tool from the shadow utilities. There is no kernel call for creating a named account. The tool updates local files and can create a home directory:
 
 ```bash
 useradd -m -s /bin/bash -c "Alice Smith" alice
@@ -144,6 +160,10 @@ adduser alice   # prompts for password, GECOS, creates home dir automatically
 
 For automation and scripts, use `useradd` with explicit flags. For interactive admin tasks on Debian/Ubuntu, `adduser` is faster.
 
+<InlineCheck id="user-q10" />
+
+For an existing account, `usermod -G backend-team devuser` sets the **whole supplementary list**. If it used to be `reports,qa`, both disappear. `usermod -aG backend-team devuser` appends instead, giving `reports,qa,backend-team`. Neither changes the primary GID or retroactively edits a running session.
+
 <InlineCheck id="user-q4" />
 
 ## Hands-On Exercise
@@ -157,20 +177,20 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
   steps={[
     {
       step: 1,
-      description: "Launch the lab container. The sysadmin lab image has sudo, passwd, and all user management tools pre-installed.",
-      command: "docker run --rm -it ubuntu:22.04 bash",
+      description: "Launch an isolated container without host mounts. Inside it, install sudo and passwd before continuing. Run all remaining steps only in this disposable root shell; exit after the checklist.",
+      command: "docker run --rm -it ubuntu:22.04 bash -c 'apt-get update && apt-get install -y sudo passwd && exec bash'",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI, which communicates with the Docker daemon to manage images and containers." },
         { token: "run", description: "Creates and starts a new container from the specified image." },
         { token: "--rm", description: "Automatically removes the container when it exits, keeping the system clean after the session." },
         { token: "-it", description: "Allocates a pseudo-TTY and keeps stdin open so you can interact with the container shell." },
-        { token: "ubuntu:22.04", description: "Specifies the image to use — Ubuntu 22.04 LTS, which includes all standard user management tools." },
+        { token: "ubuntu:22.04", description: "A minimal Ubuntu user space that shares the Docker host kernel." },
         { token: "bash", description: "Overrides the default container command and starts an interactive Bash shell inside the container." }
       ]
     },
     {
       step: 2,
-      description: "Create the new user account with a home directory and bash shell. The -m flag creates /home/devuser. Without -m, no home directory is created.",
+      description: "Request a home directory explicitly with -m instead of relying on local defaults.",
       command: "useradd -m -s /bin/bash -c 'Backend Developer' devuser",
       annotations: [
         { token: "useradd", description: "Creates a new user account by adding entries to /etc/passwd, /etc/shadow, and /etc/group." },
@@ -194,12 +214,11 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
     },
     {
       step: 4,
-      description: "Set a temporary password. In production, use a strong random password and require the user to change it on first login (passwd -e devuser).",
-      command: "echo 'devuser:TempPass123!' | chpasswd",
+      description: "Enter a disposable lab password twice. Input stays hidden and out of shell history. Never use a real credential.",
+      command: "passwd devuser",
       annotations: [
-        { token: "echo", description: "Writes its argument text to standard output, which is piped to chpasswd as input." },
-        { token: "'devuser:TempPass123!'", description: "The username and password in colon-separated format that chpasswd expects for non-interactive password setting." },
-        { token: "chpasswd", description: "Reads username:password pairs from stdin and updates the hashed password in /etc/shadow for each account." }
+        { token: "passwd", description: "Prompts interactively and updates the password record." },
+        { token: "devuser", description: "Selects the new account rather than root." }
       ]
     },
     {
@@ -234,50 +253,37 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
     },
     {
       step: 8,
-      description: "Create a sudoers drop-in file to grant devuser the ability to restart the application service without a password. The 440 permission is required — sudo refuses world-readable sudoers files.",
-      command: "echo 'devuser ALL=(root) NOPASSWD: /bin/systemctl restart myapp' > /etc/sudoers.d/devuser && chmod 440 /etc/sudoers.d/devuser",
+      description: "This container runs Bash, not systemd. Grant only a harmless identity query instead of a restart. Stage and validate the policy before installing it as root.",
+      command: "printf '%s\\n' 'devuser ALL=(root) NOPASSWD: /usr/bin/id -u' > /root/grant && visudo -cf /root/grant && install -m 0440 /root/grant /etc/sudoers.d/devuser",
       annotations: [
-        { token: "echo", description: "Writes the sudoers rule text to standard output so it can be redirected into the drop-in file." },
-        { token: "'devuser ALL=(root) NOPASSWD: /bin/systemctl restart myapp'", description: "The sudoers rule granting devuser passwordless permission to run only the myapp restart command as root." },
-        { token: ">", description: "Redirects stdout to a file, creating the file if it does not exist or overwriting it if it does." },
-        { token: "/etc/sudoers.d/devuser", description: "The drop-in file path — sudo automatically includes all files in /etc/sudoers.d/ when evaluating permissions." },
-        { token: "&&", description: "Runs the next command only if the previous command exited with success, ensuring chmod only runs after the file is created." },
-        { token: "chmod", description: "Changes the file permission bits of the specified file." },
-        { token: "440", description: "Sets the file to read-only for owner and group, with no permissions for others — required by sudo to prevent privilege escalation." },
-        { token: "/etc/sudoers.d/devuser", description: "The drop-in sudoers file to apply the 440 permission to." }
+        { token: "visudo -cf", description: "Checks the named file without activating it." },
+        { token: "install -m 0440", description: "Copies with read permission for owner and group only." }
       ]
     },
     {
       step: 9,
-      description: "Verify the sudoers drop-in file syntax. visudo -c checks all sudoers files including the /etc/sudoers.d/ directory.",
-      command: "visudo -c",
+      description: "Check the combined policy and list the precise permitted command.",
+      command: "visudo -c && sudo -l -U devuser",
       annotations: [
-        { token: "visudo", description: "The safe editor for sudoers files — validates syntax before saving to prevent lockout scenarios." },
-        { token: "-c", description: "Runs in check-only mode, parsing all sudoers files and reporting syntax errors without opening an editor." }
+        { token: "visudo -c", description: "Parses the active sudoers configuration." },
+        { token: "-U devuser", description: "Lists permissions for the named user." }
       ]
     },
     {
       step: 10,
-      description: "Examine what was created in /etc/passwd and /etc/shadow for devuser.",
-      command: "grep devuser /etc/passwd && grep devuser /etc/shadow | cut -d: -f1-3",
+      description: "Expect a nonzero UID, then 0, then the same nonzero UID. Only the middle command runs as root. Check password status without printing a hash.",
+      command: "sudo -u devuser sh -c 'id -u; sudo -n /usr/bin/id -u; id -u'\npasswd -S devuser",
       annotations: [
-        { token: "grep", description: "Searches file contents and prints lines matching the given pattern." },
-        { token: "devuser", description: "The pattern to search for — matches the account entry for the newly created user." },
-        { token: "/etc/passwd", description: "The primary user account database containing seven fields: username, password placeholder, UID, GID, GECOS, home, shell." },
-        { token: "&&", description: "Runs the next command only if the previous command exited with success, chaining both lookups together." },
-        { token: "grep", description: "Searches file contents and prints lines matching the given pattern." },
-        { token: "devuser", description: "The pattern to search for in /etc/shadow — matches the hashed password entry for devuser." },
-        { token: "/etc/shadow", description: "The shadow password file — stores hashed passwords and aging policy, readable only by root." },
-        { token: "cut", description: "Extracts specific fields from each input line by splitting on a delimiter character." },
-        { token: "-d:", description: "Sets the field delimiter to colon, matching the colon-separated format of /etc/shadow entries." },
-        { token: "-f1-3", description: "Selects fields 1 through 3 — username, hashed password, and last-changed date — omitting sensitive aging fields." }
+        { token: "-u devuser", description: "Runs the whole demonstration shell as devuser." },
+        { token: "sudo -n", description: "Fails rather than prompting if the passwordless rule does not match." },
+        { token: "passwd -S", description: "Shows status and aging information, not password material." }
       ]
     }
   ]}
 >
   <ScenarioQuestion
-    question="You ran useradd without the -m flag by mistake. devuser was created but has no home directory. Another engineer says just run mkdir /home/devuser and chown devuser:devuser /home/devuser. Is that sufficient, or does something else need to happen?"
-    answer="mkdir and chown are necessary but not sufficient. The home directory also needs the correct skeleton files — bash configuration files (.bashrc, .bash_profile, .profile) that a new shell session expects. Without them, devuser will get a bare shell with no history settings, aliases, or PATH configuration. The correct fix is to copy the skeleton from /etc/skel into the new home directory: cp -r /etc/skel/. /home/devuser/ and then chown -R devuser:devuser /home/devuser/. This ensures the user gets the same default dotfiles that useradd -m would have created."
+    question="An account has a home path but the directory is missing. What do mkdir and chown leave for you to check?"
+    answer="Check the intended primary group, directory permissions and any required starter files from /etc/skel. Bash can run without those files, but the user may miss site defaults. Creating the account with useradd -m handles this setup together."
   />
   <ScenarioQuestion
     question="A colleague used usermod -G backend-team devuser instead of usermod -aG backend-team devuser. devuser was already in the sudo group. What happened to their sudo access, and how would you fix it without re-adding them manually to each lost group?"
@@ -315,7 +321,7 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
   />
 </ExerciseCard>
 
-<InlineCheck id="user-q9" />
+When done, `exit` removes this container. In the next lesson, watch how a service manager chooses the identity of a process even when the person starting it is root.
 
 ## Quick Reference
 
@@ -326,8 +332,8 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
       items: [
         { command: "useradd -m -s /bin/bash <user>", description: "Create user with home directory and bash shell", example: "useradd -m -s /bin/bash alice" },
         { command: "passwd <user>", description: "Set or change a user's password interactively", example: "passwd alice" },
-        { command: "echo '<user>:<pass>' | chpasswd", description: "Set password non-interactively (for scripts)", example: "echo 'alice:secret' | chpasswd" },
-        { command: "usermod -aG <group> <user>", description: "Add user to supplementary group (-a preserves existing groups)", example: "usermod -aG sudo alice" },
+        { command: "passwd -S <user>", description: "Check password status without displaying hashes", example: "passwd -S alice" },
+        { command: "usermod -aG <group> <user>", description: "Add user to supplementary group (-a preserves existing groups)", example: "usermod -aG developers alice" },
         { command: "userdel -r <user>", description: "Delete user and their home directory (-r removes home)", example: "userdel -r alice" },
         { command: "id <user>", description: "Show UID, GID, and all supplementary groups", example: "id alice" },
       ]
@@ -338,15 +344,14 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
         { command: "groupadd <group>", description: "Create a new group", example: "groupadd developers" },
         { command: "groupdel <group>", description: "Delete a group", example: "groupdel old-team" },
         { command: "groups <user>", description: "List all groups a user belongs to", example: "groups alice" },
-        { command: "grep <group> /etc/group", description: "Show group entry including all members", example: "grep sudo /etc/group" },
+        { command: "getent group <group>", description: "Look up a group and its explicit membership list", example: "getent group sudo" },
       ]
     },
     {
       title: "Identity Files",
       items: [
         { command: "grep <user> /etc/passwd", description: "Show user's account entry (7 fields)", example: "grep alice /etc/passwd" },
-        { command: "grep <user> /etc/shadow", description: "Show user's password entry (requires root)", example: "grep alice /etc/shadow" },
-        { command: "cat /etc/group | grep <user>", description: "Find all groups a user is a member of", example: "cat /etc/group | grep alice" },
+        { command: "id", description: "Compare live credentials with account lookups", example: "id" },
       ]
     },
     {
@@ -361,7 +366,7 @@ For automation and scripts, use `useradd` with explicit flags. For interactive a
   ]}
 />
 
-<InlineCheck id="user-q10" />
+<InlineCheck id="user-q8" />
 
 export const quiz = [
   {
@@ -369,16 +374,16 @@ export const quiz = [
     question: "What does the 'x' in the password field of /etc/passwd indicate?",
     options: [
       "The account is locked and cannot log in",
-      "The password is stored in /etc/shadow",
+      "Look in /etc/shadow for the local password record",
       "The account uses an external authentication provider",
       "No password is required for this account"
     ],
     correctIndex: 1,
-    explanation: "The 'x' in the second field of /etc/passwd is a placeholder that tells the system the actual password hash is stored in /etc/shadow. This separation exists because /etc/passwd must be world-readable (many programs need to look up usernames), while /etc/shadow is readable only by root.",
+    explanation: "Programs can look up account names and numbers without access to restricted password records. The x alone does not say whether password login works.",
   },
   {
     id: "user-q2",
-    question: "What UID range does Linux conventionally assign to regular interactive user accounts?",
+    question: "Under the usual Ubuntu allocation policy, where do UIDs for ordinary interactive accounts start?",
     options: [
       "0 to 99",
       "100 to 999",
@@ -386,7 +391,7 @@ export const quiz = [
       "500 to 999"
     ],
     correctIndex: 2,
-    explanation: "Regular interactive user accounts are assigned UIDs of 1000 and above by convention. UIDs 0 is reserved for root, 1-99 for static system accounts allocated by the distribution, and 100-999 for dynamic system accounts created by packages. This separation makes it easy to distinguish human users from service accounts.",
+    explanation: "1000 is a common starting point, not a kernel rule. Check local policy, reserved IDs and the account itself rather than inferring privileges from a number.",
   },
   {
     id: "user-q3",
@@ -394,11 +399,11 @@ export const quiz = [
     options: [
       "nano /etc/sudoers, because it highlights syntax errors automatically",
       "vim /etc/sudoers, because it locks the file to prevent concurrent edits",
-      "visudo, because it validates syntax before saving and prevents lockout",
+      "visudo, because it checks syntax and reduces lockout risk",
       "sudo cat /etc/sudoers, because it requires elevated privileges to read"
     ],
     correctIndex: 2,
-    explanation: "You must use visudo because it validates the sudoers file syntax before saving. A syntax error in /etc/sudoers causes sudo to refuse all commands — including attempts to fix the file — which creates a lockout scenario requiring console or recovery access. visudo's validation step is the safety net that prevents this.",
+    explanation: "visudo checks syntax and locks the file during editing. Also review permissions: a perfectly valid rule can still grant too much or lock out an administrator.",
   },
   {
     id: "user-q4",
@@ -422,11 +427,11 @@ export const quiz = [
       "The account was created with useradd version 6"
     ],
     correctIndex: 2,
-    explanation: "The '$6$' prefix identifies the hashing algorithm: $6$ means SHA-512, which is the current standard. $5$ means SHA-256 and $y$ indicates yescrypt (used in Ubuntu 22.04 and later, more resistant to GPU cracking). A '!' prefix means the account is locked rather than having a valid hash.",
+    explanation: "The prefix identifies SHA-512-crypt. Defaults vary by distribution. A leading ! disables the password, not necessarily every login method.",
   },
   {
     id: "user-q6",
-    question: "Why does the lesson recommend using /etc/sudoers.d/ drop-in files instead of editing /etc/sudoers directly?",
+    question: "Why use a separate /etc/sudoers.d/ drop-in for a deployment account when the main sudoers policy includes that directory?",
     options: [
       "Drop-in files are automatically validated on every sudo invocation",
       "Drop-in files allow granting sudo access without root privileges",
@@ -450,15 +455,15 @@ export const quiz = [
   },
   {
     id: "user-q8",
-    question: "What permission bits does a sudoers drop-in file in /etc/sudoers.d/ require, and what happens if they are wrong?",
+    question: "Which conventional sudoers drop-in mode allows owner and group to read, no one to write, and others no access?",
     options: [
       "644 (world-readable), otherwise sudo cannot read the file",
-      "440 (read-only for owner and group), otherwise sudo ignores or rejects the file",
+      "0440 (read-only for owner and group)",
       "755 (executable for all), otherwise sudo cannot invoke the grant",
       "600 (root read/write only), otherwise unprivileged users can modify it"
     ],
     correctIndex: 1,
-    explanation: "Sudoers drop-in files must be mode 440 — read-only for owner and group, with no permissions for others. If the file is world-readable or group-writable, sudo treats it as unsafe and ignores it entirely, silently removing the sudo grant. The 440 permission is the required setting to prevent privilege escalation through file modification.",
+    explanation: "Each 4 gives read permission. Use root ownership and conventional 0440 permissions. Unsafe write access is a different issue from readability; 0440 is not the only mode sudo may accept.",
   },
   {
     id: "user-q9",
@@ -474,7 +479,7 @@ export const quiz = [
   },
   {
     id: "user-q10",
-    question: "Which flag does useradd require to create the user's home directory at /home/username?",
+    question: "Which useradd flag explicitly requests creation of the home directory, independent of the default?",
     options: [
       "-h (home directory path)",
       "-m (make home directory)",
@@ -482,6 +487,6 @@ export const quiz = [
       "-c (create home)"
     ],
     correctIndex: 1,
-    explanation: "The -m flag tells useradd to create the home directory at /home/username if it does not already exist. Without -m, no home directory is created — the account exists in /etc/passwd but has no home directory. The -d flag specifies a custom home directory path but still requires -m to actually create it.",
+    explanation: "Use -m to request creation. The -d flag selects the path. Without an explicit creation flag, behavior depends on local policy.",
   },
 ]

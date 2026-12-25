@@ -13,34 +13,23 @@ tags: ["modules", "reusability", "composition", "registry", "root-module", "chil
 
 ## Overview
 
-The exercises so far have put everything in one place: a single working directory with `main.tf`, `variables.tf`, and `outputs.tf`. That works for a single container. It does not work when you need to provision a frontend, an API server, a database, and a cache — each with its own configuration. Without modules, you would copy-paste the same resource blocks repeatedly, changing only a few values. Any change to the common pattern means updating every copy.
+You need two copies of the same service. Both should bind only to the local machine. Each needs a different host port and Docker name. Which values belong in one shared definition, and which should the caller supply?
 
-Modules are OpenTofu's answer to this problem. A module is a directory of `.tf` files with a defined interface — inputs (variables) and outputs. You define it once, call it multiple times with different inputs, and get different infrastructure each time. This lesson explains the mechanism: what root and child modules are, how variable passing works, how outputs compose, and when to use registry modules vs local ones.
+A **module** is a directory of configuration with inputs and outputs. Like a function it lets you name a reusable pattern. Unlike a normal function, its call label becomes part of the persistent address OpenTofu uses to find existing objects. We'll trace that address from the call through the plan and back to a result.
 
 ## How It Works
 
 ### Root Module vs Child Module
 
-Every OpenTofu working directory is a **root module** — the set of `.tf` files in the directory where you run `tofu plan` and `tofu apply`. The root module is your entry point: it defines the terraform block, providers, and calls to other modules.
+When you plan from `docker/iac/03-modules/`, the `.tf` files there make up the **root module**. OpenTofu doesn't recursively load subdirectories as more root files. We'll prepare that directory before running commands.
 
-A **child module** is a directory of `.tf` files that another module calls via a `module` block. The child module does not have a `terraform {}` or `provider {}` block — it inherits the providers from its caller. It has its own `variables.tf` (the input interface) and `outputs.tf` (the output interface).
+A `module` block explicitly calls a **child module**. Here the directory `modules/web-container/` has its own inputs (`variables.tf`), implementation (`main.tf`) and results (`outputs.tf`). The child can't read a parent's variables by name; pass the values in the call.
 
-```
-docker/iac/03-modules/          ← Root module (where you run tofu apply)
-├── main.tf                     ← Calls child modules
-├── terraform.tfstate           ← State is always in the root module
-└── modules/
-    └── web-container/          ← Child module
-        ├── main.tf             ← The implementation
-        ├── variables.tf        ← The input interface
-        └── outputs.tf          ← The output interface
-```
-
-State always lives in the root module. The root module's `terraform.tfstate` tracks all resources created by all modules it calls.
+One root run tracks both calls in **one state**. With the default local backend and workspace, that's `terraform.tfstate` in the root directory. With remote storage, both still share the selected state. Don't run `apply` inside the child: that treats it as a different root.
 
 <InlineCheck id="tfmod-q2" />
 
-### The module{} Block: Calling a Child Module
+### The `module` block: calling a child
 
 You call a child module with a `module` block in the root module's `main.tf`:
 
@@ -72,13 +61,38 @@ module "api" {
 }
 ```
 
-OpenTofu runs both module calls. Each creates its own `docker_image` and `docker_container` resources. With two module calls, `tofu plan` shows 4 resources to create (2 images + 2 containers).
+Suppose each call declares one `docker_image` and one `docker_container`. Will the second use of the same source overwrite the first? Follow the prefix OpenTofu puts on each address. The short IDs below illustrate a successful run.
+
+<Walkthrough title="Two calls, one implementation" steps={[
+  {label: 'Bind inputs', value: 'frontend: 8081, api: 8082', detail: 'Inside each copy the expression var.external_port has a different value. Both can use internal port 80 because each has its own container network space.'},
+  {label: 'Expand', value: 'module.frontend.docker_image.image', detail: 'The frontend call contributes an image address and a container address. The api call contributes two more, each beginning with module.api.'},
+  {label: 'Plan', value: '4 to add, 0 to destroy', detail: 'With empty state each address needs a create. The two image resources refer to the same tag. Docker can reuse the same cached image bytes.'},
+  {label: 'Record', value: 'learn-frontend: c31d', detail: 'The first container ID is recorded under module.frontend.docker_container.container. Its name and host port must still be free in Docker.'},
+  {label: 'Compare', value: 'learn-api: d82f', detail: 'The other ID belongs to module.api.docker_container.container. A later edit of just the api port targets this container, not the frontend.'}
+]} />
+
+That's four **tracked instances**, not two different nginx builds. The shared tag is a lab simplification; in a real design give a shared image one owner in the root and pass its ID into each child. That design would track one image and two containers, three addresses. Different call labels don't prevent a Docker name collision or permit two listeners on the same host IP and port.
 
 <InlineCheck id="tfmod-q1" />
 
 ### Child Module Structure
 
-The child module looks like a regular OpenTofu configuration, minus the `terraform {}` and `provider {}` blocks:
+Each module declares its own **provider requirement**. The root supplies the **configuration** (for example the Docker endpoint) that its children can inherit. The distinction matters for `kreuzwerker/docker`: without a source declaration in the child, the default lookup can assume `hashicorp/docker`, a different provider.
+
+**Required lab setup:** the supplied child directory omits this requirement. In your practice copy create `modules/web-container/versions.tf` with the following content before `tofu init`. Keep the existing root requirement and `provider "docker" {}`.
+
+```hcl
+terraform {
+  required_providers {
+    docker = {
+      source  = "registry.opentofu.org/kreuzwerker/docker"
+      version = ">= 3.9.0"
+    }
+  }
+}
+```
+
+The root selects exactly `3.9.0`, which satisfies the child's minimum. Both refer to the same provider source. No second socket configuration is needed. Here are the other child files, with a loopback-only binding added to `ports` for the exercise:
 
 ```hcl
 # modules/web-container/variables.tf
@@ -95,7 +109,6 @@ variable "image_name" {
 variable "internal_port" {
   type        = number
   description = "Port exposed inside the container"
-  default     = 80
 }
 
 variable "external_port" {
@@ -116,6 +129,7 @@ resource "docker_container" "container" {
   image = docker_image.image.image_id
 
   ports {
+    ip       = "127.0.0.1"
     internal = var.internal_port
     external = var.external_port
   }
@@ -135,22 +149,18 @@ output "container_name" {
 }
 ```
 
-The child module's variables are the function parameters. The child module's outputs are the return values.
-
-<Callout type="deep-dive" title="Modules Are Functions for Infrastructure">
-Modules are to OpenTofu what functions are to programming. The module's `variables.tf` is the function signature — it defines what inputs the module accepts. The `main.tf` is the implementation — it creates the infrastructure. The `outputs.tf` is the return value — it exposes results to the caller.
-
-Just like a function can be called multiple times with different arguments, a module can be called multiple times (via separate `module` blocks) with different variable values to produce different infrastructure. And just like a well-designed function hides complexity behind a clean interface, a well-designed module hides resource creation details behind a simple set of inputs.
-</Callout>
+All four variables here are required: none has a default. The root calls supply all four. The child keeps `ip` fixed, so a single decision protects both ports. A later edit to that shared setting can affect **both** containers. Look at the full address of every proposed replacement before approving.
 
 <InlineCheck id="tfmod-q7" />
 
 ### Accessing Module Outputs
 
-In the root module, you access a child module's outputs via `module.LABEL.output_name`:
+A **state address** such as `module.frontend.docker_container.container` identifies a managed object for inspection. An **output expression** such as `module.frontend.container_id` reads a value the child chose to expose. The root can't reach into the child's implementation as though it were another root file.
+
+The supplied root has no output declarations. To make both IDs available via `tofu output`, add these blocks to a new `outputs.tf` in the **root**:
 
 ```hcl
-# In root main.tf — referencing the frontend module's output
+# docker/iac/03-modules/outputs.tf
 output "frontend_container_id" {
   value = module.frontend.container_id
 }
@@ -160,40 +170,50 @@ output "api_container_id" {
 }
 ```
 
-You can also pass one module's output as input to another module — this is module composition:
-
-```hcl
-module "network" {
-  source = "./modules/docker-network"
-  name   = "learn-net"
-}
-
-module "frontend" {
-  source      = "./modules/web-container"
-  name        = "learn-frontend"
-  network_id  = module.network.network_id   # output of network module
-  external_port = 8081
-}
-```
-
-OpenTofu understands dependencies between module calls and creates them in the correct order.
+If the frontend ID is `c31d…`, the child returns it as `container_id`, the root exposes it as `frontend_container_id`, and `tofu output -raw frontend_container_id` prints `c31d…` after apply. Exposing a value adds no Docker resource.
 
 <InlineCheck id="tfmod-q5" />
 
-### The terraform{} Block in Root vs Child Modules
+### Passing a result to another module
 
-The root module has the `terraform {}` block with `required_providers`. Child modules do **not** declare providers — they inherit them from the root module. This is intentional: the root module owns the provider configuration, and child modules use whatever providers the root declares.
+Here's an alternative design for reading, not another lab requirement. A network module returns an ID. A service module accepts that ID. To make the dependency concrete, these are the relevant lines **inside** those two cloud modules:
 
-If a child module needs a provider the root hasn't declared, OpenTofu will error at `tofu init`. The fix is always to add the provider declaration to the root module's `terraform {}` block.
+```hcl
+# Inside the network module; aws_subnet.app is declared there.
+output "subnet_id" {
+  value = aws_subnet.app.id
+}
+```
+
+```hcl
+# Inside the service module
+variable "subnet_id" { type = string }
+
+# In its aws_instance resource:
+# subnet_id = var.subnet_id
+```
+
+The caller supplies `subnet_id = module.network.subnet_id` inside the service call. A subnet is a portion of a cloud network; the virtual machine needs its ID to attach to it. The reference joins the two dependency graphs: the machine must wait for the subnet, not necessarily for unrelated network work. Hard-coding yesterday's ID would lose that relationship.
+
+The same logic protects a refactor. If you rename the `frontend` call to `site` and change all output references, the prefix still changes in state. Preserve the old identity with a root mapping:
+
+```hcl
+moved {
+  from = module.frontend
+  to   = module.site
+}
+```
+
+With unchanged arguments and no drift, look for moves rather than destruction. A call label is a persistent address, not merely a local function name.
 
 ### Registry Modules vs Local Modules
 
 Local modules (`source = "./modules/name"`) are defined in your repository. They are transparent — you can read every `.tf` file to understand exactly what they create.
 
-Registry modules (`source = "registry.opentofu.org/namespace/module-name/provider"`) are published by the community or vendors. They work the same way but the implementation lives on the registry server, downloaded during `tofu init`.
+A registry indexes published module packages. `tofu init` downloads the selected code for inspection. The address includes a module name and target provider. For example, this illustrates an AWS virtual private cloud (VPC), a network isolated within a cloud account. It's **not part of the Docker lab**; applying cloud modules can incur charges.
 
 ```hcl
-# Example: a hypothetical registry module
+# Registry source and inputs, for reading only
 module "vpc" {
   source  = "registry.opentofu.org/terraform-aws-modules/vpc/aws"
   version = "5.5.2"
@@ -203,7 +223,7 @@ module "vpc" {
 }
 ```
 
-Version constraints for registry modules follow the same syntax as provider versions: `"5.5.2"` for exact, `"~> 5.5"` for patch-only updates, `">= 5.0.0, < 6.0.0"` for a range.
+`"5.5.2"` selects exactly that release. `"~> 5.5.2"` permits patch releases starting at 5.5.2 but below 5.6.0. `"~> 5.5"` permits versions starting at 5.5 and below 6.0. The provider lock file doesn't pin module packages; select and review module versions separately.
 
 In production codebases, private modules are often stored in git repositories and referenced with git source URLs:
 
@@ -213,13 +233,7 @@ module "vpc" {
 }
 ```
 
-The `//vpc` selects the `vpc` subdirectory within the repository. The `?ref=v2.1.0` pins to a git tag.
-
-<Callout type="tip" title="Start with Local Modules">
-Start with local modules (`source = "./modules/name"`) before using registry modules. Local modules let you see exactly what is inside — every resource, every variable, every output. Registry modules are convenient for production use but hide the implementation, which makes them harder to debug and learn from.
-
-Once you understand how a module category works (VPC modules, ECS modules, etc.), using registry modules is appropriate. But for learning — always start local.
-</Callout>
+The `//vpc` selects the `vpc` subdirectory. `?ref=v2.1.0` selects a Git tag. A tag can be moved; a full commit ID fixes the revision. Start with a small local module so you can follow every reference. For external modules inspect the downloaded code and its provider requirements before allowing changes.
 
 <InlineCheck id="tfmod-q8" />
 
@@ -240,9 +254,40 @@ tofu init
 # - Installing kreuzwerker/docker v3.9.0...
 ```
 
-OpenTofu registers each module call (frontend + api both using `web-container`), then downloads providers. A `.terraform/modules/` directory is created alongside `.terraform/providers/`.
+Local relative paths resolve from the **calling** module. Their files are used in place. `init` records the calls and installs remote dependencies. Run it after adding a call or changing a source, then `tofu validate` to catch missing arguments.
+
+If a third independent call with a free name and port is added to this lab after an otherwise unchanged apply, expect **two more** resource addresses. An unexpected frontend replacement is reason to stop and check whether you also edited the shared child.
 
 ## Hands-On Exercise
+
+Use a fresh practice copy, OpenTofu, `curl` and a disposable local Docker daemon. Verify the provider points at that daemon and that `learn-frontend`, `learn-api`, 8081 and 8082 are unused. Both endpoints will serve nginx, not a real API.
+
+**Setup in `docker/iac/03-modules/`:** add `ip = "127.0.0.1"` inside `ports` in `modules/web-container/main.tf`. If you haven't already created the two new files, here are their complete contents for easy copying:
+
+```hcl
+# modules/web-container/versions.tf
+terraform {
+  required_providers {
+    docker = {
+      source  = "registry.opentofu.org/kreuzwerker/docker"
+      version = ">= 3.9.0"
+    }
+  }
+}
+```
+
+```hcl
+# outputs.tf in the root, NOT the child
+output "frontend_container_id" {
+  value = module.frontend.container_id
+}
+
+output "api_container_id" {
+  value = module.api.container_id
+}
+```
+
+Start the exercise commands from the repository root.
 
 <ExerciseCard
   title="Compose Infrastructure with Reusable Modules"
@@ -262,18 +307,18 @@ OpenTofu registers each module call (frontend + api both using `web-container`),
     },
     {
       step: 3,
-      description: "Read the child module's main.tf — the implementation that creates docker_image and docker_container resources from the input variables.",
-      command: "cat modules/web-container/main.tf"
+      description: "Confirm the child requires kreuzwerker/docker, binds to 127.0.0.1 and exports container_id. If versions.tf is missing, create it using the requirement in Child Module Structure.",
+      command: "cat modules/web-container/versions.tf modules/web-container/main.tf modules/web-container/outputs.tf"
     },
     {
       step: 4,
       description: "Read the root main.tf — it calls the web-container module twice (frontend on port 8081, api on port 8082) with different input values.",
-      command: "cat main.tf"
+      command: "cat main.tf outputs.tf"
     },
     {
       step: 5,
       description: "Initialize OpenTofu. Notice the output shows it is initializing both module calls (frontend and api) before downloading providers.",
-      command: "tofu init"
+      command: "tofu init && tofu validate"
     },
     {
       step: 6,
@@ -282,13 +327,13 @@ OpenTofu registers each module call (frontend + api both using `web-container`),
     },
     {
       step: 7,
-      description: "Apply the plan. Both containers will be created. Notice the output values — they come from the module outputs.",
+      description: "Review the fresh plan. Confirm only the four expected creates and loopback bindings. Note the two different IDs exposed by the root.",
       command: "tofu apply"
     },
     {
       step: 8,
-      description: "Verify both containers are running and on their respective ports.",
-      command: "docker ps"
+      description: "Match the two module prefixes to the four state addresses. Compare the frontend output with Docker's ID.",
+      command: "tofu state list && tofu output frontend_container_id && docker ps --no-trunc"
     },
     {
       step: 9,
@@ -297,18 +342,18 @@ OpenTofu registers each module call (frontend + api both using `web-container`),
     },
     {
       step: 10,
-      description: "Clean up both containers.",
+      description: "Finish the checklist, then approve removal of only the four lab addresses. Docker keeps the cached image.",
       command: "tofu destroy"
     }
   ]}
 >
   <ScenarioQuestion
-    question="The tofu plan output shows 4 resources to create, with names like module.frontend.docker_image.image and module.api.docker_container.container. Your colleague asks why the resource names have module.frontend and module.api prefixes instead of plain docker_container.web. What does this naming tell you about how OpenTofu tracks resources created by modules?"
-    answer="OpenTofu uses the full module path as a namespace prefix in resource addresses. When the root module calls module frontend and module api, every resource created inside the web-container module gets prefixed with the calling module's label. The docker_container resource inside the module is named container in main.tf, so when called as module.frontend, its full address is module.frontend.docker_container.container. This namespace isolation is essential: both module calls use the same child module with the same internal resource names, but OpenTofu tracks them as completely separate state entries because their module paths differ. Without this namespacing, both frontend and api module calls would create resources with the same address, causing state conflicts. This is also how tofu state list shows module resources — you will see module.frontend.docker_image.image and module.api.docker_image.image as distinct tracked resources."
+    question="Both child instances use the label container. Why can you inspect one without the other?"
+    answer="The call label is part of the address. Use tofu state show module.api.docker_container.container to inspect only the API binding. The frontend's address begins with module.frontend instead."
   />
   <ScenarioQuestion
-    question="After running tofu apply to create both frontend (port 8081) and API (port 8082) containers, your team lead asks you to add a third service on port 8083. You consider adding a third module call to main.tf. What happens to the existing frontend and api containers when you run tofu plan with the new module call — and how does this compare to what would happen with imperative docker run scripts?"
-    answer="Adding a third module call and running tofu plan shows only 2 new resources to create — the image and container for the new service. The existing frontend and api containers are untouched because their module blocks are unchanged. OpenTofu compares the full desired state (all three module calls) against the current state (two existing containers) and computes the minimal diff: add the new service without touching what already exists. With imperative docker run scripts, adding a third service is trivial, but the problem arises when you need to change the existing services — you must manually track which containers are running, which need to be stopped and recreated, and which are unaffected. OpenTofu handles this automatically because it always works from the full desired state diff. The plan output gives you a precise audit of what will change before any change happens."
+    question="A third call uses a fresh name but also publishes on 127.0.0.1:8082. Is a plan showing only two additions enough to approve?"
+    answer="No. A new address does not reserve a network port. The API already listens there. Choose an unused host port, then plan again. Port 80 inside each container can stay the same."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -344,9 +389,9 @@ OpenTofu registers each module call (frontend + api both using `web-container`),
     {
       title: "Module Concepts",
       items: [
-        { command: "Root module", description: "The working directory where you run tofu apply. Contains terraform{} and provider{} blocks." },
-        { command: "Child module", description: "A subdirectory of .tf files called via a module block. No terraform{} or provider{} — inherits from caller." },
-        { command: `module "LABEL" { source = ... }`, description: "Calls a child module. Assigns values to the module's input variables.", example: `module "frontend" { source = "./modules/web-container", name = "frontend" }` },
+        { command: "Root module", description: "Entry directory for plan and apply. Selects state and supplies provider configurations." },
+        { command: "Child module", description: "Called via a module block. Declares its provider requirements; can inherit the caller's default provider configuration." },
+        { command: `module "LABEL" { source = ... }`, description: "Supply source and required inputs. LABEL becomes part of state addresses." },
         { command: "module.LABEL.output_name", description: "Access a module's output value in the calling module", example: "module.frontend.container_id" },
       ]
     },
@@ -354,20 +399,22 @@ OpenTofu registers each module call (frontend + api both using `web-container`),
       title: "Module Source Paths",
       items: [
         { command: "./modules/name", description: "Local path — module in a subdirectory. Best for learning and private modules.", example: `source = "./modules/web-container"` },
-        { command: "registry.opentofu.org/ns/module/provider", description: "OpenTofu registry module. Requires version pin.", example: `source = "registry.opentofu.org/terraform-aws-modules/vpc/aws", version = "5.5.2"` },
+        { command: "registry.opentofu.org/ns/module/provider", description: "Registry module. Choose a reviewed version.", example: `source = "registry.opentofu.org/terraform-aws-modules/vpc/aws"\nversion = "5.5.2"` },
         { command: "git::https://github.com/org/repo.git//path?ref=tag", description: "Git repository module at a specific tag or commit", example: `source = "git::https://github.com/my-org/modules.git//vpc?ref=v2.1.0"` },
       ]
     },
     {
       title: "Module File Convention",
       items: [
-        { command: "variables.tf (in child)", description: "The module's input interface. Variables without defaults are required.", example: `variable "name" { type = string, description = "Container name" }` },
-        { command: "main.tf (in child)", description: "The module's implementation. Creates resources using var.* references.", example: `resource "docker_container" "c" { name = var.name }` },
-        { command: "outputs.tf (in child)", description: "The module's return values. Accessed by callers as module.LABEL.output_name.", example: `output "container_id" { value = docker_container.c.id }` },
+        { command: "variables.tf (in child)", description: "The module's input interface. Variables without defaults are required.", example: `variable "name" { type = string }` },
+        { command: "main.tf (in child)", description: "The implementation. Use input expressions in resource arguments.", example: `name = var.name` },
+        { command: "outputs.tf (in child)", description: "The module's return values. Accessed by callers as module.LABEL.output_name.", example: `output "container_id" { value = docker_container.container.id }` },
       ]
     }
   ]}
 />
+
+**Review before moving on:** one call changes its host port; then someone changes the shared child to bind a different IP. Explain why the first plan can affect one container and the second can affect both. Use the cheat sheet to check the symbols for replacement and the commands for inspecting each address.
 
 export const quiz = [
   {
@@ -388,15 +435,15 @@ export const quiz = [
     options: [
       "Root modules use HCL while child modules use JSON syntax",
       "Root modules are in the cloud registry while child modules are local",
-      "The root module is the directory where you run tofu apply and owns the terraform{} block; child modules are called via module blocks and inherit providers",
+      "The root is the entry directory for plan and apply. Child modules are called through module blocks",
       "Root modules can only have one resource while child modules can have many"
     ],
     correctIndex: 2,
-    explanation: "The root module is the working directory where you run tofu init, plan, and apply. It declares the terraform{} block with required_providers and the provider{} configuration. Child modules are referenced via module blocks and do not declare their own terraform{} or provider{} blocks — they inherit providers from their caller.",
+    explanation: "A child declares provider requirements for its own resources. It can inherit provider configuration from the caller. The root run manages the resulting resources in one state.",
   },
   {
     id: "tfmod-q3",
-    question: "Where does the state file live when using modules?",
+    question: "With the default local backend and default workspace, where does a root apply store the state of its child modules?",
     options: [
       "In each child module directory alongside that module's resources",
       "In the root module directory, tracking all resources from all called modules",
@@ -404,11 +451,11 @@ export const quiz = [
       "In each module's outputs.tf to track what was created"
     ],
     correctIndex: 1,
-    explanation: "State always lives in the root module. The root module's terraform.tfstate tracks every resource created by every module it calls, using the full module path as a namespace prefix (e.g., module.frontend.docker_container.container). Child modules do not have their own state files.",
+    explanation: "The default local snapshot in the root directory tracks all the child addresses. A remote backend can move storage elsewhere without splitting the calls into separate states.",
   },
   {
     id: "tfmod-q4",
-    question: "After running tofu apply with two module calls (frontend and api), you add a third module call for a new service. What does tofu plan show for the existing frontend and api resources?",
+    question: "After successfully applying frontend and api, you add an independent third module call and run init. With no drift or other edits, what does plan show for frontend and api?",
     options: [
       "All existing resources are shown as destroyed and recreated because the configuration changed",
       "The existing resources show no changes, only the new service resources are shown as additions",
@@ -472,7 +519,7 @@ export const quiz = [
     options: [
       "Registry modules are incompatible with Docker providers",
       "Local modules run faster because they do not require a network download",
-      "Local modules let you read every .tf file to understand exactly what they create, while registry modules hide the implementation",
+      "Local module files are directly beside the caller in your project, so you can trace inputs and outputs before downloading external code",
       "Registry modules require a paid OpenTofu account to use"
     ],
     correctIndex: 2,

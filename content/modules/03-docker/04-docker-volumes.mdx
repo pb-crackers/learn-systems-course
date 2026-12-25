@@ -1,5 +1,5 @@
 ---
-title: "Docker Volumes: Data Persistence Across Container Restarts"
+title: "Docker Volumes: Keeping Data When Containers Are Replaced"
 description: "Bind mounts and named volumes — how Docker manages data persistence and when to use each storage strategy"
 module: "Docker & Containerization"
 moduleSlug: "03-docker"
@@ -13,7 +13,7 @@ tags: ["docker", "volumes", "bind-mount", "named-volume", "persistence", "overla
 
 ## Overview
 
-Your database container restarted and all the data is gone. This is the most jarring lesson new Docker users learn the hard way — container filesystems are ephemeral. Everything written inside a container lives in the container's writable layer, and when the container is removed, that layer disappears with it.
+A restart and a replacement are different operations. `docker restart` keeps the same writable layer. Removing the container and running a new one with the same name does not. If a counter resets, first ask: was it in process memory, a private file or a separate mount?
 
 This lesson explains the three ways Docker handles data: the temporary writable layer (why data disappears), bind mounts (for development workflows), and named volumes (for production persistence). You will also learn when to choose each strategy and how they connect to the overlay filesystem you encountered in the container internals lesson.
 
@@ -23,23 +23,16 @@ This lesson explains the three ways Docker handles data: the temporary writable 
 
 When Docker creates a container, it builds a layered filesystem using the overlay FS driver — the same Linux kernel feature covered in the container internals lesson. The image layers are read-only. Docker adds a thin writable layer on top for the running container.
 
-Any file you create, modify, or delete inside a container lives in this writable layer:
+A **mount** makes a storage location appear at a path in the container. For a write, Linux resolves the path first. Predict what survives if you recreate the API with the same **named volume** (a Docker-managed storage object) mounted at `/app/data`.
 
-```
-Overlay FS: Container Filesystem Stack
-┌────────────────────────────────┐
-│  Container Writable Layer      │  ← ephemeral: deleted with the container
-│  (your /app/data, logs, etc.)  │
-├────────────────────────────────┤
-│  Image Layer 3 (COPY app.js)   │  ← read-only
-├────────────────────────────────┤
-│  Image Layer 2 (RUN npm ci)    │  ← read-only
-├────────────────────────────────┤
-│  Image Layer 1 (FROM node:20)  │  ← read-only
-└────────────────────────────────┘
-```
+<Walkthrough title="One process, two destinations" steps={[
+  {label: 'Private file', value: '/app/count.txt = 2', detail: 'This path is outside the mount. The new file lands in this container’s writable layer.'},
+  {label: 'Mounted file', value: '/app/data/count.txt = 2', detail: 'Path lookup crosses the mount at /app/data. The volume receives the write instead of the private layer.'},
+  {label: 'Restart', value: 'Private: 2 · Mounted: 2', detail: 'The process starts again, but both storage locations remain.'},
+  {label: 'Remove and replace', value: 'Private: missing · Mounted: 2', detail: 'The new private layer starts empty. Reattaching the same volume makes the saved count readable again.'}
+]} />
 
-When you run `docker rm` (or `docker run --rm`), the writable layer is discarded. The next container created from the same image starts with a clean writable layer. This is intentional — it is what makes containers reproducible — but it means you cannot store state in the container itself.
+A volume at `/app/data` cannot protect a database writing to `/var/lib/db`. Inspect both the application’s configured path and the destination in `docker inspect` under Mounts.
 
 <TerminalBlock
   title="Data disappears without a volume"
@@ -60,31 +53,31 @@ When you run `docker rm` (or `docker run --rm`), the writable layer is discarded
 
 ### Bind Mounts
 
-A bind mount connects a directory on the **host filesystem** directly into the container. The host path and the container path point to the same underlying storage — changes made from either side are immediately visible to the other.
+A **bind mount** maps a specific host file or directory to a container path. Use a path on the daemon host, not necessarily the computer running the CLI. Docker Desktop shares supported laptop paths into the Linux VM; changes may take a moment to appear.
 
 ```bash
 # Syntax: -v /host/absolute/path:/container/path
 docker run -v /home/user/myapp:/app myimage
 ```
 
-This is what makes bind mounts ideal for **development workflows**: you edit source files on your host with your editor, and the running container immediately sees the changes without a rebuild.
+When you edit source on the host, the container can read the changed file without rebuilding. That does not replace code already loaded into Node’s memory. Check the contents with `docker exec devapp cat /app/app.js`; if they changed, restart Node or use a file watcher.
 
 <TerminalBlock
   title="Bind mount for development"
   lines={[
     { type: 'comment', content: 'Mount the local docker/app directory into the container' },
-    { type: 'command', content: 'docker run -d --name devapp -v $(pwd)/docker/app:/app -p 3000:3000 node:20-alpine sh -c "cd /app && npm install && node app.js"' },
+    { type: 'command', content: 'docker run -d --name devapp -v "$PWD/docker/app:/app" -v /app/node_modules -p 127.0.0.1:3000:3000 node:20-alpine sh -c "cd /app && npm install --no-package-lock && node app.js"' },
     { type: 'output', content: 'a1b2c3d4e5f6...' },
-    { type: 'comment', content: 'Edit app.js on the host — the container immediately uses the new version' },
+    { type: 'comment', content: 'After npm finishes, check the original response. For edits, restart Node or use a watcher.' },
     { type: 'command', content: 'curl http://localhost:3000/' },
     { type: 'output', content: '{"message":"Hello from the Docker app!","version":"1.0.0"}' },
     { type: 'comment', content: 'Clean up' },
-    { type: 'command', content: 'docker rm -f devapp' },
+    { type: 'command', content: 'docker rm -fv devapp' },
   ]}
 />
 
-<Callout type="warning" title="Bind Mounts Give the Container Full Host Path Access">
-When you bind-mount a directory, the container process has the same access to that path as the user who started Docker. If you mount `/home/user` and the container runs as root, it can read and write everything in your home directory. Keep bind mounts scoped to project directories, never to sensitive paths like `/`, `/etc`, or your SSH keys directory.
+<Callout type="warning" title="Limit what a bind mount exposes">
+A writable mount can let a process modify real host files. Access depends on process IDs, permissions and host policies, not simply who typed docker run. Scope it narrowly; use `:ro` for read-only access. Mounting over `/app` hides any image files there, including installed dependencies, until the mount is gone.
 </Callout>
 
 <InlineCheck id="vol-q5" />
@@ -101,10 +94,10 @@ docker volume create mydata
 docker run -v mydata:/app/data myimage
 ```
 
-The key distinction: the data in a named volume **outlives the container**. You can remove and recreate the container, and the same volume mounts with all the data intact.
+Reattach the **same** volume to read its data. If an empty volume is mounted over a populated image directory, Docker normally copies the directory contents into it once. A nonempty volume hides what is underneath; rebuilding the image does not refresh those files. On Desktop, the volume path is inside the VM. A local volume is not a backup: losing that host can still lose the data.
 
 <TerminalBlock
-  title="Named volume persists across container restarts"
+  title="Named volume persists across container replacement"
   lines={[
     { type: 'comment', content: 'Create a named volume' },
     { type: 'command', content: 'docker volume create appdata' },
@@ -134,26 +127,26 @@ The key distinction: the data in a named volume **outlives the container**. You 
 | Property | Bind Mount | Named Volume |
 |----------|-----------|--------------|
 | Storage location | Host path you specify | Docker-managed (e.g., `/var/lib/docker/volumes/`) |
-| Portability | Not portable — path must exist on host | Portable — works on any Docker host |
+| Portability | Requires a suitable host path | Same declaration elsewhere, but local data must be migrated |
 | Development workflow | Excellent — edit on host, run in container | Poor — data not directly accessible from host IDE |
 | Backup | Manual — backup the host path | Manual — backup volume or use `docker cp` |
 | Performance (macOS/Windows) | Slower due to filesystem translation | Faster — less cross-boundary translation |
 | Use case | Source code during development | Database files, uploads, persistent state |
-| Security | Container has full access to host path | Scoped to Docker's storage — more isolated |
+| Security | Exposes the selected host path | Access limited to mounted data; permissions still apply |
 
 **Rule of thumb:**
 - Development: bind mount your source code directory
 - Production data (databases, file uploads, logs): named volumes
 
-<InlineCheck id="vol-q6" />
-
 ### tmpfs Mounts
 
-A third option exists for sensitive data that should never touch disk. `tmpfs` mounts store data in the host's memory only — they disappear when the container stops and are never written to disk. Useful for secrets, session tokens, or temporary credentials.
+For disposable scratch data, `tmpfs` uses memory-backed storage that vanishes even on **stop**. Linux can swap pages to disk; tmpfs alone does not guarantee that secrets never reach persistent storage.
 
 ```bash
 docker run --tmpfs /app/secrets:rw,size=64m myimage
 ```
+
+<InlineCheck id="vol-q6" />
 
 <Callout type="deep-dive" title="How Overlay FS Handles the Writable Layer">
 Docker's overlay filesystem uses two key directories: a `lowerdir` (the read-only image layers) and an `upperdir` (the writable container layer). When a container writes to a file that exists in a lower layer, the overlay driver performs a **copy-on-write**: it copies the file from the lower layer into the upper layer, then modifies the copy. The original in the lower layer is untouched. When the container is removed, only the `upperdir` is deleted — the image layers (lowerdir) remain intact for future containers.
@@ -163,31 +156,33 @@ Named volumes and bind mounts **bypass this mechanism entirely**. Their data goe
 
 ## Hands-On Exercise
 
+Start at the repository root with ports 3000 and 3001 free. Use a fresh, disposable `appstate` volume: if `docker volume inspect appstate` succeeds, choose another unused name throughout. Cleanup deletes this lab’s volume.
+
 <ExerciseCard
   title="Persist Application State Across Container Restarts"
   difficulty="Intermediate"
-  scenario="You are running a Node.js application that stores request counts in a local file. Without a volume, every time the container restarts the count resets to zero. Your task is to set up named volume persistence so the count survives restarts, then wire up a bind mount for local development so you can edit the app code on your host and see changes immediately without rebuilding."
+  scenario="A Node API stores a count in a file. Compare replacement with and without a volume, then edit source through a bind mount."
   objective="By the end of this exercise, you will be able to demonstrate data loss without a volume, configure a named volume for persistence, use a bind mount for development workflows, and inspect volumes with docker volume commands."
   steps={[
     {
       step: 1,
-      description: "Run the progressive app without any volume. Confirm the container starts and the root endpoint responds.",
-      command: "docker run -d --name novolume -p 3000:3000 node:20-alpine sh -c 'cd /tmp && npm init -y && npm install express && node -e \"const e=require(\\\"express\\\"),a=e();a.get(\\\"/\\\",(_,r)=>r.json({msg:\\\"no volume\\\"}));a.listen(3000)\"'"
+      description: "Write a private file in a disposable container and read it back. The process exits, but the file still exists in this stopped container.",
+      command: "docker run --name novolume node:20-alpine sh -c 'echo 2 > /tmp/count.txt && cat /tmp/count.txt'"
     },
     {
       step: 2,
-      description: "Remove the container. Any state it had is gone. This demonstrates the ephemerality of the container writable layer.",
-      command: "docker rm -f novolume"
+      description: "Remove it and ask a new container from the same image whether the file exists. Expect missing.",
+      command: "docker rm novolume && docker run --rm node:20-alpine sh -c 'test -f /tmp/count.txt || echo missing'"
     },
     {
       step: 3,
-      description: "Build the exercise app image from the docker/app directory. The Dockerfile.basic will be created in lesson 2 — for now use node:20-alpine directly with a volume mount.",
-      command: "docker volume create appstate && docker run -d --name withvolume -v appstate:/app/data -p 3000:3000 node:20-alpine sh -c 'mkdir -p /app/data && echo 0 > /app/data/count.txt && node -e \"const e=require(\\\"express\\\"),a=e(),fs=require(\\\"fs\\\");a.get(\\\"/\\\",(_,r)=>{let n=parseInt(fs.readFileSync(\\\"/app/data/count.txt\\\")||0)+1;fs.writeFileSync(\\\"/app/data/count.txt\\\",n.toString());r.json({visits:n})});a.listen(3000)\"'"
+      description: "Run a small counter using built-in Node modules. A missing file means zero. Each request writes the next value into the mount; startup never resets it.",
+      command: "docker volume create appstate && docker run -d --name withvolume -v appstate:/app/data -p 127.0.0.1:3000:3000 node:20-alpine node -e 'const fs=require(\"fs\"),p=\"/app/data/count.txt\";require(\"http\").createServer((req,res)=>{const n=fs.existsSync(p)?Number(fs.readFileSync(p,\"utf8\")):0;fs.writeFileSync(p,String(n+1));res.end(String(n+1)+\"\\n\")}).listen(3000)'"
     },
     {
       step: 4,
-      description: "Make a few requests to increment the counter, then remove and recreate the container with the same volume. The counter continues from where it left off.",
-      command: "curl http://localhost:3000/ && curl http://localhost:3000/ && docker rm -f withvolume"
+      description: "Once the server is listening, expect 1 then 2. Remove the writer before reading from another container.",
+      command: "curl -fsS http://127.0.0.1:3000/ && curl -fsS http://127.0.0.1:3000/ && docker rm -f withvolume"
     },
     {
       step: 5,
@@ -196,13 +191,13 @@ Named volumes and bind mounts **bypass this mechanism entirely**. Their data goe
     },
     {
       step: 6,
-      description: "Use a bind mount to serve the docker/app directory from your host. Edit app.js on your host while the container is running and restart node to see the change.",
-      command: "docker run -d --name devapp -v $(pwd)/docker/app:/app -w /app -p 3001:3000 node:20-alpine sh -c 'npm install && node app.js'"
+      description: "Mount the project read-only at /src. Install dependencies in the private /app directory. After startup, edit the greeting on the host, compare docker exec devapp cat /src/app.js with curl localhost:3001, then docker restart devapp and try again after npm finishes.",
+      command: "docker run -d --name devapp -v \"$PWD/docker/app:/src:ro\" -e NODE_PATH=/app/node_modules -w /app -p 127.0.0.1:3001:3000 node:20-alpine sh -c 'cp /src/package.json . && npm install && node /src/app.js'"
     },
     {
       step: 7,
-      description: "Inspect the named volume to see its Docker-managed storage location.",
-      command: "docker volume inspect appstate"
+      description: "Inspect the named volume and verify the saved count in a fresh read-only mount. Substitute your own lab volume name in both commands if you changed it.",
+      command: "docker volume inspect appstate && bash docker/app/verify-volumes.sh appstate"
     },
     {
       step: 8,
@@ -212,12 +207,12 @@ Named volumes and bind mounts **bypass this mechanism entirely**. Their data goe
   ]}
 >
   <ScenarioQuestion
-    question="You removed the counter container with docker rm -f and confirmed the count.txt file is gone. Now you restart the container with the same named volume. The counter picks up from 2, not from 0. What is actually happening at the filesystem level that makes the named volume survive docker rm while the container's writable layer does not?"
-    answer="When you run docker rm, Docker destroys the container's writable layer — the upperdir in the overlay filesystem. That layer is the container's private scratchpad, and anything written there (files created or modified during the container's lifetime that are not in a volume) disappears. The named volume is a separate Docker object stored at /var/lib/docker/volumes/appstate/_data on the host. It is mounted into the container at /app/data using a bind at the filesystem level — the data goes directly to that host path, bypassing the overlay driver's writable layer entirely. Because the volume is a separate object with its own lifecycle, docker rm does not touch it. Only docker volume rm or docker compose down -v explicitly removes named volumes."
+    question="You removed the writer. A new container mounting appstate reads 2. Why did the count survive?"
+    answer="The write crossed the /app/data mount and went to appstate. Removing the writer discarded its private layer but not the volume. A new process can read the saved bytes even at a different mount path."
   />
   <ScenarioQuestion
     question="You are developing a Node.js app using a bind mount: docker run -v $(pwd)/docker/app:/app. You edit app.js on your host, but the running container is serving the old response. Your colleague says to use a named volume instead for development. Are they right, and what is actually causing the stale response?"
-    answer="Your colleague is wrong about the solution but right that something is off. A bind mount does make the file change immediately visible inside the container — the host path and the container path point to the same underlying inode. The stale response is not a volume problem; it is a Node.js problem. Node.js caches required modules in memory when the process starts. Editing app.js on the host updates the file on disk, but the Node.js process inside the container has already loaded the old version into memory. You need to restart the Node process (or use a file watcher like nodemon) to pick up the change. Switching to a named volume would actually make development harder — you would lose direct host access to edit files."
+    answer="Read the file from inside the container first. If unchanged, check the actual mount source and destination. If updated, Node is likely serving code already loaded into memory. Restart it or use a watcher. A named volume would not track your host edits."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -262,7 +257,7 @@ Named volumes and bind mounts **bypass this mechanism entirely**. Their data goe
         { command: "docker volume ls", description: "List all named volumes", example: "docker volume ls" },
         { command: "docker volume inspect <name>", description: "Show volume details including host mountpoint", example: "docker volume inspect mydata" },
         { command: "docker volume rm <name>", description: "Remove a named volume (must not be in use)", example: "docker volume rm mydata" },
-        { command: "docker volume prune", description: "Remove all unused named volumes", example: "docker volume prune" }
+        { command: "docker volume prune", description: "Current Docker: remove unused anonymous volumes; -a includes unused named volumes", example: "docker volume prune" }
       ]
     },
     {
@@ -271,7 +266,7 @@ Named volumes and bind mounts **bypass this mechanism entirely**. Their data goe
         { command: "-v <name>:/container/path", description: "Mount a named volume", example: "docker run -v mydata:/app/data myimage" },
         { command: "-v /host/path:/container/path", description: "Bind mount a host directory", example: "docker run -v $(pwd)/src:/app/src myimage" },
         { command: "--mount type=volume,source=<name>,target=/path", description: "Verbose mount syntax — same as -v for named volumes but more explicit", example: "docker run --mount type=volume,source=mydata,target=/data myimage" },
-        { command: "--tmpfs /container/path", description: "In-memory filesystem — never written to disk", example: "docker run --tmpfs /tmp myimage" }
+        { command: "--tmpfs /container/path", description: "Memory-backed scratch space; swap is possible", example: "docker run --tmpfs /tmp myimage" }
       ]
     },
     {
@@ -280,7 +275,7 @@ Named volumes and bind mounts **bypass this mechanism entirely**. Their data goe
         { command: "Writable layer", description: "Ephemeral container-specific storage on top of read-only image layers — deleted with docker rm" },
         { command: "Named volume", description: "Docker-managed persistent storage object identified by name — survives container deletion" },
         { command: "Bind mount", description: "Direct mapping from a host path into the container — container and host share the same underlying files" },
-        { command: "tmpfs mount", description: "Memory-only storage — never written to disk, disappears when container stops" },
+        { command: "tmpfs mount", description: "Memory-backed storage — may swap, disappears when container stops" },
         { command: "Copy-on-write", description: "Overlay FS mechanism: when a container modifies an image file, it copies it to the writable layer first" }
       ]
     }
@@ -290,7 +285,7 @@ Named volumes and bind mounts **bypass this mechanism entirely**. Their data goe
 export const quiz = [
   {
     id: "vol-q1",
-    question: "You write a file inside a running container, then remove the container with docker rm. What happens to the file?",
+    question: "You write a file outside all mounts in a running Docker container and then remove that container. What happens to the file?",
     options: [
       "The file is saved to the named volume associated with that container",
       "The file is moved to the host filesystem at /var/lib/docker/containers/",
@@ -298,7 +293,7 @@ export const quiz = [
       "The file is preserved in the image layer for future containers from the same image"
     ],
     correctIndex: 2,
-    explanation: "Files written inside a running container go into the container's writable layer (the overlay FS upperdir). When the container is removed with docker rm, Docker discards this writable layer entirely. The read-only image layers are unaffected. This ephemerality is why volumes or bind mounts are required for persistent data.",
+    explanation: "Outside separate mounts, changes go to the private writable layer. Removal discards that layer, whereas stopping and starting the same container preserves it.",
   },
   {
     id: "vol-q2",
@@ -322,7 +317,7 @@ export const quiz = [
       "Named volumes are only available on Linux; bind mounts work on all platforms"
     ],
     correctIndex: 1,
-    explanation: "Named volumes are Docker objects with their own lifecycle, stored under Docker's managed directory (typically /var/lib/docker/volumes/name/_data on Linux). Bind mounts use an absolute host path you provide. The key practical difference is that named volume paths must exist on every Docker host, while bind mount paths must exist on the specific host where the container runs.",
+    explanation: "Docker manages a named volume by name. A bind mount refers to a path you choose on the daemon host. Local volume contents do not automatically follow the name to another machine.",
   },
   {
     id: "vol-q4",
@@ -334,7 +329,7 @@ export const quiz = [
       "The volume is detached but its data is automatically archived to a tar file"
     ],
     correctIndex: 2,
-    explanation: "Named volumes have an independent lifecycle from containers. docker rm removes the container (its writable overlay layer) but does not touch any attached named volumes. The volume and its data remain until explicitly removed with docker volume rm or docker volume prune.",
+    explanation: "docker rm removes the private layer, not the named volume. Unused named volumes can be deleted explicitly, for example with docker volume rm.",
   },
   {
     id: "vol-q5",
@@ -350,7 +345,7 @@ export const quiz = [
   },
   {
     id: "vol-q6",
-    question: "Which storage type should you use for a secret token that must never be written to disk?",
+    question: "Which Docker mount provides memory-backed scratch storage discarded when the container stops?",
     options: [
       "Named volume",
       "Bind mount to a ramfs directory",
@@ -358,7 +353,7 @@ export const quiz = [
       "Container writable layer"
     ],
     correctIndex: 2,
-    explanation: "A tmpfs mount stores data in the host's memory only and never writes it to disk. It disappears when the container stops. This makes it ideal for secrets, session tokens, or temporary credentials that must not persist on the filesystem or appear in docker inspect storage paths.",
+    explanation: "tmpfs is memory-backed and temporary. Swap can persist pages on disk, so consider the host swap policy when handling sensitive data.",
   },
   {
     id: "vol-q7",

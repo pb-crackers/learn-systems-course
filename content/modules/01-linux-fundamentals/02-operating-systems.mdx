@@ -13,7 +13,7 @@ tags: ["kernel", "userspace", "syscalls", "os"]
 
 ## Overview
 
-A container crashed with "permission denied" while calling `openat` — a system call to open a file. Was this a bug in the application code? A missing capability in the container security profile? A Linux security module blocking the call? You cannot diagnose this without understanding the boundary between user code and the kernel, and how that boundary is crossed via system calls.
+A Python program calls `open("/etc/config")` and gets `PermissionError`. Python can choose the wrong path. Linux can deny the right path. What could you observe to tell which happened?
 
 This lesson explains what the Linux kernel does, why the userspace/kernel split exists, how system calls bridge that gap, and how the kernel exposes its internal state through `/proc` and `/sys`.
 
@@ -25,9 +25,9 @@ The **kernel** is the core of the operating system. It is the first program load
 
 **Hardware abstraction**: The kernel provides a uniform interface to hardware. Your application doesn't need to know whether storage is on an NVMe SSD, a SATA HDD, or a network-attached filesystem — it just calls `read()` and `write()`. The kernel translates those calls into the appropriate device-specific commands.
 
-**Process management**: The kernel creates, schedules, and terminates processes. It decides which process runs on which CPU core for how long (the scheduler). It enforces isolation between processes — one process cannot read another's memory without explicit sharing.
+**Process management**: A running program has a process ID (PID) and one or more threads. Linux tracks each thread as a schedulable task. The scheduler chooses a runnable task for each logical CPU. A thread waiting for input can give up the CPU without losing its place.
 
-**Memory management**: The kernel manages virtual memory. It maps each process's virtual address space to physical RAM pages, handles page faults (when a process accesses memory not yet in RAM), and manages the swap area.
+**Memory management**: The kernel supplies the page tables used by the MMU, handles missing mappings and protection faults, and manages physical pages. A fault can happen even for a page already in RAM.
 
 **Filesystem access**: The kernel presents all storage — local disks, NFS mounts, tmpfs, procfs — through a unified filesystem interface (the VFS, covered in the next lesson).
 
@@ -35,16 +35,12 @@ The **kernel** is the core of the operating system. It is the first program load
 
 ### Kernel Space vs User Space
 
-This is the most important architectural division in Unix-like systems.
+On x86-64 these CPU privilege levels are called **rings**. ARM uses different names. In **user mode** (ring 3) your program normally cannot reconfigure page tables or issue arbitrary hardware I/O. Even a program run as the administrator, `root`, starts here. Its credentials affect which requests Linux grants.
 
-**Ring 0 (kernel space)**: Code running in ring 0 has unrestricted access to all hardware, all memory, all I/O ports. The kernel runs here. A bug in kernel-space code can crash the entire system.
-
-**Ring 3 (user space)**: All user programs — your shell, your web server, your container processes — run in ring 3. Ring 3 code cannot directly access hardware, cannot access other processes' memory, and cannot execute privileged instructions. This is enforced by the CPU hardware, not just by convention.
-
-**Why this separation matters**: A buggy user-space program can only corrupt its own memory and crash itself — it cannot corrupt the kernel or other processes. This isolation is fundamental to system stability and security.
+In **kernel mode** (ring 0) the processor can execute privileged instructions. Linux sets up protected entry points so a user program cannot just jump to an arbitrary instruction with those privileges. Kernel memory is protected from ordinary user loads and stores. Processes can still affect each other through shared resources like files.
 
 <Callout type="tip" title="What 'Segmentation Fault' Means">
-A segmentation fault occurs when a program in user space tries to access a memory address it doesn't have permission to access. The CPU raises a hardware exception, the kernel catches it and sends `SIGSEGV` to the process, the process terminates. This is the protection model working correctly — preventing one bad program from corrupting system memory.
+For an invalid user memory access the CPU raises an exception. If Linux cannot resolve it, Linux typically delivers `SIGSEGV`, a signal whose default action is to terminate the program. Compare this to a page fault on a valid but not yet populated mapping: Linux can fix that and retry.
 </Callout>
 
 <InlineCheck id="os-q2" />
@@ -53,7 +49,7 @@ A segmentation fault occurs when a program in user space tries to access a memor
 
 User-space code cannot directly access hardware. To do anything useful — read a file, send a network packet, create a new process — it must ask the kernel. This request is a **system call**.
 
-The system call interface is the contract between user programs and the kernel. It is stable across kernel versions: programs compiled years ago continue to work because the system call ABI has not changed.
+The **ABI** is the low-level agreement about numbers, arguments and results for a particular platform. Linux preserves old interfaces for compatibility. A **file descriptor** (fd) is a small integer indexing a table of open resources for the caller. Here are common operations; the library spelling and the actual call seen in a trace can differ.
 
 **Common system calls:**
 
@@ -63,21 +59,26 @@ The system call interface is the contract between user programs and the kernel. 
 | `read(fd, buf, count)` | Read bytes from a file descriptor |
 | `write(fd, buf, count)` | Write bytes to a file descriptor |
 | `fork()` | Create a copy of the current process |
-| `exec(path, argv)` | Replace the current process image with a new program |
+| `execve(path, argv, envp)` | Replace program, supply arguments and environment |
 | `exit(status)` | Terminate the current process |
 | `mmap(addr, len, ...)` | Map a file or memory region into the process's address space |
 | `socket(domain, type, ...)` | Create a network socket |
 | `clone(flags, ...)` | Create a new thread or process with fine-grained control (used by containers) |
 
-**How a system call works mechanically:**
+<InlineCheck id="os-q3" />
 
-1. User code calls a C library function (e.g., `fopen()` from libc)
-2. libc sets up the syscall number and arguments in registers
-3. libc executes the `syscall` instruction (on x86-64)
-4. The CPU switches from ring 3 to ring 0 — a privilege level transition
-5. The kernel handles the request, performs the operation
-6. The CPU switches back to ring 3, with the return value in a register
-7. libc returns the result to the application
+Take a successful write to standard output (descriptor 1). Predict whether the CPU must start running a different thread to enter Linux.
+
+<Walkthrough title="One write on x86-64 Linux" steps={[
+  {label: 'Prepare', value: 'write(1, "OK", 2)', detail: 'A C library wrapper places the write syscall number (1) in RAX. RDI holds fd 1, RSI the virtual address of the bytes, and RDX the count 2.'},
+  {label: 'Enter', value: 'syscall → ring 0', detail: 'The CPU transfers control to a kernel entry address configured by Linux. Entry code saves user state and sets up a kernel stack for this thread.'},
+  {label: 'Resolve', value: 'fd 1 → terminal', detail: 'Linux looks up descriptor 1, checks that it can be written and accesses the user buffer through checked routines. A redirected fd could lead to a file instead.'},
+  {label: 'Return', value: 'RAX = 2 → ring 3', detail: 'Here both bytes were accepted. The wrapper returns 2 to the caller. A partial write could return 1; on error the wrapper usually returns −1 and sets an error code called errno.'}
+]} />
+
+Entering the kernel changes **privilege**, not necessarily **task**. If the write would block, Linux may schedule a different thread (a context switch). If it completes immediately, this same thread can continue without one.
+
+<InlineCheck id="os-q4" />
 
 <Callout type="deep-dive" title="Tracing System Calls with strace">
 `strace` is a Linux tool that intercepts all system calls made by a process and prints them to stderr. It's invaluable for debugging.
@@ -85,35 +86,35 @@ The system call interface is the contract between user programs and the kernel. 
 Example: watching what `ls /tmp` actually does at the syscall level:
 
 ```bash
-strace ls /tmp 2>&1 | head -30
+LC_ALL=C strace -e trace=execve,openat,getdents64,write ls /tmp
 ```
 
-You'll see calls like `execve`, `openat`, `getdents64` (reading directory entries), and `write` (writing the output). Every file operation, every network connection, every process creation — all visible through strace.
+Look for the `openat` naming `/tmp` among the library opens. If it returns 3, a later `getdents64(3, ...)` reads entries via that descriptor. An empty directory may require no output write. Tracing does not show pure computation or guarantee disk activity.
 
-The syscall table for x86-64 Linux has ~350 entries, documented in `man 2 <syscall-name>`. Each syscall number corresponds to a kernel function. You can find the full table in the kernel source at `arch/x86/entry/syscalls/syscall_64.tbl`.
+For argument meanings see `man 2 openat` where manuals are installed. The x86-64 syscall numbers are in the Linux source at `arch/x86/entry/syscalls/syscall_64.tbl`.
 </Callout>
 
 <Callout type="warning" title="strace Has Overhead — Never Use on Production Processes">
 `strace` works by attaching to a process via `ptrace()` and intercepting every system call. This causes a context switch overhead on every syscall, which can slow a process by 10-100x. Never attach strace to a production service without understanding this impact. Use it in staging, or briefly on a single process instance in production if you absolutely must.
 </Callout>
 
-<InlineCheck id="os-q3" />
+<InlineCheck id="os-q7" />
 
 ### The Linux Boot Process
 
 Understanding the boot sequence tells you where things can go wrong and where to look for problems:
 
 1. **BIOS/UEFI**: The firmware runs POST (Power-On Self Test), finds bootable devices
-2. **Bootloader (GRUB)**: Loaded from the boot sector; loads the kernel image into RAM, passes kernel parameters
-3. **Kernel initialization**: The kernel decompresses itself, initializes hardware, mounts the root filesystem
-4. **PID 1 (init/systemd)**: The first user-space process. On modern Linux, this is `systemd`. PID 1 is special: it cannot be killed, it adopts orphaned processes, and it is responsible for starting all other services
+2. **Bootloader**: A loader such as GRUB loads the kernel and often an initial RAM filesystem. UEFI can also launch a kernel directly.
+3. **Kernel initialization**: Linux sets up memory, drivers and scheduling. Early user-space tools can help mount the real root filesystem.
+4. **PID 1 (init)**: The first user process, often eventually `systemd`, starts services. If a parent exits, its children can be adopted by a designated supervisor or ultimately by init. Collecting a finished child’s status with `wait` is called reaping. Until collected, a retained exit record is called a zombie.
 5. **User-space services**: systemd starts network services, login daemons, and all configured units
 
 <Callout type="tip" title="PID 1 in Containers">
-In a Docker container, the first process started (from `CMD` or `ENTRYPOINT`) becomes PID 1. This matters because PID 1 is responsible for reaping zombie processes. If your container's entrypoint is a shell script and it doesn't handle SIGTERM correctly, your container may take 30 seconds to stop (the Docker timeout before SIGKILL). This is why `tini` or proper signal handling matters in containers.
+A container normally gets its own PID numbering. Docker asks its PID 1 to stop with a signal (normally `SIGTERM`), then can force termination from outside with `SIGKILL` after a configurable timeout. PID 1 has special protection against default terminating signals. A shell wrapper may also fail to forward the request. End it with `exec myapp` to replace the shell with an app that handles termination, or run the app directly under `docker run --init` for forwarding and reaping.
 </Callout>
 
-<InlineCheck id="os-q4" />
+<InlineCheck id="os-q5" />
 
 ### /proc and /sys: Windows Into the Kernel
 
@@ -156,7 +157,11 @@ The `/proc` filesystem is a **virtual filesystem** — it has no data on disk. T
   ]}
 />
 
+Try `grep -E '^(Name|Pid|PPid):' /proc/self/status` in Linux. Expect `Name: grep`, not Bash: `self` refers to the task group opening the file. To target the shell instead, use `/proc/$$/status` in Bash; Bash substitutes its PID before launching grep. In the uptime example, idle seconds can exceed elapsed seconds because Linux adds idle time across CPUs.
+
 <InlineCheck id="os-q6" />
+
+**Exit:** A trace ending in `openat(AT_FDCWD, "/etc/config", O_RDONLY) = -1 EACCES` proves Linux refused an open for reading. It does not establish that the path was correct or which permission check failed. Next, follow Linux as it resolves each name in that path.
 
 ## Hands-On Exercise
 
@@ -252,7 +257,7 @@ The `/proc` filesystem is a **virtual filesystem** — it has no data on disk. T
     },
     {
       step: 7,
-      description: "Check the kernel messages log. dmesg shows messages from the kernel ring buffer — hardware events, driver messages, errors.",
+      description: "Try reading kernel messages. In a restricted container, Operation not permitted is normal: the host limits kernel log access. Record the denial rather than granting extra privileges." ,
       command: "dmesg | tail -20",
       annotations: [
         { token: "dmesg", description: "Reads and prints the kernel ring buffer, which contains messages about hardware initialization, driver events, and kernel warnings." },
@@ -263,12 +268,12 @@ The `/proc` filesystem is a **virtual filesystem** — it has no data on disk. T
   ]}
 >
   <ScenarioQuestion
-    question="You ran strace -e openat on the failing container and saw: openat('/etc/config', O_RDONLY) = -1 EACCES. Based on what you learned about system calls and the kernel/userspace boundary, is this error most likely a missing container capability or an application code bug? How would you tell the difference?"
-    answer="EACCES means the kernel denied the open() call due to file permissions — the process does not have read permission on /etc/config. This is a kernel enforcement at the system call boundary, not an application code bug. A missing container capability would typically return EPERM. To tell the difference: check whether /etc/config exists and what its permissions are (ls -la /etc/config), and check what user the container process is running as (cat /proc/1/status | grep Uid). If the file exists but the process lacks permission, that is a permissions or capability issue to fix in the container configuration — not a code bug."
+    question="A trace shows openat(AT_FDCWD, /etc/config, O_RDONLY) = -1 EACCES. Can you distinguish an application bug from a policy problem on that evidence alone?"
+    answer="No. Compare the requested path with the intended configuration, inspect the calling process credentials in /proc/PID/status and check access on every directory and the file. Security policy can also deny access. The error alone does not identify a missing capability."
   />
   <ScenarioQuestion
     question="You read /proc/1/cmdline and see the container's PID 1 is /bin/bash running a startup script. When Docker sends SIGTERM to stop the container, the application takes 30 seconds before it stops. Why does PID 1 matter here, and what should the container's PID 1 be to fix this?"
-    answer="PID 1 has special signal handling behavior in Linux: it does not receive SIGTERM by default unless it explicitly registers a signal handler. A bare shell script as PID 1 typically does not handle SIGTERM, so Docker waits the full 30-second timeout before sending SIGKILL. The fix is to use a proper init process as PID 1 — either Docker's built-in tini (docker run --init), or explicitly exec the application as the final command in the script so the app process becomes PID 1 and handles the signal itself."
+    answer="If the configured timeout is 30 seconds, Docker may be forcing exit after an unhandled or unforwarded SIGTERM. Use exec at the end of the wrapper with an app that handles SIGTERM, or run the app directly under a forwarding init such as tini. Check whether the application itself also needs time to drain requests."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -386,15 +391,15 @@ export const quiz = [
   },
   {
     id: 'os-q5',
-    question: 'Which process always has PID 1 on a modern Linux system, and what are two responsibilities that make it special?',
+    question: 'On a typical Linux host, who runs as PID 1 and what does it do?',
     options: [
       'The shell (bash); it resolves PATH and manages terminal I/O',
       'The kernel itself; it schedules processes and manages memory',
-      'systemd (or the init process); it cannot be killed and is responsible for reaping zombie processes',
+      'The init process, often systemd; it starts services and reaps adopted children',
       'sshd; it handles login sessions and spawns user processes',
     ],
     correctIndex: 2,
-    explanation: 'PID 1 is systemd on modern Linux. It is the first user-space process started by the kernel and cannot be killed with SIGKILL. It adopts orphaned processes, reaps zombies by calling wait(), and is responsible for starting all other services during the boot sequence.',
+    explanation: 'Init collects exit statuses for its children, including orphans it adopts. A container can have its own PID 1 distinct from the host init.'
   },
   {
     id: 'os-q6',
@@ -410,15 +415,15 @@ export const quiz = [
   },
   {
     id: 'os-q7',
-    question: 'Why does the lesson warn against using strace on a production process?',
+    question: 'Why can ordinary strace monitoring itself change latency on a syscall-heavy service?',
     options: [
       'strace can modify system call arguments and corrupt the process state',
-      'strace works by attaching via ptrace, causing a context switch on every syscall which can slow the process by 10-100x',
+      'Tracing via ptrace repeatedly stops the task and transfers control to the tracer',
       'strace requires root privileges which could accidentally terminate the monitored process',
       'strace rewrites the process\'s file descriptors, disrupting open network connections',
     ],
     correctIndex: 1,
-    explanation: 'strace intercepts system calls using the ptrace() mechanism, which causes a context switch to the tracer (strace) on every single syscall. This overhead can slow a process by 10-100x, making it potentially dangerous to attach to a production service that is handling live traffic.',
+    explanation: 'Frequent stops and switches between tracer and tracee add work. A trace helps identify calls, but measured timing can be misleading.'
   },
   {
     id: 'os-q8',

@@ -23,10 +23,10 @@ This lesson builds on what you learned about volumes (lesson 4) and networking (
 
 ### What Is Docker Compose
 
-Docker Compose reads a `compose.yml` file and translates it into Docker API calls. Everything in `compose.yml` maps directly to flags you have already used on the `docker run` command line.
+Compose reads YAML (indentation groups related settings) and calls the Docker API. A **service** describes how to run one or more containers. A **project** groups the services, networks and storage for one deployment. By default its name comes from the project directory. Compose can also coordinate startup, which one docker run command cannot do.
 
 <Callout type="tip" title="compose.yml vs docker-compose.yml">
-The preferred filename for Compose v2 is `compose.yml` (no hyphen, no `docker-` prefix). Older projects use `docker-compose.yml` — Docker still recognizes it, but `compose.yml` is the current standard. This course uses `compose.yml` throughout.
+Compose prefers `compose.yaml` and accepts `compose.yml`, the spelling used here. Legacy `docker-compose.yaml` and `docker-compose.yml` also work.
 </Callout>
 
 Essential Compose commands:
@@ -56,14 +56,15 @@ Essential Compose commands:
 
 ### Service Definition
 
-Each entry in the `services:` block is one container. The keys under a service correspond directly to `docker run` flags:
+Each key under `services:` names a service. The following example assumes a file at the repository root. The two services share a network; that alone does not tell nginx to proxy requests.
 
 ```yaml
 # compose.yml
 services:
   api:
-    build: ./docker/app          # docker build ./docker/app
-    image: myapp:v1              # or use an existing image instead of build
+    build:
+      context: ./docker/app
+      dockerfile: Dockerfile.basic
     ports:
       - "3000:3000"              # -p 3000:3000
     environment:
@@ -78,7 +79,7 @@ services:
   nginx:
     image: nginx:alpine
     ports:
-      - "80:80"
+      - "127.0.0.1:8080:80"
     networks:
       - backend
 
@@ -95,7 +96,16 @@ The `services:`, `networks:`, and `volumes:` blocks at the top level of `compose
 
 ### depends_on and Healthchecks
 
-`depends_on` controls the **start order** of services. Without it, Compose starts all services simultaneously — which can cause an API container to crash because its database is not yet accepting connections.
+A container can be running before its program is ready. A **healthcheck** runs a command inside the container and looks at its exit code (zero means success). Predict whether a database starting at second 0 but accepting connections only at second 12 can safely serve an API starting at second 1.
+
+<Walkthrough title="Startup order versus readiness" steps={[
+  {label: '0 seconds', value: 'db: running, starting', detail: 'The process exists. PostgreSQL is still preparing files. Without a health condition, Compose can already start the API.'},
+  {label: '1 second', value: 'API connection refused', detail: 'With only start ordering, the API can find db by name but there is no TCP listener yet.'},
+  {label: '10 seconds', value: 'Probe fails', detail: 'In a deployment using service_healthy, the API still waits. This example assumes probes every ten seconds and no startup grace period.'},
+  {label: '20 seconds', value: 'Probe succeeds', detail: 'The database became ready at second 12. Compose observes success only at the next check and can now start the waiting API.'}
+]} />
+
+This gate applies at startup. An outage after second 20 still requires application reconnect logic. A green database probe does not prove the API can authenticate or that required tables exist.
 
 **Critical distinction:** `depends_on` with just a service name only waits for the container to **start**, not for it to be **ready**. The database process inside the container might still be initializing when the API tries to connect.
 
@@ -104,7 +114,7 @@ To wait for actual readiness, combine `depends_on` with a `condition` and a `hea
 ```yaml
 services:
   api:
-    build: ./docker/app
+    build: { context: ./docker/app, dockerfile: Dockerfile.basic }
     depends_on:
       db:
         condition: service_healthy   # waits until db is healthy
@@ -116,27 +126,27 @@ services:
     environment:
       POSTGRES_PASSWORD: secret
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
       interval: 10s       # run healthcheck every 10 seconds
       timeout: 5s         # consider failed after 5 seconds
       retries: 5          # mark unhealthy after 5 consecutive failures
-      start_period: 30s   # grace period before first healthcheck
+      start_period: 30s   # early failures do not count while starting
 ```
 
-`docker compose ps` shows the health status. A service is `(healthy)` only after the healthcheck command returns exit code 0.
+`docker compose ps` shows health. Probes can run during `start_period`; the first success ends the grace behavior. After that, consecutive failures count toward `retries`. Time spent running a probe adds to the delay between probe starts. An unhealthy status alone does not restart the process.
 
 <TerminalBlock
   title="Service health status in docker compose ps"
   lines={[
     { type: 'command', content: 'docker compose ps' },
     { type: 'output', content: 'NAME          SERVICE  STATUS              PORTS' },
-    { type: 'output', content: 'myapp-api-1   api      running (healthy)   0.0.0.0:3000->3000/tcp' },
+    { type: 'output', content: 'myapp-api-1   api      running             0.0.0.0:3000->3000/tcp' },
     { type: 'output', content: 'myapp-db-1    db       running (healthy)' },
   ]}
 />
 
 <Callout type="warning" title="depends_on Without condition Does Not Wait for Readiness">
-`depends_on: db` (without a `condition`) only waits for the `db` container to START — the Docker daemon started the container process. It does not wait for PostgreSQL, MySQL, or any service inside the container to be ready to accept connections. Always use `condition: service_healthy` with a `healthcheck` when your service needs a dependency to be functionally ready before starting.
+`depends_on: [db]` (without a `condition`) only waits for the `db` container to START — the Docker daemon started the container process. It does not wait for PostgreSQL, MySQL, or any service inside the container to be ready to accept connections. Always use `condition: service_healthy` with a `healthcheck` when your service needs a dependency to be functionally ready before starting.
 </Callout>
 
 <InlineCheck id="compose-q2" />
@@ -149,7 +159,7 @@ Compose offers three ways to provide environment variables to services:
 ```yaml
 environment:
   - NODE_ENV=production
-  - DATABASE_URL=postgres://localhost/mydb
+  - DATABASE_URL=postgres://db/mydb
 ```
 
 **`env_file:` reference** — read from a separate file (one `KEY=VALUE` per line):
@@ -161,11 +171,11 @@ env_file:
 **Variable substitution** — reference shell environment or `.env` file in the project directory:
 ```yaml
 environment:
-  - DATABASE_URL=${DATABASE_URL:-postgres://localhost/mydb}
+  - DATABASE_URL=${DATABASE_URL:-postgres://db/mydb}
 ```
 
 <Callout type="warning" title=".env File Is Not the Same as env_file">
-Docker Compose automatically loads a file named `.env` in the same directory as `compose.yml` for **variable substitution** (the `${VAR}` syntax). The `env_file:` key in a service definition loads a file directly as environment variables **inside the container**. These are different mechanisms. A value in `.env` is used to expand `${VAR}` in `compose.yml` but is not automatically injected into the container unless you also reference it in the `environment:` block.
+In a normal project-directory invocation, Compose reads `.env` for substitution before starting containers. Shell variables can override those defaults. A service’s `env_file` supplies runtime values and explicit `environment` entries override those. For example, with `PORT=4000` in `.env`, writing `ports: ["${PORT}:3000"]` changes the host mapping, not the PORT read by Node. Use `docker compose config` to inspect the resolved model locally; it may contain secrets.
 </Callout>
 
 <InlineCheck id="compose-q4" />
@@ -193,7 +203,7 @@ The **data persistence behavior** across Compose lifecycle commands is critical 
 | `docker compose stop` | Stopped (not removed) | Preserved | Preserved |
 | `docker compose restart` | Restarted | Preserved | Preserved |
 
-Data in named volumes survives `docker compose down` — you can bring the stack back up and pick up where you left off. Use `docker compose down -v` only when you want a completely clean slate.
+With the same project name, another `up` reuses the saved volume. Changing project names can make old data appear missing because the new project uses a different volume. `down -v` deletes project-managed volumes; external resources are not removed.
 
 <InlineCheck id="compose-q8" />
 
@@ -204,7 +214,7 @@ Profiles let you group optional services that are not started by default. This i
 ```yaml
 services:
   api:
-    build: ./docker/app           # always started
+    build: { context: ./docker/app, dockerfile: Dockerfile.basic }
 
   debug-shell:
     image: node:20-alpine
@@ -227,6 +237,49 @@ docker compose --profile debug up -d
 
 ## Hands-On Exercise
 
+Work from the repository root. Save the following as `docker/app/compose.yml`. Here the build context is relative to **that file**, not the terminal. The API uses the existing Dockerfile and Node’s built-in HTTP client. Only nginx publishes a host port.
+
+```yaml
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.basic
+    environment:
+      PORT: "3000"
+    volumes:
+      - apistate:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:3000:80"
+    volumes:
+      - ./proxy.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  apistate: {}
+```
+
+Save this as `docker/app/proxy.conf` **before** starting. A reverse proxy accepts the browser request and makes a second request on its behalf. Compose provides a default project network, so nginx resolves the service name api. Its port 80 and the API’s port 3000 belong to different containers.
+
+```nginx
+server {
+    listen 80;
+    location / {
+        proxy_pass http://api:3000;
+    }
+}
+```
+
+Predict what a successful request through port 3000 proves that a healthy API alone cannot: the request must also pass through nginx and across the project network.
+
 <ExerciseCard
   title="Define and Run a Multi-Service Stack with Dependencies"
   difficulty="Intermediate"
@@ -235,23 +288,23 @@ docker compose --profile debug up -d
   steps={[
     {
       step: 1,
-      description: "Create a compose.yml in the docker/app directory with an 'api' service using the node:20-alpine image. Add a healthcheck that curls /health every 10 seconds. Map port 3000 to the host.",
+      description: "Check that the Compose file includes the API build and health probe.",
       command: "cat docker/app/compose.yml"
     },
     {
       step: 2,
-      description: "Add an 'nginx' service to compose.yml using image nginx:alpine. Add depends_on with condition: service_healthy pointing to the api service. This ensures nginx only starts after the API passes its healthcheck.",
-      command: "cat docker/app/compose.yml"
+      description: "Check the nginx destination. localhost here would refer to nginx itself.",
+      command: "cat docker/app/proxy.conf"
     },
     {
       step: 3,
-      description: "Add a named volume 'apistate' to persist data at /app/data in the api service. Declare it in the top-level volumes: block.",
-      command: "cat docker/app/compose.yml"
+      description: "Validate the model and confirm apistate is declared.",
+      command: "docker compose -f docker/app/compose.yml config --volumes"
     },
     {
       step: 4,
-      description: "Start the stack in detached mode. Watch the startup order — db starts first, then api once healthy.",
-      command: "docker compose -f docker/app/compose.yml up -d"
+      description: "Build and start the stack. API health gates nginx startup.",
+      command: "docker compose -f docker/app/compose.yml up -d --build"
     },
     {
       step: 5,
@@ -260,28 +313,28 @@ docker compose --profile debug up -d
     },
     {
       step: 6,
-      description: "Confirm the API is responding through the published port.",
+      description: "Call the API through nginx. Expect JSON including healthy.",
       command: "curl http://localhost:3000/health"
     },
     {
       step: 7,
-      description: "Stop and remove the stack (without -v — volumes are preserved). Then bring it back up and verify the named volume persisted.",
-      command: "docker compose -f docker/app/compose.yml down && docker compose -f docker/app/compose.yml up -d && docker compose -f docker/app/compose.yml ps"
+      description: "Write a marker, replace containers and read it back. The API does not write state on its own. Expect saved.",
+      command: "docker compose -f docker/app/compose.yml exec -T api sh -c 'echo saved > /app/data/proof' && docker compose -f docker/app/compose.yml down && docker compose -f docker/app/compose.yml up -d && docker compose -f docker/app/compose.yml exec -T api cat /app/data/proof"
     },
     {
       step: 8,
-      description: "Clean up everything including volumes.",
+      description: "Delete the disposable project volume only when you are finished. Keep the two configuration files for reference.",
       command: "docker compose -f docker/app/compose.yml down -v"
     }
   ]}
 >
   <ScenarioQuestion
-    question="You ran docker compose up -d and the nginx service started before the API passed its healthcheck. You have depends_on: api in the nginx service, so why did nginx start anyway? What is missing from your compose.yml?"
+    question="You ran docker compose up -d and the nginx service started before the API passed its healthcheck. You have depends_on: [api] in the nginx service, so why did nginx start anyway? What is missing from your compose.yml?"
     answer="depends_on with just a service name (not a condition) only waits for the api container to start — meaning the Docker daemon has created and launched the container process. It does not wait for the service inside the container to be ready. The nginx container sees 'api container is running' and immediately starts, even though the Node.js process inside might still be initializing or the /health endpoint might not be responding yet. To make nginx wait for actual readiness, you need two things: a healthcheck on the api service (a test command that returns exit 0 when the API is ready, with interval, timeout, and retries), and a condition in depends_on: depends_on: { api: { condition: service_healthy } }. Without both, depends_on is only a start-ordering hint, not a readiness gate."
   />
   <ScenarioQuestion
-    question="You wrote a .env file in the same directory as compose.yml containing DATABASE_URL=postgres://localhost/mydb, and your compose.yml service has environment: [DATABASE_URL]. You run docker compose up and exec into the container — DATABASE_URL is not set. What is the difference between the .env file and the env_file key, and what do you need to fix?"
-    answer="The .env file in the compose.yml directory is used by Docker Compose for variable substitution in the compose.yml file itself — it expands references like ${DATABASE_URL} in the YAML. It is NOT automatically injected as environment variables into containers. Your compose.yml has environment: [DATABASE_URL] which means 'set the environment variable DATABASE_URL inside the container to the value of the host shell variable DATABASE_URL' — but the .env file does not export to the shell. The fix: change the environment block to environment: [DATABASE_URL=${DATABASE_URL}] so Compose substitutes the .env value into the container's environment, or use the env_file key (env_file: [.env]) which directly loads key=value pairs from a file as container environment variables without going through the compose.yml substitution step."
+    question="DATABASE_URL is in .env but your service has neither environment nor env_file. Why is the variable missing inside your API container?"
+    answer="Compose can substitute a value without passing it to the process. Reference it in environment or add env_file: [.env] to inject that file. Use the database service name instead of localhost for another container."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -294,7 +347,7 @@ docker compose --profile debug up -d
       {
         id: "cmp-02",
         label: "The api service has a healthcheck defined",
-        hint: "Your api service should have a 'healthcheck:' key with 'test:', 'interval:', 'timeout:', and 'retries:' sub-keys. The test should curl or wget /health."
+        hint: "The test runs inside api using node. Confirm that HTTP failure produces a nonzero exit status."
       },
       {
         id: "cmp-03",
@@ -303,7 +356,7 @@ docker compose --profile debug up -d
       },
       {
         id: "cmp-04",
-        label: "docker compose ps shows both services with Status 'running (healthy)'",
+        label: "Compose shows the API healthy and nginx running; nginx has no separate healthcheck here",
         hint: "Run: docker compose ps — both services should show 'running' in the STATUS column. The api service should specifically show '(healthy)' once the healthcheck has passed."
       },
       {
@@ -375,14 +428,14 @@ export const quiz = [
       "docker run -d -p 80:80 --network default nginx:alpine"
     ],
     correctIndex: 1,
-    explanation: "Docker Compose translates compose.yml keys directly to docker run flags. The image key specifies the image, and ports maps to -p. Compose handles network creation, volume creation, and detached mode automatically — the equivalent manual command is docker run -p 80:80 nginx:alpine.",
+    explanation: "The image and port mapping correspond to docker run -p 80:80 nginx:alpine. Compose also manages project networking. Add -d to up if you want detached mode.",
   },
   {
     id: "compose-q2",
-    question: "Your compose.yml has depends_on: db (without a condition). The api service starts and immediately crashes because PostgreSQL is not ready yet. What is wrong?",
+    question: "Your compose.yml has depends_on: [db] (without a condition). The api service starts and immediately crashes because PostgreSQL is not ready yet. What is wrong?",
     options: [
       "depends_on only works when both services use the same Docker network",
-      "depends_on: db without a condition only waits for the db container to start, not for PostgreSQL to be ready to accept connections",
+      "depends_on: [db] without a condition only waits for the db container to start, not for PostgreSQL to be ready to accept connections",
       "PostgreSQL requires a special depends_on syntax with type: database",
       "The api service must define its own healthcheck before depends_on takes effect"
     ],
@@ -415,15 +468,15 @@ export const quiz = [
   },
   {
     id: "compose-q5",
-    question: "A compose.yml declares a healthcheck on the api service with interval: 10s, timeout: 5s, retries: 5. How long could it take before the service is considered unhealthy?",
+    question: "With no start period, probes scheduled 10 seconds after startup and after each previous probe ends, and retries: 5, when does a service become unhealthy if every probe fails immediately?",
     options: [
       "Exactly 5 seconds — the timeout determines when it is unhealthy",
-      "Up to 50 seconds — 5 retries x 10 second intervals (if each check fails at the interval boundary)",
+      "About 50 seconds — five intervals and negligible probe time",
       "Exactly 10 seconds — one failed interval marks the service unhealthy",
       "Up to 25 seconds — 5 retries x 5 second timeouts"
     ],
     correctIndex: 1,
-    explanation: "A service is only marked unhealthy after retries consecutive failures. Each check runs at the interval cadence. In the worst case, the service fails 5 checks back-to-back at the 10-second interval boundary, taking approximately 50 seconds before being marked unhealthy. The timeout controls how long each individual check is allowed to run before being considered failed.",
+    explanation: "Failures arrive near seconds 10, 20, 30, 40 and 50. Slow probes add their own runtime, so 50 seconds is not a general upper bound.",
   },
   {
     id: "compose-q6",
@@ -459,18 +512,18 @@ export const quiz = [
       "Only one declaration is needed — in the service's volumes: key"
     ],
     correctIndex: 1,
-    explanation: "Named volumes in Compose require both: (1) mounting the volume in the service's volumes key (e.g., appdata:/app/data) and (2) registering it in the top-level volumes block (e.g., volumes: { appdata: }). The top-level declaration tells Compose to create and manage the volume object; without it, Compose treats the reference as a bind mount path.",
+    explanation: "Declare the named volume at the top level and mount it in the service. An undeclared named volume reference is a configuration error.",
   },
   {
     id: "compose-q9",
-    question: "What does the preferred filename compose.yml replace, and why is the new name preferred?",
+    question: "Which older Compose filename remains supported alongside compose.yaml and compose.yml?",
     options: [
       "It replaces Dockerfile; compose.yml is preferred because it handles both build and orchestration",
-      "It replaces docker-compose.yml; compose.yml is the current Compose v2 standard with a cleaner name",
+      "docker-compose.yml, retained for backward compatibility",
       "It replaces .dockerignore; compose.yml consolidates all Docker configuration in one file",
       "It replaces docker-compose.override.yml; the simplified name reduces filesystem clutter"
     ],
     correctIndex: 1,
-    explanation: "compose.yml is the current standard filename for Docker Compose v2, replacing the older docker-compose.yml (which includes the hyphen and docker- prefix from the Compose v1 era). Docker Compose v2 still recognizes docker-compose.yml for backward compatibility, but compose.yml is the preferred and documented choice for new projects.",
+    explanation: "Compose prefers compose.yaml and also accepts compose.yml and legacy docker-compose filenames.",
   },
 ]

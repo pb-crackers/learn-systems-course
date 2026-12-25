@@ -44,7 +44,7 @@ test('whitespace counts toward positions but never becomes a token', () => {
   assert.throws(() => scan('12 @ n2'), /Unexpected character at \[3,4\)/)
 })
 
-// Part 2: Build the tree and evaluate it.
+// Part 2: Build the tree without calculating a result.
 type Tree = { leaf: Token } | { op: '+' | '*'; left: Tree; right: Tree }
 
 function parse(source: string, plusFirst = false): Tree {
@@ -89,6 +89,20 @@ function parse(source: string, plusFirst = false): Tree {
   return tree
 }
 
+test('the root is the last operation, and a whole expression must consume the input', () => {
+  const ordinary = parse('2 + 3 * 4')
+  assert.ok('op' in ordinary && ordinary.op === '+')
+  assert.ok('op' in ordinary.right && ordinary.right.op === '*')
+  const reversed = parse('2 + 3 * 4', true)
+  assert.ok('op' in reversed && reversed.op === '*')
+  assert.ok('op' in reversed.left && reversed.left.op === '+')
+  assert.deepEqual(parse('tax'), { leaf: { kind: 'name', text: 'tax', start: 0, end: 3 } })
+  assert.throws(() => parse('2 + * 4'), /Expected a value at \[4,5\)/)
+  assert.throws(() => parse('(2 + 3'), /Expected \) at \[6,6\)/)
+  assert.throws(() => parse('12 34'), /Expected end of input at \[3,5\)/)
+})
+
+// Part 3: Compute with the tree.
 type Lookup = (name: string) => number | undefined
 function evaluate(tree: Tree, lookup: Lookup = () => undefined): number {
   if ('leaf' in tree) {
@@ -110,14 +124,20 @@ test('grouping changes the tree, not the arithmetic', () => {
   assert.equal(evaluate(parse('2 * 3 + 4', true)), 14)
 })
 
-test('report the first offending token, including an empty end span', () => {
-  assert.throws(() => parse('2 + * 4'), /Expected a value at \[4,5\)/)
-  assert.throws(() => parse('(2 + 3'), /Expected \) at \[6,6\)/)
-  assert.throws(() => parse('12 34'), /Expected end of input at \[3,5\)/)
-  assert.throws(() => evaluate(parse('1 + tax')), /Unknown name tax at \[4,7\)/)
+test('a missing name stops evaluation; zero is a value', () => {
+  const tree = parse('n + 1')
+  assert.equal(evaluate(tree, () => 6), 7)
+  assert.equal(evaluate(tree, () => 0), 1)
+  assert.throws(() => evaluate(tree), /Unknown name n at \[0,1\)/)
+  const names: string[] = []
+  assert.throws(() => evaluate(parse('missing + tax'), name => {
+    names.push(name)
+    return undefined
+  }), ReferenceError)
+  assert.deepEqual(names, ['missing'])
 })
 
-// Part 3: Give one name a controlled source of data.
+// Part 4: Give one name a controlled source of data.
 type ReadText = (path: string) => string
 function pageSize(read: ReadText): number {
   const text = read('page_size.txt').trim()

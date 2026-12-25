@@ -15,62 +15,34 @@ tags: ["monitoring", "top", "htop", "vmstat", "iostat", "load-average", "bottlen
 
 Users are reporting timeouts. The service is running — systemctl shows it active — but responses are taking 30 seconds instead of 300 milliseconds. You have 10 minutes before the incident escalates. Knowing exactly which monitoring command to run, and what each number means, is the difference between finding the problem and staring at a wall of output.
 
-There are four resources to monitor: CPU, memory, disk I/O, and network. Each has different tools and different signatures when saturated. This lesson teaches the interpretation pattern first, then the commands.
+Start with a time and scope: which requests, release and machine slowed down? A **bottleneck** is a constraint limiting the work you care about. CPU, memory, storage input/output (I/O) and network capacity are candidates, not the only explanations. A code path waiting for a lock or a remote API can be painfully slow on a quiet server.
 
-## How It Works
+### What load actually counts
 
-### The Four Resources
+The Linux kernel tracks tasks. A task might be a thread inside one process. `uptime` reads kernel statistics and prints three **load averages**. Linux includes tasks running or ready to run (state `R`) and tasks in uninterruptible sleep (`D`, often waiting for storage). Ordinary sleepers waiting for a network response typically don't count. Load is a count smoothed over time, **not CPU percent**.
 
-Every performance problem on a Linux server falls into one of four categories:
-
-| Resource | Saturated when... | Primary tools |
-|----------|------------------|---------------|
-| CPU | Processes are waiting for CPU time | `top`, `vmstat`, `mpstat` |
-| Memory | System is using swap | `free`, `top`, `vmstat` |
-| Disk I/O | Processes are waiting for disk reads/writes | `iostat`, `vmstat`, `iotop` |
-| Network | Bandwidth exhausted or high packet loss | `iftop`, `netstat`, `ss`, `ping` |
-
-The key diagnostic pattern: **load average tells you something is wrong; the other tools tell you what**.
-
-### Load Average: The Starting Point
-
-Load average is the most prominent indicator in system monitoring. It appears in `top`, `uptime`, and `cat /proc/loadavg`. It reports three numbers:
-
-```
+```text
 load average: 2.45, 1.83, 1.21
-              ↑      ↑      ↑
-           1-min  5-min  15-min
 ```
 
-**What load average measures:** the average number of processes that are either:
-1. Running (currently using a CPU), or
-2. In the "uninterruptible sleep" state (waiting for I/O — cannot be interrupted by a signal)
-
-**The key reference point is the number of CPU cores.** A load of 1.00 on a single-core system means the CPU is exactly fully utilized. A load of 1.00 on a 4-core system means it is 25% utilized.
-
-```
-Single-core system:
-  load 0.5  = 50% utilized (CPU is idle half the time)
-  load 1.0  = 100% utilized (CPU is always busy, no queue)
-  load 2.0  = 200% load (1 running + 1 waiting — there is a queue)
-
-4-core system:
-  load 4.0  = 100% utilized across all 4 cores
-  load 8.0  = 200% load (4 running + 4 waiting — there is a queue)
-```
-
-**Reading the three values:**
-- 1-min > 5-min > 15-min: load is **increasing** — problem is getting worse
-- 1-min < 5-min < 15-min: load is **decreasing** — problem is resolving
-- 1-min >> 15-min: sudden spike — something just happened
-
-**Critical distinction:** High load with high `%wa` (I/O wait) is an I/O bottleneck. High load with high `%us` (user CPU) is a CPU bottleneck. The load average alone cannot tell you which — you need vmstat or top.
+Read left to right: approximately 1, 5 and 15 minutes, exponentially weighted so newer observations matter more. Here recent demand is higher than longer-term demand. It could already be falling; these aren't three consecutive samples or a forecast.
 
 <InlineCheck id="sysmon-q1" />
 
+Imagine two VMs, each with four logical CPUs, no quota and load near 6 for several minutes. Which one would benefit from more CPU? Follow the difference between **ready** and **blocked**.
+
+<Walkthrough title="Same load, different constraints" steps={[
+  {label: 'Count demand', value: 'A: 6 R, 0 D · B: 1 R, 5 D', detail: 'Both sustained mixes contribute about six to load. The kernel can schedule an R task but not a task asleep in D.'},
+  {label: 'VM A', value: '4 running + 2 ready', detail: 'Six CPU-hungry threads compete for four slots. Two must wait at any instant. More CPU might help if the work can run in parallel.'},
+  {label: 'VM B', value: '1 running + 5 blocked', detail: 'Three CPU slots may sit unused. Giving the blocked tasks more CPU will not complete the storage requests they need.'},
+  {label: 'Choose evidence', value: 'A: top · B: iostat', detail: 'For A identify CPU consumers. For B compare device response times with a healthy interval. Neither measurement alone proves the cause of a slow request.'}
+]} />
+
+`nproc` estimates CPUs available to the caller. Check scope before comparing: container process lists can be isolated while load and disk statistics describe the entire Linux host or Docker VM. A **control group** (cgroup) can limit CPU time and memory for a subset of processes. For example, a worker limited to one CPU's time can be throttled even when the host has idle cores. Check runtime limits and throttling counters rather than dividing host load by a container CPU count.
+
 ### top: The Overview Dashboard
 
-`top` is the Swiss Army knife — it shows all four resource categories simultaneously.
+`top` repeatedly reads kernel counters and process information. Start with aggregate CPU time, then compare the process rows. It doesn't report network throughput or individual disk latencies.
 
 ```
 top - 14:23:05 up 2 days,  3:14,  2 users,  load average: 2.45, 1.83, 1.21
@@ -91,11 +63,15 @@ MiB Swap:  2048.0 total,  1024.0 free,  1024.0 used.  2134.2 avail Mem
 | `sy` | System (kernel) CPU — system calls, I/O scheduling |
 | `ni` | Nice — CPU used by niced (low-priority) processes |
 | `id` | Idle — unused CPU capacity |
-| `wa` | I/O wait — CPU is idle but waiting for disk/network I/O |
+| `wa` | Idle time accounted as I/O wait, not the time all requests spent waiting |
 | `hi` | Hardware interrupts |
 | `si` | Software interrupts |
 
-**Memory line:** `used` = actively used memory. `buff/cache` = disk cache (the kernel uses free RAM for caching — this is normal and healthy). `avail Mem` is how much memory is actually available without touching swap — this is the number to watch.
+Here `us` is time running user programs, `sy` includes kernel work on their behalf and `wa` is an imperfect accounting estimate. A CPU can still run another task while a disk request is outstanding. High `wa` invites an I/O investigation, not a verdict. Ordinary network latency isn't measured by `wa`.
+
+<InlineCheck id="sysmon-q3" />
+
+**Memory line:** Linux uses spare RAM to cache data. Some cache is reclaimable, so 456 MiB free can coexist with about 2134 MiB `avail Mem`, the estimate available for new work without swapping. **Swap** holds memory pages outside their ordinary place in RAM. The 1024 MiB already there could be cold data from earlier; look for current movement next.
 
 **Process column interpretation:**
 
@@ -105,19 +81,19 @@ MiB Swap:  2048.0 total,  1024.0 free,  1024.0 used.  2134.2 avail Mem
 | `PR` | Priority as seen by the kernel scheduler |
 | `NI` | Nice value (-20 to 19) |
 | `VIRT` | Virtual memory — all mapped address space (includes memory not yet loaded) |
-| `RES` | Resident set size — RAM actually used right now |
-| `SHR` | Shared memory — portions shared with other processes (libraries) |
-| `S` | State: R=running, S=sleeping, D=uninterruptible sleep (I/O wait), Z=zombie |
-| `%CPU` | CPU usage percentage |
+| `RES` | Resident pages in RAM; includes shared pages, so adding rows can double-count |
+| `SHR` | Potentially shared resident memory, including libraries |
+| `S` | R=running or ready, S=interruptible sleep, D=uninterruptible sleep, Z=exited but not yet collected |
+| `%CPU` | Usually 100% per logical CPU. A multithreaded process may exceed 100% |
 | `%MEM` | Percentage of total RAM |
 
-**Useful top interactive commands:** `M` sort by memory, `P` sort by CPU, `k` kill a process, `q` quit.
+`P` sorts by CPU, `M` by memory, `1` shows individual CPU activity, `q` quits. Under normal per-CPU accounting, Node's `87.3` uses less than one CPU, not 87% of a four-CPU host. One busy event loop could still limit a whole API.
 
-<InlineCheck id="sysmon-q3" />
+<InlineCheck id="sysmon-q9" />
 
 ### vmstat: Sampling System-Wide Activity
 
-`vmstat` shows aggregate resource utilization per sample interval. Unlike `top` (which shows a point-in-time snapshot), running `vmstat 1 5` takes 5 samples one second apart, showing trends:
+`vmstat 1 5` prints an immediate report, then four one-second reports. The first report's rates and CPU percentages summarize time since boot. Process counts and memory gauges show current values. Read subsequent rows for recent rates. Here is an excerpt:
 
 ```bash
 $ vmstat 1 5
@@ -132,21 +108,15 @@ procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
 
 | Section | Column | Meaning |
 |---------|--------|---------|
-| procs | `r` | Run queue — processes waiting for CPU (> number of CPUs = CPU saturated) |
-| procs | `b` | Blocked processes in uninterruptible sleep (> 0 usually = I/O bottleneck) |
-| memory | `swpd` | Amount of swap in use (> 0 = memory pressure) |
-| memory | `free` | Free memory |
-| memory | `buff/cache` | Kernel buffer/cache (NOT wasted — it speeds up disk access) |
-| swap | `si` | Swap in — pages read from swap disk to RAM (> 0 = serious memory pressure) |
-| swap | `so` | Swap out — pages written from RAM to swap (> 0 = serious memory pressure) |
-| io | `bi` | Blocks read from disk per second |
-| io | `bo` | Blocks written to disk per second |
-| cpu | `us/sy/id/wa` | Same as top's CPU line (user/system/idle/iowait) |
+| procs | `r` | Running plus ready tasks, not just those queued |
+| procs | `b` | Tasks blocked on I/O |
+| memory | `swpd` | Amount of swap occupied |
+| memory | `free`, `buff`, `cache` | Unused RAM, buffers and cache |
+| swap | `si`, `so` | Swap in to RAM, out from RAM per second |
+| io | `bi`, `bo` | Block-device input and output rates |
+| cpu | `us`, `sy`, `id`, `wa` | User, system, idle and I/O wait shares |
 
-**Diagnosis signals:**
-- `r` consistently > number of CPU cores: **CPU bottleneck**
-- `b` > 0, `wa` > 10%: **I/O bottleneck**
-- `si` or `so` > 0: **memory pressure** (thrashing)
+The middle row has `r=3`, `b=1`, `wa=8`, `si=so=0`. One blocked task and a short burst of writes don't establish a bottleneck. If `b` and `wa` keep climbing during timeouts, look at device timing. If `r` stays above CPU capacity with little idle time, find CPU consumers. Watch for sustained swap traffic together with falling available memory and slower requests. Repeated page movement that crowds out useful work is called **thrashing**.
 
 <InlineCheck id="sysmon-q4" />
 
@@ -155,10 +125,10 @@ procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
 `iostat` (from the `sysstat` package) shows per-device disk I/O statistics:
 
 ```bash
-$ iostat -x 1 3
+$ iostat -x -m -y 1 3
 Device    r/s    w/s  rMB/s  wMB/s  r_await  w_await  %util
 sda      45.2   12.3    2.4    1.1      2.3     12.4   23.5
-sdb       0.1  234.5    0.0   58.6      0.8     85.3   98.7  ← SATURATED
+sdb       0.1  234.5    0.0   58.6      0.8     85.3   98.7
 ```
 
 **Key columns:**
@@ -168,55 +138,21 @@ sdb       0.1  234.5    0.0   58.6      0.8     85.3   98.7  ← SATURATED
 | `r/s`, `w/s` | Read/write operations per second |
 | `rMB/s`, `wMB/s` | Read/write throughput in MB/s |
 | `r_await`, `w_await` | Average time (ms) for read/write requests to complete |
-| `%util` | Percentage of time the device was busy — > 80% indicates saturation |
+| `%util` | Estimated fraction of elapsed time with I/O in progress, expressed as a percentage |
 
-`%util` near 100% means the disk cannot keep up with the I/O requests. `await` values above 10-20ms for SSD or 100ms for spinning disk indicate queue buildup.
+`-m` requests megabyte units; `-y` skips the since-boot report. Here `sdb` writes take 85.3 ms on average, including queue time. Compare with a baseline: if similar writes normally take 3 ms and queue depth (`aqu-sz`) grows, investigate. A parallel SSD can have work outstanding all the time and still accept more. Neither 98.7% busy nor a universal latency cutoff proves saturation.
 
 <InlineCheck id="sysmon-q5" />
 
-### The Bottleneck Identification Pattern
+### Narrow the diagnosis
 
-When a system is slow, run this sequence:
-
-```
-Step 1: uptime or top header
-  → Check load average vs number of CPUs
-
-Step 2: vmstat 1 5
-  → r > CPU count?  → CPU bottleneck
-  → b > 0, wa > 10? → I/O bottleneck
-  → si or so > 0?   → Memory pressure
-
-Step 3 (if I/O): iostat -x 1 3
-  → Which device has %util near 100%?
-  → What is the await time?
-
-Step 4 (if CPU): top (sort by CPU with P)
-  → Which process is consuming the CPU?
-  → Is it expected behavior or a runaway process?
-
-Step 5 (if memory): free -h
-  → How much swap is in use?
-  → What is the avail Mem number?
-  → top (sort by MEM with M) — which process is the largest?
-```
-
-Common bottleneck signatures:
-
-| Observation | Diagnosis |
-|-------------|-----------|
-| High load + high `%us` + high CPU process | CPU-bound: one process consuming all CPU |
-| High load + high `%wa` + `b > 0` | I/O-bound: processes waiting for disk |
-| High load + `si`/`so` > 0 + low `free` | Memory exhaustion: system is swapping |
-| Low load + slow responses | Not resource-bound: check network, application, external dependencies |
-
-<Callout type="tip" title="What's Next: Prometheus and Grafana">
-These command-line tools show you a snapshot of one machine at one moment. `vmstat 1 5` tells you what the system was doing in the last 5 seconds. But production questions sound like: "Was the disk I/O high before the deployment at 2:30 PM, or did it start after?" That requires storing metrics over time.
-
-In Phase 7 (Monitoring and Observability), you will learn **Prometheus** for collecting and storing metrics continuously, and **Grafana** for visualizing trends over time — turning these point-in-time snapshots into a monitoring system that can show you load average graphs, alert on `%util` thresholds, and correlate deployments with performance changes.
-</Callout>
+Use `uptime` for recent context, `vmstat` to separate runnable work, blocked work and swap activity, then `top` for CPU consumers or `iostat` for devices. Check memory with `free -h` and compare with process and container limits.
 
 <InlineCheck id="sysmon-q8" />
+
+Map the suspected device to the affected path with `findmnt -T /var/lib/myapp` and `lsblk`. If host indicators look ordinary, inspect individual CPU activity, container throttling, application queues and downstream request times. `ss -s` summarizes sockets; `ip -s link` shows interface byte, drop and error counters. Compare counters over an interval, not just their lifetime totals. For example, 12.5 million extra transmitted bytes in one second is about 100 megabits per second. Compare that with the actual link limit.
+
+CI/CD can record release ID and deployment time alongside latency and error rates. Compare before and after, preferably against an unchanged instance. A command run now can't recover a missing baseline. Later, Prometheus stores measurements over time and Grafana displays those histories.
 
 ## Hands-On Exercise
 
@@ -228,63 +164,38 @@ In Phase 7 (Monitoring and Observability), you will learn **Prometheus** for col
   steps={[
     {
       step: 1,
-      description: "Launch a container with monitoring tools installed. sysstat provides iostat and vmstat; procps provides top and free.",
-      command: "docker run --rm -it ubuntu:22.04 bash -c 'apt-get update -qq && apt-get install -y sysstat procps -qq && bash'"
+      description: "Use a disposable Ubuntu VM for consistent scope, or this unprivileged Docker shell to practice reading columns. In Docker, host-level counters need not correspond to the processes you see. procps supplies top, vmstat and free; sysstat supplies iostat.",
+      command: "docker run --rm -it ubuntu:22.04 bash -c 'apt-get update -qq && apt-get install -y sysstat procps -qq && exec bash'"
     },
     {
       step: 2,
-      description: "Check the current load average. The three numbers are 1-minute, 5-minute, and 15-minute averages. On this container, the load should be low.",
-      command: "uptime"
+      description: "Record load history and CPU context. If cgroup v2 files are exposed, cpu.max gives quota and period in microseconds or max for no local quota. memory.max gives bytes or max. Parent limits may still apply.",
+      command: "uptime; nproc; for f in /sys/fs/cgroup/{cpu.max,cpu.stat,memory.max,memory.current}; do if test -r \"$f\"; then echo \"$f\"; cat \"$f\"; fi; done"
     },
     {
       step: 3,
-      description: "Run top in batch mode to see the current state without needing an interactive terminal. -b = batch mode, -n 1 = one iteration, -d 1 = 1 second delay.",
-      command: "top -b -n 1 | head -20"
+      description: "Compare two reports. Focus on the later CPU interval and the busiest visible tasks.",
+      command: "top -b -n 2 -d 1"
     },
     {
       step: 4,
-      description: "Identify: from the top output, what is the %id (idle) value? A healthy system shows %id > 70%. What is the %wa (iowait) value? > 5% suggests I/O pressure.",
-      command: "top -b -n 1 | grep -E '^%Cpu'"
+      description: "Read the last four intervals, looking for repeated high runnable counts or blocked work. Compare swap activity with available memory.",
+      command: "vmstat 1 5; free -h"
     },
     {
       step: 5,
-      description: "Run vmstat with 1-second samples. The first line is an average since boot. Lines 2 onwards are per-second samples. Watch the r, b, wa, si, so columns.",
-      command: "vmstat 1 5"
-    },
-    {
-      step: 6,
-      description: "Interpret the vmstat output. In this container: r should be 0-1 (no CPU queue), b should be 0 (no blocked processes), wa should be near 0 (no I/O wait), si/so should be 0 (no swap).",
-      command: "vmstat 1 3 | awk 'NR==1{print} NR>1{print; if($1>2) print \"  WARNING: CPU queue \" $1 \"> 2\"; if($9>10) print \"  WARNING: High iowait \" $9\"%\"}'"
-    },
-    {
-      step: 7,
-      description: "Check memory usage with free. The 'available' column shows how much memory can be used by applications without touching swap.",
-      command: "free -h"
-    },
-    {
-      step: 8,
-      description: "Run iostat to see disk I/O statistics. -x shows extended statistics including %util and await times.",
-      command: "iostat -x 1 3"
-    },
-    {
-      step: 9,
-      description: "Practice the diagnosis: if you saw load=8.0 on a 4-core system, r=6 in vmstat, and %wa=2%, what would you conclude?",
-      command: "echo 'Diagnosis: load 8.0 on 4-core = 200% saturation. r=6 means 6 processes waiting for CPU (only 4 cores available). %wa=2% means NOT disk I/O. Conclusion: CPU-bound. Next step: top (sort by CPU with P) to find the consuming process.'"
-    },
-    {
-      step: 10,
-      description: "Practice the diagnosis: if you saw load=4.0, r=1, b=3, and %wa=45%, what would you conclude?",
-      command: "echo 'Diagnosis: b=3 means 3 processes in uninterruptible sleep. %wa=45% means CPU is idle nearly half the time waiting for I/O. Conclusion: I/O-bound. Next step: iostat -x to find the saturated disk device.'"
+      description: "Compare device activity and latency over several reports. Some containers expose limited or no device data. Do not generate load or grant additional privileges. Exit the container after the checklist.",
+      command: "iostat -x -m -y 1 3"
     }
   ]}
 >
   <ScenarioQuestion
-    question="vmstat shows load average of 6.0 on a 4-core server. r=5, b=0, %wa=1%. A colleague says this is definitely a disk I/O problem because the load is so high. Are they correct? What does this pattern actually tell you, and what is the correct next step?"
-    answer="Your colleague is wrong. The pattern r=5, b=0, %wa=1% is a classic CPU bottleneck signature, not an I/O bottleneck. r=5 means 5 processes are in the run queue competing for CPU time. b=0 means zero processes are blocked on I/O — no process is waiting for a disk read or write. %wa=1% confirms CPU is almost never idle waiting for I/O. A disk bottleneck would show high b and high %wa. With this pattern, the correct next step is top or htop to find which process is consuming the CPU — sort by CPU column and look for a process consistently above 90%. That process is your bottleneck."
+    question="On a four-CPU VM, repeated vmstat samples show r=5, b=0, id=0 and wa=1%. Does high load mean a disk problem?"
+    answer="Investigate CPU first. Five runnable tasks compete for four CPUs and little time is idle. Sort top with P and check individual CPUs with 1. This does not rule out simultaneous storage trouble."
   />
   <ScenarioQuestion
-    question="Your production server shows: uptime load average 0.8 on 4 cores (healthy), vmstat %wa = 2% (healthy), but users still report slow responses. The bottleneck identification pattern does not show any resource saturation. What categories of problems could cause slow responses without showing up in load average or vmstat?"
-    answer="Low load with slow responses points to non-resource bottlenecks: the server itself is not saturated, but something is causing delays. The most common causes are network latency or bandwidth (the server is waiting for an external service — a database, API, or DNS lookup — that is slow), application-level concurrency issues (thread pool exhaustion, lock contention, or connection pool limits hit), or GC pauses in a runtime like JVM or Go that cause request stalls without burning CPU. The command-line tools in this lesson only measure local resource consumption. Diagnosing these issues requires application metrics, distributed tracing, or checking connection counts with ss -s and network latency with ping or traceroute to dependencies."
+    question="An API has low host load and a slow endpoint. How could you distinguish CPU throttling from a slow remote dependency?"
+    answer="Compare the change in the cgroup cpu.stat throttling counters during the same window with timings for outbound requests. If throttling is flat and the dependency takes nearly the entire request time, investigate that dependency and the network path."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -292,22 +203,22 @@ In Phase 7 (Monitoring and Observability), you will learn **Prometheus** for col
       {
         id: "load-average",
         label: "You can identify load average and compare it to CPU core count",
-        hint: "Run: nproc to see core count. Run: uptime to see load average. If load / nproc > 1.0, the system is CPU-saturated."
+        hint: "Compare uptime with CPU capacity only after checking scope and blocked tasks. Load is not a percentage."
       },
       {
         id: "vmstat-interpretation",
         label: "You can identify the r, b, and wa columns in vmstat output and know what each signals",
-        hint: "r = run queue (CPU queue), b = blocked processes (I/O wait), wa = iowait percentage. High r + low wa = CPU bottleneck. High b + high wa = I/O bottleneck."
+        hint: "r includes tasks on CPU, b counts blocked I/O work and wa is idle time attributed to I/O. Look for persistent patterns."
       },
       {
         id: "iostat-util",
-        label: "You can identify the %util column in iostat and know the saturation threshold",
-        hint: "iostat -x 1 3 — look for the %util column. Values above 80-90% indicate a saturated disk device."
+        label: "You can distinguish device busy time from request latency",
+        hint: "Compare %util with await, queue depth and a healthy baseline for the same device."
       },
       {
         id: "bottleneck-pattern",
         label: "You can describe the 3-step bottleneck diagnosis pattern (load → vmstat → iostat/top)",
-        hint: "Step 1: load average tells you something is wrong. Step 2: vmstat r/b/wa tells you if it is CPU or I/O. Step 3: iostat (if I/O) or top (if CPU) identifies the specific device or process."
+        hint: "Use load as context. Choose a hypothesis from repeated vmstat samples and check it against process or device measurements and request timing."
       }
     ]}
   />
@@ -332,26 +243,25 @@ In Phase 7 (Monitoring and Observability), you will learn **Prometheus** for col
         { command: "top", description: "Interactive real-time process monitor — P sorts by CPU, M sorts by memory, q quits", example: "top" },
         { command: "top -b -n 1", description: "Batch mode (non-interactive) — useful in scripts and pipes", example: "top -b -n 3 -d 1 > /tmp/top-snapshot.txt" },
         { command: "htop", description: "Improved top with color, mouse support, and easier process management", example: "htop" },
-        { command: "%wa in top CPU line", description: "I/O wait percentage — CPU is idle waiting for disk/network. > 5% suggests I/O pressure.", example: "" },
+        { command: "%wa in top CPU line", description: "Idle time attributed to I/O, not network latency" },
       ]
     },
     {
       title: "vmstat — System-Wide Sampling",
       items: [
-        { command: "vmstat 1 5", description: "5 samples at 1-second intervals — shows trends", example: "vmstat 1 10" },
-        { command: "r column", description: "Run queue depth — processes waiting for CPU. Should be <= number of CPU cores.", example: "" },
-        { command: "b column", description: "Blocked processes (uninterruptible sleep) — > 0 usually means I/O bottleneck", example: "" },
-        { command: "si / so columns", description: "Swap in/out per second — any value > 0 indicates memory pressure", example: "" },
-        { command: "wa column (cpu)", description: "CPU I/O wait percentage — same as top's %wa. Consistently > 10% = disk bottleneck.", example: "" },
+        { command: "vmstat 1 5", description: "Since-boot rates, then four recent intervals", example: "vmstat 1 5" },
+        { command: "r / b", description: "Running or ready tasks / I/O-blocked tasks" },
+        { command: "si / so", description: "Swap movement rates; compare with available memory" },
+        { command: "wa", description: "Idle time attributed to I/O" },
       ]
     },
     {
       title: "iostat — Disk I/O Detail",
       items: [
-        { command: "iostat -x 1 3", description: "Extended disk stats, 3 samples at 1-second intervals", example: "iostat -x 1 5" },
-        { command: "%util column", description: "Disk utilization percentage — > 80-90% = disk is saturated", example: "" },
-        { command: "r_await / w_await", description: "Average I/O request completion time in ms — high values mean disk queue backlog", example: "" },
-        { command: "r/s and w/s", description: "Read and write operations per second — compare to disk spec for capacity planning", example: "" },
+        { command: "iostat -x -y 1 3", description: "Extended intervals without since-boot averages", example: "iostat -x -y 1 3" },
+        { command: "%util", description: "Busy time, not percent of capacity" },
+        { command: "r_await / w_await", description: "Mean completion times including queueing in milliseconds" },
+        { command: "r/s and w/s", description: "Read and write operations per second" },
       ]
     }
   ]}
@@ -360,110 +270,65 @@ In Phase 7 (Monitoring and Observability), you will learn **Prometheus** for col
 export const quiz = [
   {
     id: "sysmon-q1",
-    question: "A 4-core server shows load average 2.0, 3.0, 4.5 in uptime output. Which direction is the load trend moving?",
-    options: [
-      "Increasing — the 1-minute load is rising toward a future peak",
-      "Decreasing — the 1-minute load is lower than the 15-minute average",
-      "Stable — the load averages within a normal operating range",
-      "Indeterminate — you need vmstat data to determine the direction"
-    ],
+    question: "uptime shows load averages 2.0, 3.0, 4.5. What can you infer?",
+    options: ["CPU usage is 200%", "The short-term average is lower than the longer-term averages", "Load has fallen every second", "The incident has definitely ended"],
     correctIndex: 1,
-    explanation: "Load averages are presented as 1-minute, 5-minute, and 15-minute values. When 1-min < 5-min < 15-min (2.0 < 3.0 < 4.5), the trend is decreasing — the recent average is lower than the historical average, meaning the load that caused the spike is resolving. The opposite pattern (1-min > 5-min > 15-min) indicates a worsening trend.",
+    explanation: "These are smoothed 1-, 5- and 15-minute values. They provide context, not an instantaneous trend or diagnosis.",
   },
   {
     id: "sysmon-q2",
-    question: "vmstat shows r=6, b=0, %wa=1% on a 4-core server. What does this pattern diagnose?",
-    options: [
-      "I/O bottleneck — processes are waiting for disk reads to complete",
-      "Memory pressure — processes are being swapped out to disk",
-      "CPU bottleneck — 6 processes are competing for 4 CPU cores with minimal I/O wait",
-      "Network saturation — processes are blocked on network I/O"
-    ],
+    question: "A four-CPU VM repeatedly shows vmstat r=6, b=0, id=0, wa=1%. What would you investigate first?",
+    options: ["Disk latency because six tasks are blocked", "Swap because r counts reads", "CPU competition because six runnable tasks share four CPUs", "Network saturation because wa measures network delay"],
     correctIndex: 2,
-    explanation: "r=6 means 6 processes are in the CPU run queue — more than the 4 available cores, so processes are waiting. b=0 means zero processes are in uninterruptible sleep (I/O wait). %wa=1% confirms the CPU is almost never idle waiting for disk or network. This is the classic CPU bottleneck signature: run queue longer than CPU count with low I/O wait.",
+    explanation: "Running tasks count in r. At most four can run simultaneously, leaving at least two ready but waiting. Compare process CPU time with the affected requests.",
   },
   {
     id: "sysmon-q3",
-    question: "In the top CPU line, what does '%wa' measure, and what does a consistently high %wa value indicate?",
-    options: [
-      "%wa measures CPU time spent on kernel system calls; high values indicate a misbehaving application",
-      "%wa measures CPU time the CPU is idle while waiting for I/O to complete; high values indicate an I/O bottleneck",
-      "%wa measures CPU time used by low-priority niced processes; high values indicate a background job overload",
-      "%wa measures time spent on hardware interrupt handling; high values indicate a faulty device driver"
-    ],
+    question: "In the aggregate CPU line of top, what does a sustained rise in wa suggest?",
+    options: ["More CPU time executing system calls", "More idle time attributed to I/O; investigate device latency", "More CPU time spent on low-priority jobs", "Higher measured HTTP latency"],
     correctIndex: 1,
-    explanation: "%wa (I/O wait) measures the percentage of time the CPU is idle but cannot be used because it is waiting for disk or network I/O operations to complete. High %wa consistently above 10-20% indicates an I/O bottleneck — the CPU has work to do but is stalled waiting for storage. This should be confirmed with vmstat (high b column) and investigated with iostat to identify the saturated device.",
+    explanation: "The CPU can still run other tasks. Check blocked work and device timings instead of treating wa as definitive proof of a saturated disk.",
   },
   {
     id: "sysmon-q4",
-    question: "What does the 'b' column in vmstat output represent, and what value indicates an I/O bottleneck?",
-    options: [
-      "b is the number of background daemon processes; values above 50 indicate too many background jobs",
-      "b is the number of blocked processes in uninterruptible sleep (waiting for I/O); consistently > 0 indicates an I/O bottleneck",
-      "b is the blocks written per second to disk; values above 1000 indicate disk saturation",
-      "b is the buffer cache size in MB; values near 0 mean the system has insufficient RAM"
-    ],
+    question: "What does a rising b column in Linux vmstat prompt you to investigate?",
+    options: ["More background daemons", "More tasks blocked on I/O", "More blocks per second written to disk", "A shrinking buffer cache"],
     correctIndex: 1,
-    explanation: "The 'b' column in vmstat counts processes in the 'uninterruptible sleep' state — these are processes blocked waiting for disk or other I/O to complete. They cannot be interrupted by signals and consume a load average unit without using any CPU. Consistently seeing b > 0 alongside high %wa in the cpu section is the definitive signature of an I/O bottleneck.",
+    explanation: "b counts blocked tasks, not bytes or operations. Compare repeated observations with I/O wait and device measurements.",
   },
   {
     id: "sysmon-q5",
-    question: "What does iostat's '%util' column measure, and at what threshold should you investigate disk performance?",
-    options: [
-      "%util measures the percentage of time the device was busy; values above 80-90% indicate disk saturation",
-      "%util measures disk space utilization as a percentage of total capacity; above 90% means the disk is nearly full",
-      "%util measures the utilization of the disk controller, not the disk itself; 100% means the controller is saturated",
-      "%util measures the percentage of I/O requests that completed within the SLA target; below 80% indicates problems"
-    ],
+    question: "A parallel SSD shows 99% util in iostat. What does this establish?",
+    options: ["I/O was in progress most of the interval; compare latency and queue depth with baseline", "Only 1% of storage space remains", "Only 1% more throughput is possible", "99% of requests met a latency target"],
     correctIndex: 0,
-    explanation: "%util in iostat measures the percentage of elapsed time during which the device was busy servicing I/O requests. Values consistently above 80-90% indicate the disk is saturated — it is busy almost all the time and cannot keep up with the request rate. High %util combined with elevated r_await or w_await (average completion time in ms) confirms the disk is the bottleneck.",
+    explanation: "A device can stay busy serving requests in parallel without exhausting capacity. Use df for space and await for average completion time.",
   },
   {
     id: "sysmon-q6",
-    question: "A server shows load average 0.8 on a 4-core system (healthy), but users report slow responses. What should you investigate?",
-    options: [
-      "The disk is full — run df -h to check all filesystems for capacity",
-      "Non-resource bottlenecks: network latency to external dependencies, thread pool exhaustion, or lock contention",
-      "Memory is too low — run free -h and look for swap usage above 10%",
-      "cron jobs are consuming burst CPU — check crontab -l for overlapping schedules"
-    ],
+    question: "An endpoint takes 5 seconds. Host load is low and request timing shows 4.8 seconds waiting for a remote API. What should you investigate first?",
+    options: ["Formatting a new local disk", "Remote API latency and the network path", "Increasing swap solely because load is low", "The host boot sequence"],
     correctIndex: 1,
-    explanation: "Low load with slow responses means the server itself is not resource-saturated — the bottleneck is elsewhere. Common causes are external dependency latency (a slow database, API, or DNS lookup), application-level limits like thread pool or connection pool exhaustion, or GC pauses in JVM/Go runtimes that stall request processing without consuming CPU. Command-line monitoring tools measure local resources; distributed tracing and application metrics are needed to find these bottlenecks.",
+    explanation: "Ordinary network waits can leave a task asleep without increasing load. The timing locates most of the delay; low load alone would not locate it.",
   },
   {
     id: "sysmon-q7",
-    question: "In vmstat output, what do non-zero 'si' and 'so' columns indicate?",
-    options: [
-      "si and so are socket operations per second; non-zero values indicate high network traffic",
-      "si and so are swap in and swap out activity; non-zero values indicate the system is under memory pressure and paging",
-      "si is system interrupts and so is software interrupts; non-zero values indicate a busy kernel",
-      "si and so are context switches; non-zero values are normal and indicate active process scheduling"
-    ],
+    question: "What does nonzero si or so in a recent vmstat interval tell you?",
+    options: ["Socket traffic increased", "Pages moved from or to swap", "The kernel handled interrupts", "The machine is definitely thrashing"],
     correctIndex: 1,
-    explanation: "In vmstat, 'si' (swap in) and 'so' (swap out) count kilobytes per second being moved between RAM and swap space. Non-zero values mean the system is actively paging — it does not have enough free RAM to keep all process data in memory and is using the much slower disk swap. Consistent si/so activity causes severe performance degradation because disk access is orders of magnitude slower than RAM access.",
+    explanation: "These are swap movement rates, distinct from swpd, the amount already stored. Check sustained activity, available memory and latency together.",
   },
   {
     id: "sysmon-q8",
-    question: "What is the correct bottleneck identification sequence described in this lesson?",
-    options: [
-      "iostat → vmstat → top → uptime",
-      "uptime/load average → vmstat (r/b/wa) → iostat (if I/O) or top (if CPU)",
-      "top → free -h → iostat → vmstat",
-      "ping dependencies → netstat → vmstat → top"
-    ],
+    question: "Which investigation starts with load history, separates runnable and blocked tasks, then checks a candidate process or device?",
+    options: ["iostat, then df and du", "uptime, then vmstat, then top for CPU or iostat for storage", "free, then lsblk and mount", "ping, then ss and ip"],
     correctIndex: 1,
-    explanation: "The bottleneck pattern starts broad and narrows: load average (uptime) tells you something is wrong and how long it has been happening. vmstat with the r, b, and wa columns tells you whether the bottleneck is CPU, I/O, or memory. If I/O is indicated (high b, high wa), iostat identifies which specific disk is saturated. If CPU is indicated (high r, low wa), top sorted by CPU identifies the consuming process.",
+    explanation: "Use uptime for context and vmstat for recent samples. Check whether process or device measurements support the hypothesis during actual slow requests.",
   },
   {
     id: "sysmon-q9",
-    question: "In top's process list, what does process state 'D' indicate?",
-    options: [
-      "D means the process is a daemon running in the background",
-      "D means the process is in uninterruptible sleep waiting for I/O and cannot be killed with regular signals",
-      "D means the process has been marked for deletion by the kernel",
-      "D means the process is in a debug mode and outputting verbose logging"
-    ],
+    question: "In the state column of top, what does D mean?",
+    options: ["Background daemon", "Uninterruptible sleep, often waiting for I/O", "Marked for deletion", "Debugging enabled"],
     correctIndex: 1,
-    explanation: "Process state 'D' in top means uninterruptible sleep — the process is waiting for an I/O operation (typically disk) to complete and cannot be interrupted by signals, including SIGKILL. This is why kill -9 does not work on processes stuck in D state — the kernel holds them until the I/O completes. Multiple processes in D state is a strong indicator of an I/O bottleneck.",
+    explanation: "A D task can contribute to load without using CPU. Signals may not take effect until the kernel wait ends. Investigate the wait rather than repeatedly sending signals.",
   },
 ]

@@ -1,0 +1,88 @@
+---
+title: "Who understands the colon in TypeScript?"
+description: "Separate the type checker, the code that removes annotations, the JavaScript engine and the services around it."
+module: "Origins"
+moduleSlug: "00-origins"
+lessonSlug: "04-languages-and-hosts"
+order: 4
+difficulty: "Foundation"
+estimatedMinutes: 5
+prerequisites: ["00-origins/03-from-text-to-execution"]
+tags: ["TypeScript", "V8", "runtime", "Node.js", "host", "erasure"]
+---
+
+A teammate promises that this code cannot print text because `total` is a number:
+
+```ts
+const total: number = "six"
+console.log(typeof total)
+```
+
+You run it in Node with TypeScript stripping enabled. It prints `string`. Your editor underlines the first line in red. **How can both tools be doing their jobs?**
+
+## Checking and changing are different jobs
+
+A **language** is a set of rules about which programs are valid and what they mean. An **implementation** is software that puts those rules to work. Different tools can implement different parts of the rules.
+
+In this declaration, `: number` states what you expect to assign. A **type checker** compares that expectation with the value the program supplies. It can report a mismatch without running anything. A **type stripper** removes the annotation so that the rest is JavaScript. It need not do the comparison.
+
+Look for the exact characters that disappear. Watch what happens to the quotation marks.
+
+<Walkthrough title="One declaration, two independent questions" steps={[
+  {label:'Input',value:'const total: number = "six"',detail:'The annotation is a claim about a value. The right side is a string literal: quotation marks are part of its source spelling.'},
+  {label:'Check it',value:'string is not assignable to number',detail:'A checker can report an error. Whether the build stops depends on how the toolchain is configured.'},
+  {label:'Strip it',value:'const total = "six"',detail:'A stripping-only runner removes the annotation. It neither calls Number nor removes the quotation marks. It can run independently of the checker.'},
+  {label:'Execute it',value:'typeof total → "string"',detail:'The JavaScript engine receives a string initializer. It has no instruction here to convert the value.'}
+]} />
+
+A failed check can stop your release **if** the release pipeline requires the check to succeed. The annotation by itself cannot validate JSON coming from an API. For that, execute code that inspects the incoming value.
+
+<InlineCheck id="host-erase" />
+
+## Why can Chrome do something Node cannot?
+
+Try to account for both lines without changing engines:
+
+```js
+console.log(6 + 1)
+console.log(document.title)
+```
+
+An **engine** such as V8 implements the JavaScript rules for addition and looking up names. A **host** embeds that engine, sets up the environment and gives it objects it can use. Chrome supplies a `document` for the current page. A plain Node script has no page. Both hosts offer `console`, so the first line works in both.
+
+If you run the second line in Node and see `ReferenceError: document is not defined`, JavaScript did not fail to parse the dot. The engine evaluated the name `document` and found no binding for it. A **binding** is an association between a name and a value.
+
+<InlineCheck id="host-document" />
+
+People often use **runtime** for the whole environment that runs a program: engine, host services and supporting code. When debugging, replace “runtime problem” with a testable question: did a checker reject the source, did the engine reject the syntax, or was a needed object absent?
+
+## First, locate the failure
+
+If `n` is the number 6, evaluating `n + 1` produces 7. If no one defined `n`, the same spelling can fail at run time. If you write `n +`, it isn't even a complete expression: the engine can reject it before looking up `n`.
+
+<ExerciseCard title="Make checking, stripping and lookup disagree" difficulty="Foundation"
+  scenario="Use a stock Node.js 24 installation, with no third-party loaders. The official TypeScript checker is optional if you already have it installed."
+  objective="Predict the printed types and compare them with a missing-name error."
+  steps={[
+    {step:1, description:'In a new file named types.mts, type the two lines from the opening example. The extension selects a TypeScript module. Run it with stripping enabled.', command:'node --experimental-strip-types types.mts'},
+    {step:2, description:'If you have tsc, compare with tsc --noEmit types.mts. Look for a type mismatch. Replace the string with 6, save and rerun Node. What changed?'},
+    {step:3, description:'Ask about document without trying to read its title. For an unbound name, typeof gives the string undefined.',command:`node -e "console.log(typeof document)"`},
+    {step:4, description:'Now access the property directly. Expect a ReferenceError. Compare with a normal browser page in its developer console if available.',command:`node -e "console.log(document.title)"`}
+  ]}>
+  <VerificationChecklist items={[
+    {id:'types-strip',label:'I observed string before changing the initializer, and number after.'},
+    {id:'types-lookup',label:'I distinguished a type mismatch from a missing host object using the actual output.'}
+  ]} />
+</ExerciseCard>
+
+[Node documents the limits of type stripping](https://nodejs.org/api/typescript.html#type-stripping). Our example uses an erasable annotation. Don't generalize it to all TypeScript features or all Node versions.
+
+What if you wanted to change the rules themselves, not just supply a different object? [Design the smallest useful language](/modules/00-origins/05-design-a-language).
+
+export const quiz = [
+  {id:'host-erase',question:'A runner only erases annotations from const size: number = "8". What does size hold after it runs?',options:['The number 8','The string "8"','An empty string','The number 0'],correctIndex:1,explanation:'Erasure does not insert a conversion. The quotes survive.'},
+  {id:'host-document',question:'Both Chrome and Node run the same addition, but only the web page supplies document. Which layer explains the difference?',options:['The CPU','The file encoding','A type annotation','The host environment'],correctIndex:3,explanation:'A browser page supplies document to the engine. An ordinary Node script does not.'},
+  {id:'host-failure',question:'A JavaScript file contains the incomplete line const n = 3 +. At which point can this be rejected?',options:['When checking the structure of the source','Only when the CPU adds 3','Only after reading a file from disk in the program','Only when printing the answer'],correctIndex:0,explanation:'The plus is missing its right operand. No evaluation of the expression is necessary.'},
+  {id:'host-api',question:'An API returns an untrusted JSON value. What establishes that its count field actually contains a number at runtime?',options:['A TypeScript annotation alone','A .ts filename','An executed validation check on the received field','Removing the annotation'],correctIndex:2,explanation:'The checker cannot examine future network responses. Code running when the value arrives can.'},
+  {id:'host-delayed',question:'A build runs tests through a stripping-only runner. Type errors still reach production. What independent gate addresses this?',options:['Raise the CPU clock rate','Require a passing type check before release','Replace strings with files','Clear the browser cache'],correctIndex:1,explanation:'Make the release depend on a checker rather than assuming a successful run checked the source.'}
+]

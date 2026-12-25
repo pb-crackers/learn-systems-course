@@ -13,7 +13,7 @@ tags: ["cron", "crontab", "systemd-timers", "at", "nice", "renice", "scheduling"
 
 ## Overview
 
-Your nightly backup script has been running at 2:30 AM — except on the three nights it silently failed and nobody noticed for a week. Your monitoring system later revealed that systemd could have logged the failure and retried the job automatically. Scheduled tasks are deceptively tricky: they run unattended, they fail silently if not configured properly, and they compete with production workloads for CPU time. Understanding the scheduling mechanisms before writing a crontab is what separates a reliable system from a fragile one.
+“Run the backup at 02:30” involves two different schedulers. A **user-space scheduler** such as cron or systemd decides when to launch a program. The **kernel scheduler** decides which runnable task gets time on a CPU. Neither can tell you whether yesterday's backup restores correctly. Keep three pieces of evidence separate: the scheduled time, the process exit status and the result you can actually use.
 
 ## How It Works
 
@@ -32,23 +32,21 @@ cron reads job schedules from multiple locations:
 | `/etc/cron.monthly/` | System | Shell scripts run once per month |
 | `/etc/crontab` | Root only | System crontab with an extra username field |
 
-<InlineCheck id="sched-q8" />
-
 ### crontab Schedule Syntax
 
-A crontab line has five time fields followed by the command:
+A personal crontab line has five time fields followed by a shell command. In Ubuntu's `/etc/crontab` and `/etc/cron.d/`, insert the account name **between** those fields and the command. Read `30 2 * * 1-5 /opt/report` from left to right:
 
-```
-# ┌───────────── minute        (0-59)
-# │ ┌─────────── hour          (0-23)
-# │ │ ┌───────── day of month  (1-31)
-# │ │ │ ┌─────── month         (1-12 or JAN-DEC)
-# │ │ │ │ ┌───── day of week   (0-7, both 0 and 7 = Sunday, or SUN-SAT)
-# │ │ │ │ │
-  * * * * *  command to execute
-```
+1. Minute `30` (0–59).
+2. Hour `2` (0–23, so 02:30, not 14:30).
+3. Day of month `*` (any valid day, 1–31).
+4. Month `*` (any month, 1–12).
+5. Day of week `1-5` (Monday through Friday; Ubuntu cron accepts 0 or 7 for Sunday).
 
-Common patterns:
+At 02:30 on Saturday the first four fields match but the last doesn't. In traditional cron, if both day fields are restricted, **either** may match: `0 9 1 * 1` runs on the first of each month **and** every Monday. Check your scheduler's time zone and syntax before copying schedules to hosted CI.
+
+<InlineCheck id="sched-q9" />
+
+Common patterns (time fields only, not complete entries):
 
 ```bash
 30 2 * * *         # 2:30 AM every day
@@ -58,6 +56,10 @@ Common patterns:
 0 */6 * * *        # every 6 hours (midnight, 6am, noon, 6pm)
 30 2 * * 0         # 2:30 AM every Sunday
 ```
+
+`*/15` steps from minute 0 through 15, 30 and 45. It doesn't mean “15 minutes after the last completion.”
+
+<InlineCheck id="sched-q2" />
 
 **Special strings** (shortcuts for common schedules):
 
@@ -73,24 +75,28 @@ Common patterns:
 ```bash
 crontab -e         # edit your crontab in $EDITOR
 crontab -l         # list your current crontab
-crontab -r         # remove your crontab entirely (destructive — no confirmation)
 crontab -l -u alice  # list another user's crontab (requires root)
 ```
 
 **Critical cron pitfall:** cron runs jobs in a minimal environment. The `$PATH` is typically `/usr/bin:/bin` — not your full login shell `$PATH`. Scripts that work in your terminal may fail silently in cron because a command is not in cron's `$PATH`. Always use absolute paths in crontab entries or set `PATH` at the top of the crontab.
 
-<InlineCheck id="sched-q9" />
+For example, run `/opt/reports/.venv/bin/python /opt/reports/daily.py` instead of relying on an activated Python environment. Check paths **inside** the script too. The job's user needs read access to its inputs and write access to any log destination.
+
+<InlineCheck id="sched-q8" />
+
+Traditional cron may mail captured output to the account, but without mail delivery you can miss it. In `>> /path/to/job.log 2>&1`, the shell opens a writable log for append and sends stderr to the same destination. If opening the log fails, the job never starts. Rotate the file and alert on stale results, not just error text.
+
+<InlineCheck id="sched-q1" />
 
 ### systemd Timers: The Modern Alternative
 
 A **systemd timer** is a unit file with a `.timer` extension that activates a corresponding `.service` unit at a scheduled time. Unlike cron:
 
-- Output goes to journald — failures are logged and visible with `journalctl`
-- `systemctl status backup.timer` shows when it last ran and whether it succeeded
-- `Persistent=true` catches up missed runs after the system was off
-- Resource limits and dependencies work exactly as with regular services
+- The timer records **when** to trigger; `systemctl status backup.timer` is not proof of success.
+- The service records **what ran**. Inspect `systemctl status backup.service` and its journal for the result. Put dependencies and resource limits here.
+- `Persistent=true` on a calendar timer can catch up after downtime. It is not a retry policy.
 
-A systemd timer requires **two unit files**:
+For a scheduled script, use this pair of units (assume an existing unprivileged `backup-job` account with the access it needs):
 
 **The timer unit** (`/etc/systemd/system/backup.timer`):
 
@@ -114,6 +120,7 @@ Description=Daily Backup
 
 [Service]
 Type=oneshot
+User=backup-job
 ExecStart=/usr/local/bin/backup.sh
 StandardOutput=journal
 StandardError=journal
@@ -150,19 +157,30 @@ systemctl status backup.timer          # when last triggered, next trigger
 journalctl -u backup.service           # view output from previous runs
 ```
 
+Suppose this timer already ran on Monday and the VM is off through two more scheduled times. Predict the number of runs at startup: zero, one or two?
+
+<Walkthrough title="Two missed times, one activation" steps={[
+  {label: 'Monday', value: '02:30 · triggered', detail: 'The persistent calendar timer saves the last trigger time. It tracks activation, not the last valid archive.'},
+  {label: 'Offline', value: 'Tue 02:30 and Wed 02:30', detail: 'Neither cron nor systemd can launch a process while the VM is off. A plain daily cron entry has no backlog.'},
+  {label: 'Boot', value: 'Wed 06:00 · one request', detail: 'When reactivated, the timer detects at least one missed time and requests one service start, not a separate run for each day.'},
+  {label: 'Failure', value: 'backup.service → exit 1', detail: 'The timer can still be active and waiting for Thursday. Catch-up does not retry this error. Inspect service logs and check the age of the last restorable archive.'}
+]} />
+
+If every date matters, store the last completed date and process missing dates in the job. Make repeat attempts safe (for example, publish at most one validated report per date). Cron can launch overlapping copies; a timer won't start another instance of an already active service. Neither prevents duplicates across multiple hosts or when CI also runs the job. Choose one scheduling authority.
+
 <InlineCheck id="sched-q3" />
 
 ### cron vs systemd Timers: When to Use Each
 
 | Feature | cron | systemd timer |
 |---------|------|--------------|
-| Logging | Silent by default (errors go to email if configured) | Always logs to journald |
-| Failure visibility | `crontab -l` shows schedule, no run history | `systemctl status` shows last run time and result |
+| Logging | Capture output or configure mail delivery | Service streams normally go to the journal |
+| Failure visibility | `crontab -l` shows schedule, not history | Check service result separately from timer |
 | Missed run recovery | No catch-up | `Persistent=true` runs once on next boot |
 | Resource limits | Not supported | Full systemd resource controls |
 | Dependencies | Not supported | Can depend on other units (network, mounts) |
 | Simplicity | One line per job | Two unit files per job |
-| Portability | Works on any Unix | systemd only (most modern Linux) |
+| Portability | Requires a running cron daemon | Requires a running systemd manager |
 
 **Use cron when:** the job is simple, you need one-liner syntax, or you are on a non-systemd system.
 
@@ -170,7 +188,7 @@ journalctl -u backup.service           # view output from previous runs
 
 ### at: One-Time Scheduled Tasks
 
-`at` schedules a command to run once at a specific future time — not recurring. Useful for maintenance tasks at a specific time without setting up a cron entry:
+`at` queues a command for one future execution. On Ubuntu it needs the `atd` daemon. These are alternative examples, not a sequence to run:
 
 ```bash
 at 03:00 tomorrow          # opens interactive prompt, Ctrl+D to submit
@@ -186,109 +204,73 @@ atrm 3                     # remove at job number 3
 
 ### nice and renice: Process Priority
 
-All processes compete for CPU time. The kernel scheduler uses **priority values** (nice values) to determine how much CPU time each process gets.
-
-Nice values range from **-20 (highest priority) to 19 (lowest priority)**. The default is 0.
-
-```
--20  ──────────────────────────────────  19
-High Priority                      Low Priority
-(gets more CPU)                  (gets less CPU)
-(requires root to set below 0)
-```
-
-**`nice`** starts a new command with a specific priority:
+For normal time-sharing tasks, a **nice value** adjusts relative CPU weight. Smaller numbers get more weight: `-20` is highest priority, `0` is typical and `19` is lowest. A user can normally increase the nice value of their own tasks. Reversing that change usually needs special permission, such as the `CAP_SYS_NICE` capability, or a suitable resource limit.
 
 ```bash
-nice -n 10 /usr/local/bin/heavy-job.sh    # start with priority 10 (lower priority)
-nice -n -5 /usr/local/bin/critical.sh     # start with priority -5 (higher — requires root)
+nice -n 10 /usr/local/bin/heavy-job.sh   # add 10 to inherited niceness
+renice 15 -p 12345                       # set a known lab PID to 15
+ps -o pid,ni,comm -p 12345               # inspect the resulting NI column
 ```
 
-**`renice`** changes the priority of a running process:
-
-```bash
-renice 15 -p 12345         # set PID 12345 to priority 15 (lower — be nice to others)
-renice -5 -p 12345         # set to -5 (higher — requires root)
-renice 10 -u nobody        # change all processes owned by user 'nobody'
-```
-
-**Practical use:** Background batch jobs (backups, log processing, report generation) should run at positive nice values (10-19). This ensures they yield CPU time to interactive processes and production services when load increases. A backup running at nice 0 can compete with database queries; at nice 15, the database always wins.
+Two CPU-bound tasks sharing one CPU and scheduling group compete differently at 0 and 10. The task at 0 generally receives a larger share. If it's waiting for a database response, the task at 10 can use the entire idle CPU. Niceness is neither a hard limit nor a disk bandwidth control. Look at actual CPU and I/O measurements before changing it.
 
 <InlineCheck id="sched-q4" />
 
 ## Hands-On Exercise
 
+Use a **fresh disposable Ubuntu VM** with sudo, cron and systemd. Work as a normal user with a standard username. Don't run on a shared host. This comparison runs the same small archive job under each scheduler **in turn**. Discard the VM afterward.
+
 <ExerciseCard
-  title="Set Up Recurring Jobs with cron and systemd Timers"
+  title="Compare evidence from two scheduling methods"
   difficulty="Intermediate"
-  scenario="Your application generates daily reports and weekly backups. You need to set up both using cron and systemd timers so you can compare the approaches and understand the tradeoffs. You also need to understand how to run jobs at low priority so they do not impact production services."
-  objective="By the end of this exercise, you will have configured a cron job and a systemd timer for the same task, validated the timer expression, and verified both are scheduled correctly."
+  scenario="A report job needs a schedule and independently verifiable output."
+  objective="Configure cron, then a timer, and distinguish a schedule from a successful job."
   steps={[
     {
       step: 1,
-      description: "Launch the systemd-enabled container for the systemd timer portion of this exercise.",
-      command: "docker run -d --name scheduler-lab --privileged --tmpfs /tmp --tmpfs /run --tmpfs /run/lock -v /sys/fs/cgroup:/sys/fs/cgroup:ro jrei/systemd-ubuntu:22.04 && sleep 3"
+      description: "Confirm the services, and check for collisions. Continue only on a new VM where the course paths and units do not exist.",
+      command: "cat /proc/1/comm; systemctl is-active cron; ls -ld /etc/cron.d/course-archive /usr/local/bin/course-archive /etc/systemd/system/course-archive.*; systemctl cat course-archive.service course-archive.timer"
     },
     {
       step: 2,
-      description: "Open a shell in the container.",
-      command: "docker exec -it scheduler-lab bash"
+      description: "Install a script that returns failure if creating or reading the archive fails. Use a unique temporary file under the job account and remove it on exit. This exercises the command, not a real retention policy.",
+      command: "sudo tee /usr/local/bin/course-archive >/dev/null <<'EOF'\n#!/bin/sh\nset -eu\nfile=$(mktemp)\ntrap 'rm -f \"$file\"' EXIT\ntar czf \"$file\" -C /etc hostname\ntar tzf \"$file\"\necho 'Archive checked'\nEOF\nsudo chmod 755 /usr/local/bin/course-archive && /usr/local/bin/course-archive"
     },
     {
       step: 3,
-      description: "Create the backup script that both cron and systemd will run.",
-      command: "cat > /usr/local/bin/backup.sh << 'EOF'\n#!/bin/bash\nTIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')\necho \"[$TIMESTAMP] Backup started\"\ntar czf /tmp/backup-$(date +%Y%m%d-%H%M%S).tar.gz /etc/hostname 2>/dev/null\necho \"[$TIMESTAMP] Backup complete\"\nEOF\nchmod +x /usr/local/bin/backup.sh"
+      description: "Use a dedicated system cron file. Note the username field. Inspect this schedule, then remove it before enabling the timer. No personal crontab is replaced.",
+      command: "printf '30 2 * * * %s /usr/bin/nice -n 10 /usr/local/bin/course-archive\\n' \"$(id -un)\" | sudo tee /etc/cron.d/course-archive && sudo chmod 644 /etc/cron.d/course-archive && cat /etc/cron.d/course-archive"
     },
     {
       step: 4,
-      description: "Set up the cron job. crontab -e opens an editor — instead, we pipe directly to crontab for scripting. This schedules the backup at 2:30 AM daily.",
-      command: "(crontab -l 2>/dev/null; echo '30 2 * * * /usr/local/bin/backup.sh >> /var/log/backup.log 2>&1') | crontab - && crontab -l"
+      description: "After checking the cron file, replace that schedule with a service running as the same user.",
+      command: "sudo rm /etc/cron.d/course-archive && sudo tee /etc/systemd/system/course-archive.service >/dev/null <<EOF\n[Unit]\nDescription=Check a lab archive\n[Service]\nType=oneshot\nUser=$(id -un)\nNice=10\nExecStart=/usr/local/bin/course-archive\nStandardOutput=journal\nEOF"
     },
     {
       step: 5,
-      description: "Create the systemd service unit for the backup.",
-      command: "cat > /etc/systemd/system/backup.service << 'EOF'\n[Unit]\nDescription=Daily Backup\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/backup.sh\nStandardOutput=journal\nStandardError=journal\nEOF"
+      description: "Validate the next local trigger time, then create its calendar timer.",
+      command: "systemd-analyze calendar '*-*-* 02:30:00' && sudo tee /etc/systemd/system/course-archive.timer >/dev/null <<'EOF'\n[Unit]\nDescription=Daily archive exercise\n[Timer]\nOnCalendar=*-*-* 02:30:00\nPersistent=true\n[Install]\nWantedBy=timers.target\nEOF"
     },
     {
       step: 6,
-      description: "Create the systemd timer unit. Persistent=true means if the system was off at 2:30 AM, the backup runs on next boot.",
-      command: "cat > /etc/systemd/system/backup.timer << 'EOF'\n[Unit]\nDescription=Daily Backup Timer\n\n[Timer]\nOnCalendar=*-*-* 02:30:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\nEOF"
+      description: "Start the timer and inspect its next trigger. This checks scheduling only.",
+      command: "sudo systemctl daemon-reload && sudo systemctl enable --now course-archive.timer && systemctl list-timers --all course-archive.timer"
     },
     {
       step: 7,
-      description: "Validate the calendar expression before enabling the timer. systemd-analyze calendar shows when it will next fire.",
-      command: "systemd-analyze calendar '*-*-* 02:30:00'"
+      description: "Manually test the worker now. A successful oneshot may already be inactive. Check Result and archive output before discarding the VM.",
+      command: "sudo systemctl start course-archive.service; systemctl show course-archive.service -p Result -p ExecMainStatus; sudo journalctl -u course-archive.service -n 10 --no-pager"
     },
     {
       step: 8,
-      description: "Reload systemd to pick up the new unit files, then enable and start the timer.",
-      command: "systemctl daemon-reload && systemctl enable --now backup.timer"
-    },
-    {
-      step: 9,
-      description: "List all active timers. You should see backup.timer with its next trigger time.",
-      command: "systemctl list-timers --all | grep backup"
-    },
-    {
-      step: 10,
-      description: "Manually trigger the service to verify it works, then check the journal for output.",
-      command: "systemctl start backup.service && journalctl -u backup.service --no-pager | tail -10"
-    },
-    {
-      step: 11,
-      description: "Compare: for the cron job, how would you check if it ran? Show the difference in observability.",
-      command: "crontab -l && echo '---' && echo 'No run history available from crontab — only the schedule. Compare to: systemctl status backup.timer'"
-    },
-    {
-      step: 12,
-      description: "Exit the container when done.",
-      command: "exit"
+      description: "Stop future runs and remove only these lab files, or destroy the disposable VM.",
+      command: "sudo systemctl disable --now course-archive.timer && sudo systemctl stop course-archive.service && sudo rm /etc/systemd/system/course-archive.timer /etc/systemd/system/course-archive.service /usr/local/bin/course-archive && sudo systemctl daemon-reload"
     }
   ]}
 >
   <ScenarioQuestion
-    question="Your cron backup job runs at 2:30 AM and has been silently failing for two weeks. The crontab entry looks correct. Where does cron send error output when there is no redirection in the cron entry, and what is the consequence of not having >> /var/log/backup.log 2>&1 on the cron line?"
-    answer="Without output redirection, cron attempts to email the output to the system user's local mail account — typically stored in /var/spool/mail/username. If no mail daemon is configured (common on production servers), the email is silently discarded and no one ever sees the error output. This is why the job can fail silently for weeks. The 2>&1 in the cron entry redirects stderr to stdout, and >> appends both to the log file. Without this pattern, even a job that crashes with a clear error message leaves no trace. The systemd timer approach avoids this by always routing output to journald, making journalctl -u backup.service the reliable audit trail."
+    question="Why test the worker separately when the timer has a correct next trigger?"
+    answer="The trigger tells you when systemd will request a start, not whether the worker can read inputs or create an archive. Test it under the real account and check the result. Even listing the archive does not replace a restore drill."
   />
   <ScenarioQuestion
     question="Your backup job takes 45 minutes to run and is scheduled at 2:30 AM. The server goes offline for maintenance from 1:00 AM to 4:00 AM. With cron, what happens to the 2:30 AM backup? With a systemd timer using Persistent=true, what happens?"
@@ -299,13 +281,13 @@ renice 10 -u nobody        # change all processes owned by user 'nobody'
     items={[
       {
         id: "crontab-entry",
-        label: "crontab -l shows the daily backup entry at 2:30 AM",
-        hint: "Run: crontab -l — should show '30 2 * * * /usr/local/bin/backup.sh >> /var/log/backup.log 2>&1'"
+        label: "The system cron entry specified 02:30 and the intended user",
+        hint: "Inspect /etc/cron.d/course-archive in step 3 before removal. crontab -l shows personal entries only."
       },
       {
         id: "timer-active",
-        label: "systemctl list-timers shows backup.timer as active with a next trigger time",
-        hint: "Run: systemctl list-timers | grep backup — should show the timer, last trigger (or n/a), and next trigger time"
+        label: "The course timer has a next trigger time",
+        hint: "Run systemctl list-timers --all course-archive.timer before cleanup."
       },
       {
         id: "calendar-validates",
@@ -314,8 +296,8 @@ renice 10 -u nobody        # change all processes owned by user 'nobody'
       },
       {
         id: "service-ran",
-        label: "journalctl -u backup.service shows successful output from a manual run",
-        hint: "Run: journalctl -u backup.service --no-pager | tail -5 — should show '[timestamp] Backup started' and '[timestamp] Backup complete'"
+        label: "The manual service run succeeded and listed hostname",
+        hint: "Look for Result=success and Archive checked in step 7."
       }
     ]}
   />
@@ -358,10 +340,9 @@ renice 10 -u nobody        # change all processes owned by user 'nobody'
     {
       title: "nice / renice — CPU Priority",
       items: [
-        { command: "nice -n 10 /cmd", description: "Start command with lower priority (10 = less CPU)", example: "nice -n 15 /usr/local/bin/backup.sh" },
-        { command: "renice 10 -p <pid>", description: "Lower the priority of a running process", example: "renice 15 -p 12345" },
-        { command: "renice -5 -p <pid>", description: "Raise priority (requires root — negative nice values)", example: "renice -10 -p 999" },
-        { command: "renice 10 -u <user>", description: "Lower priority of all processes for a user", example: "renice 19 -u backup-user" },
+        { command: "nice -n 10 /cmd", description: "Add 10 to inherited niceness; reduce weight under contention", example: "nice -n 10 /usr/local/bin/backup.sh" },
+        { command: "renice 15 -p <pid>", description: "Set niceness on a known process. Lowering the number usually requires elevated permission." },
+        { command: "ps -o pid,ni,comm -p <pid>", description: "Check process identity and niceness before making a change", example: "ps -o pid,ni,comm -p $$" },
       ]
     }
   ]}
@@ -370,22 +351,22 @@ renice 10 -u nobody        # change all processes owned by user 'nobody'
 export const quiz = [
   {
     id: "sched-q1",
-    question: "A cron job running at 2:30 AM exits with an error. The crontab entry has no output redirection. Where does cron send the error output, and what is the likely outcome on most production servers?",
+    question: "A traditional cron job prints an error with no output redirection. With default mail handling but no working mail delivery, why might the operator miss it?",
     options: [
       "Cron writes errors to /var/log/cron.log automatically on all Linux distributions",
-      "Cron attempts to email output to the user's local mail account; without a mail daemon this is silently discarded",
+      "Cron normally mails output to the user, but delivery can fail and output may be lost",
       "Cron writes errors to the system journal via journald on modern Ubuntu systems",
       "Cron writes errors to /tmp/cron-errors.log and rotates it weekly"
     ],
     correctIndex: 1,
-    explanation: "Without output redirection in the crontab entry, cron tries to email the output to the system user's local mail account (typically stored in /var/spool/mail/username). On most production servers, no mail daemon is configured, so the email is silently dropped and no one sees the error. This is why adding >> /var/log/job.log 2>&1 to cron entries — or switching to systemd timers — is important for failure visibility.",
+    explanation: "Check mail delivery or explicitly capture both output streams. A schedule or launch record alone is not evidence of successful completion.",
   },
   {
     id: "sched-q2",
     question: "What is the correct crontab syntax to run a command every 15 minutes?",
     options: [
       "15 * * * * /path/to/command",
-      "0,15,30,45 * * * * /path/to/command",
+      "0,15,30 * * * * /path/to/command",
       "*/15 * * * * /path/to/command",
       "* */15 * * * /path/to/command"
     ],
@@ -406,19 +387,19 @@ export const quiz = [
   },
   {
     id: "sched-q4",
-    question: "What is the difference between nice values of 10 and -10, and which requires root to set?",
+    question: "Starting at nice 0, what do nice values 10 and -10 mean for competing normal tasks in one scheduling group?",
     options: [
       "Nice 10 increases priority (more CPU); nice -10 decreases priority; neither requires root",
-      "Nice 10 decreases priority (less CPU); nice -10 increases priority; setting negative nice values requires root",
+      "Nice 10 reduces weight; nice -10 raises weight and typically requires elevated permission",
       "Nice 10 is for user processes; nice -10 is for kernel processes; root is required for both",
       "Nice 10 and -10 are equivalent — the sign only affects how the priority is displayed in top"
     ],
     correctIndex: 1,
-    explanation: "Nice values range from -20 (highest priority) to 19 (lowest priority). A nice value of 10 gives the process lower priority, meaning it gets less CPU time when competing with other processes. A nice value of -10 gives higher priority and more CPU time. Only root can set negative nice values — regular users can only reduce their processes' priority (increase the nice value) but cannot increase it above the current setting.",
+    explanation: "Raising the nice value gives competing tasks more relative weight. Lowering it normally needs special permission. Nice is not an absolute CPU limit.",
   },
   {
     id: "sched-q5",
-    question: "A systemd timer requires two unit files. What are the roles of each file?",
+    question: "A scheduled backup uses backup.timer and backup.service. Which unit defines the schedule and which runs the command?",
     options: [
       "The .timer file defines the command to run; the .service file defines the schedule",
       "The .timer file defines the schedule and activates the .service unit; the .service file defines what to run",
@@ -426,7 +407,7 @@ export const quiz = [
       "The .timer and .service files are interchangeable — only one is required for a scheduled task"
     ],
     correctIndex: 1,
-    explanation: "A systemd timer always requires two unit files: the .timer file contains the [Timer] section with the OnCalendar schedule and activates the corresponding .service unit when the schedule fires. The .service file contains the [Service] section with the ExecStart command that does the actual work. This separation keeps scheduling configuration distinct from execution configuration.",
+    explanation: "The timer requests activation according to its schedule. The service defines ExecStart and how it runs. Inspect the service for the outcome, not just the active timer.",
   },
   {
     id: "sched-q6",
@@ -438,7 +419,7 @@ export const quiz = [
       "systemctl-analyze schedule '*-*-* 02:30:00'"
     ],
     correctIndex: 2,
-    explanation: "systemd-analyze calendar parses an OnCalendar expression and outputs the normalized form plus the next several trigger times. Running this before deploying a timer unit catches syntax errors and confirms the schedule will fire at the intended times. It is the equivalent of a dry-run for timer expressions.",
+    explanation: "systemd-analyze calendar shows the normalized expression and next trigger. Add --iterations=3 for three times. It does not launch the job.",
   },
   {
     id: "sched-q7",

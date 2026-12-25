@@ -21,22 +21,18 @@ Centralized logging solves this: collect logs from every container and host, shi
 
 ## How It Works
 
-The centralized logging pipeline has four stages:
+You just saw a 404 in a dashboard. Will searching Docker logs for `404` find it? Only if something wrote an event. The monitoring app counts normal requests but **does not log each GET**. It does print the JSON body of a POST to `/alert-webhook`, a route for accepting notifications. Follow one practice marker through that path.
 
-```
-Collect → Ship → Store → Query
+<Walkthrough title="How a line reaches your search results" steps={[
+  {label: 'Collect', value: '"marker": "orders-42"', detail: 'The app prints a JSON body over several lines to standard output. Docker captures it. Promtail, the lab log agent, reads those lines from Docker.'},
+  {label: 'Ship', value: 'container="monitoring-app-1"', detail: 'The agent attaches the actual container name and sends batches of timestamped lines to Loki over HTTP. Your project name may differ.'},
+  {label: 'Store', value: 'stream → compressed chunks', detail: 'Lines with the same set of labels form a stream. Loki stores groups of lines called chunks and an index that helps locate chunks by labels and time.'},
+  {label: 'Query', value: '{container="monitoring-app-1"} |= "orders-42"', detail: 'Grafana asks Loki to find the stream in the selected interval, then keep only lines containing this exact text.'}
+]} />
 
-[App containers] → [Log agent (Promtail/Logstash)] → [Storage (Loki/Elasticsearch)] → [UI (Grafana/Kibana)]
-```
+If the marker is visible in `docker compose logs app` but absent in Grafana, the app has done its part. Inspect the collector, storage and query in turn. No amount of searching Loki can recover an event nobody recorded.
 
-Each stage has distinct responsibilities:
-
-| Stage | Description |
-|-------|-------------|
-| **Collect** | A log agent runs on each host, tails log files or reads from the Docker socket |
-| **Ship** | The agent sends log lines (with labels/tags) to a central store via HTTP or a binary protocol |
-| **Store** | The central store indexes and compresses logs for fast retrieval |
-| **Query** | A query UI lets you search, filter, and visualize logs across all hosts and services |
+<InlineCheck id="logagg-q5" />
 
 ### The ELK Stack
 
@@ -44,17 +40,13 @@ Each stage has distinct responsibilities:
 
 | Component | Role |
 |-----------|------|
-| **Elasticsearch** | Stores and indexes logs. Every word in every log line is indexed for full-text search. Makes queries like "find all logs containing 'NullPointerException'" extremely fast. |
+| **Elasticsearch** | Can index terms from configured text fields for fast full-text search. |
 | **Logstash** | Ingests, transforms, and routes logs. A pipeline with input (read from file, TCP, HTTP), filter (parse, transform, enrich), and output (send to Elasticsearch) stages. |
 | **Kibana** | Visualizes logs stored in Elasticsearch. Provides a search UI, dashboards, and the KQL query language. |
 
 **ELK strengths:** Powerful full-text search, mature ecosystem with 10+ years of production use, extensive plugin ecosystem for parsing structured and unstructured logs.
 
-**ELK tradeoffs:** Elasticsearch requires significant resources — a minimum of 2 GB heap (often 4-8 GB in production), complex JVM tuning, and expertise to operate at scale. A three-node Elasticsearch cluster for high availability is a substantial infrastructure commitment.
-
-ELK is a conceptual reference for this course. For local learning labs, the resource requirements make ELK impractical on a developer laptop.
-
-<InlineCheck id="logagg-q5" />
+**ELK tradeoffs:** Parsing and indexing text costs CPU, memory and storage at ingestion. The cost depends on field mappings, retention and traffic. We'll compare that design with Loki rather than run a second stack.
 
 ### Loki + Promtail + Grafana
 
@@ -62,7 +54,7 @@ Loki is Grafana Labs' lightweight alternative to Elasticsearch, designed specifi
 
 **The Loki model:**
 
-1. **Promtail** runs on each host as a DaemonSet (Kubernetes) or Docker container. It tails log files and Docker container logs, attaches labels (job name, container name, host), and ships log lines to Loki.
+1. **Promtail** is the legacy agent bundled with this lab. It discovers containers, labels their output and ships it to Loki. Promtail reached end of life in March 2026. For a new setup use a supported collector such as Grafana Alloy rather than deploying this example.
 
 2. **Loki** stores logs indexed only by label set. The labels `{job="app", container="web", host="node-1"}` form the index. The actual log content is compressed and stored but NOT word-indexed.
 
@@ -81,14 +73,14 @@ Loki is Grafana Labs' lightweight alternative to Elasticsearch, designed specifi
 # Filter to only error lines
 {container=~"monitoring-app.*"} |= "error"
 
-# Count log volume per minute
+# Count lines per stream in each trailing five-minute window
 count_over_time({container=~"monitoring-app.*"}[5m])
 
 # Parse JSON logs and filter by field
 {container=~"monitoring-app.*"} | json | level="error"
 ```
 
-**Loki strengths:** Lightweight (no JVM, no full-text index), integrates with Grafana you already have, uses the same label model as Prometheus (labels on log streams mirror metric labels), 10x less storage than Elasticsearch for the same log volume.
+Read `=~` as “label matches this regular expression”; `.*` accepts any suffix. `|=` is a case-sensitive substring test on the line itself. `| json` parses one complete JSON object **per line** at query time. The lab webhook prints multi-line JSON, so use a text filter there. For structured logging in your own app, emit one object per line and keep unique IDs in the body, not in indexed labels.
 
 **Loki tradeoffs:** No full-text index means "find any log containing 'NullPointerException' across all services" requires selecting a broad stream first, then scanning. For narrow, label-targeted queries this is fast. For broad text searches across unlabeled data, it is slower than Elasticsearch.
 
@@ -136,10 +128,12 @@ limits_config:
 
 Configuration sections:
 - `auth_enabled: false` — single-tenant mode for development (no tenant ID required in requests)
-- `ingester.lifecycler.ring.kvstore.store: inmemory` — for development only; production uses consul or etcd for distributed coordination
+- `ingester.lifecycler.ring.kvstore.store: inmemory` — this single process keeps coordination state in memory; distributed deployments need shared coordination
 - `schema_config` — defines the storage schema: TSDB store (the current recommended index type), filesystem storage for chunk data
 - `storage_config.filesystem.directory` — where log chunks are stored on disk
-- `limits_config.reject_old_samples_max_age: 168h` — reject log lines older than 7 days (prevents accidentally ingesting old historical logs)
+- `limits_config.reject_old_samples_max_age: 168h` — reject incoming lines older than seven days. This is not a retention policy. The lab has no persistent Loki volume; removing its container can remove stored logs.
+
+Single-tenant mode does not protect the endpoint. Keep it private; a tenant header alone is not authentication.
 
 <InlineCheck id="logagg-q8" />
 
@@ -159,13 +153,6 @@ clients:
   - url: http://loki:3100/loki/api/v1/push
 
 scrape_configs:
-  - job_name: system
-    static_configs:
-      - targets:
-          - localhost
-        labels:
-          job: varlogs
-          __path__: /var/log/*log
 
   - job_name: docker
     docker_sd_configs:
@@ -173,29 +160,26 @@ scrape_configs:
         refresh_interval: 5s
     relabel_configs:
       - source_labels: ['__meta_docker_container_name']
+        regex: '/(.*)'
         target_label: container
 ```
 
 Promtail connects to the Docker socket to discover running containers and tail their logs. The `relabel_configs` section extracts the container name from Docker metadata and sets it as the `container` label on log lines. This is how `{container=~"monitoring-app.*"}` in a LogQL query finds your app's logs.
 
 <Callout type="deep-dive" title="Loki's Key Design Decision: Index Labels, Not Content">
-Elasticsearch indexes every word in every log line — this is called an inverted index. If you have 1 billion log lines, Elasticsearch creates a mapping from every word to the log lines containing it. This makes text search fast but requires enormous storage and RAM for the index itself.
+An **inverted index** maps a term to the documents containing it. If documents A and C mention `timeout`, an indexed search can look up `timeout` and get A and C without reading B. Loki instead looks up a label like `container="api"`, fetches the chunks for the time interval and scans their lines for `timeout`.
 
-Loki only indexes the label set: `{job="app", container="web", host="node-1"}`. The actual log content is stored compressed but not indexed. To search for a word, Loki first selects the matching label stream, then scans through only the relevant compressed chunks.
-
-Result: Loki uses roughly 10x less storage than Elasticsearch for the same log volume. The trade-off is that broad text searches across unlabeled data are slower. But in well-structured environments where logs are properly labeled by service, Loki queries are fast because the label selection narrows the data significantly before the text scan begins.
-
-This is why the Prometheus and Loki label models are intentionally consistent — a metric with `{job="app", instance="web-1"}` and logs with `{job="app", container="web-1"}` use the same label vocabulary, making correlation between metrics and logs natural.
+This makes a narrow time window and a known service especially valuable. Labels are not copied from Prometheus automatically: `job="monitored-app"` in metrics corresponds to a Docker `container` label here. Configure shared service and environment labels deliberately if you operate both.
 </Callout>
 
 <Callout type="tip" title="Starting the Monitoring Stack with Loki">
-The Docker Compose monitoring stack in `docker/monitoring/` includes a Loki + Promtail configuration. Start the full stack including log aggregation using the Loki profile:
+Use an isolated development Docker environment only. The supplied Promtail configuration can read **all** discovered containers' logs, and Docker socket access grants broad host control. Don't run it alongside sensitive workloads. From `docker/monitoring`, include the `loki` profile (an optional group of services):
 
 ```bash
 docker compose --profile loki up -d
 ```
 
-Once running, add Loki as a data source in Grafana (Settings > Data Sources > Add > Loki, URL: `http://loki:3100`). Then go to Explore, select the Loki data source, and write LogQL queries to see your container logs.
+Add Loki in Grafana under Connections → Data sources with URL `http://loki:3100`. The browser uses `localhost:3001`, but the Grafana server reaches Loki by service name. When finished, use `docker compose --profile loki down` if you aren't continuing.
 </Callout>
 
 <InlineCheck id="logagg-q4" />
@@ -215,58 +199,58 @@ Once running, add Loki as a data source in Grafana (Settings > Data Sources > Ad
     },
     {
       step: 2,
-      description: "Wait for Loki to start and become healthy. Loki takes a few seconds to initialize its storage.",
-      command: "sleep 15 && curl -s http://localhost:3100/ready && echo 'Loki is ready'"
+      description: "Wait for an HTTP success and ready response, not just an open port. On failure inspect docker compose --profile loki logs loki promtail before proceeding.",
+      command: "curl -fsS --retry 8 --retry-connrefused --retry-delay 5 http://localhost:3100/ready"
     },
     {
       step: 3,
-      description: "Open Grafana at localhost:3001. Navigate to Settings (gear icon) > Data Sources > Add data source. Select Loki.",
+      description: "Visit localhost:3001 (open on macOS). In Connections → Data sources, select Loki or add it if absent.",
       command: "open http://localhost:3001"
     },
     {
       step: 4,
-      description: "In the Loki data source config, set URL to http://loki:3100 (the Docker service name, not localhost). Click Save & Test.",
-      command: "echo 'In Grafana: URL field = http://loki:3100  (Docker service name)'"
+      description: "Set URL to http://loki:3100 and Save & Test. In a shell, get the real app container name; use it in place of monitoring-app-1 below if different.",
+      command: "docker compose ps --format '{{.Name}}' app"
     },
     {
       step: 5,
-      description: "Navigate to Explore (compass icon) in the left sidebar. Select the Loki data source from the dropdown.",
-      command: "echo 'In Grafana: Explore > select Loki data source'"
+      description: "Send a practice marker to the app's local notification endpoint. This creates a searchable log event, not an actual alert.",
+      command: `curl -fsS -H 'Content-Type: application/json' -d '{"marker":"orders-42"}' http://localhost:3000/alert-webhook`
     },
     {
       step: 6,
-      description: "Query 1: Select all app container logs using a container label selector.",
-      command: `echo 'LogQL: {container=~"monitoring-app.*"}  → Shows all log lines from the app container'`
+      description: "Check the source. Notice that the marker and the ALERT WEBHOOK prefix appear on separate lines.",
+      command: "docker compose logs --since 5m app"
     },
     {
       step: 7,
-      description: "Generate some app traffic so there are recent log lines to query.",
-      command: "for i in $(seq 1 20); do curl -s http://localhost:3000/ > /dev/null; done && echo 'Traffic generated'"
+      description: "In Grafana Explore choose Loki, Last 15 minutes, Code. Run this LogQL selector, not a shell command. Allow time for discovery and batching.",
+      command: `{container="monitoring-app-1"}`
     },
     {
       step: 8,
-      description: "Query 2: Filter app logs to only lines containing 'GET' (HTTP request log lines).",
-      command: `echo 'LogQL: {container=~"monitoring-app.*"} |= "GET"  → |= is the text filter operator in LogQL'`
+      description: "Narrow the stream to the marker. Predict what happens if you change its case or require ALERT WEBHOOK on the same line.",
+      command: `{container="monitoring-app-1"} |= "orders-42"`
     },
     {
       step: 9,
-      description: "Query 3: Count log volume over 5-minute windows to see ingestion rate.",
-      command: `echo 'LogQL: count_over_time({container=~"monitoring-app.*"}[5m])  → Returns log line count per 5-minute window'`
+      description: "Count matching lines over five minutes. Repeat the POST and refresh after shipping. A second marker adds a line if the first is still inside the window.",
+      command: `count_over_time({container="monitoring-app-1"} |= "orders-42" [5m])`
     },
     {
       step: 10,
-      description: "Compare Loki label-first querying to ELK text-first querying. If this were Elasticsearch, you could query {message: error} across all logs simultaneously. With Loki, you first pick a label stream, then filter text within it.",
-      command: `echo 'Loki pattern: {container=~"monitoring-app.*"} |= "error"  vs ELK: message:error across all indices'`
+      description: "If Docker shows the marker but Loki has no stream, inspect discovery and push errors. A Docker API compatibility error is a collector problem, not a bad LogQL expression.",
+      command: "docker compose --profile loki logs --tail 40 promtail loki"
     }
   ]}
 >
   <ScenarioQuestion
     question={`Your Prometheus alert fires showing high error rate on the /api/orders route. You switch to Loki to find the specific error. You write the LogQL query {container=~"monitoring-app.*"} |= "error" but it returns no results. Your colleague uses Elasticsearch and finds the error in seconds with just message:error. Explain Loki's label-first querying model and why your query might return nothing even when errors exist.`}
-    answer="Loki indexes labels, not log content. When you query {container=~'monitoring-app.*'} |= 'error', Loki first uses the label selector to identify which log stream to scan, then searches through those compressed log chunks for the text 'error'. If no logs appear, the label selector is the most likely culprit — the actual container name might differ from what the regex expects. Run docker ps to find the exact container name and adjust the label value. Elasticsearch avoids this problem entirely because it indexes every word across all logs, so message:error matches without knowing anything about the source. The Loki trade-off is 10x less storage and compute in exchange for requiring accurate label selectors as the starting point for every query."
+    answer="Check the time window, compare the actual Docker name and remove the text filter. If the stream has logs, look for differences in case, event format or which service emitted the error. If no stream appears, compare local Docker output with agent delivery logs. A metric increment need not produce a log line."
   />
   <ScenarioQuestion
     question="Your team is deciding between Loki and Elasticsearch for centralized logging on a Kubernetes cluster where every service already has consistent job and namespace labels from Prometheus. The primary use case is filtering error logs by service after a metric alert fires. Which system is better suited to this use case, and what would make the other system a better choice?"
-    answer="Loki is better suited here. Your team already uses Prometheus labels consistently across services, and Loki's label model mirrors Prometheus exactly — the same job and namespace labels that identify a metric time-series also identify a log stream. When an alert fires on a specific job, you switch to Loki, select that job's log stream, and filter for errors with |= 'error'. The narrow label-targeted query pattern is exactly what Loki is optimized for, and you avoid Elasticsearch's JVM overhead and complex cluster management. Elasticsearch would be the better choice if your logs are unstructured (no consistent labels), if you need full-text search across all services simultaneously without knowing which service to target, or if your compliance requirements mandate long-term log retention with fast arbitrary text search across the full corpus."
+    answer="Loki suits targeted searches if you also attach the same stable labels to logs. Elasticsearch is attractive when analysts frequently search text fields across all services without knowing the source. Compare actual indexing and query costs for your workload."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -278,13 +262,13 @@ Once running, add Loki as a data source in Grafana (Settings > Data Sources > Ad
       },
       {
         id: "logql-stream",
-        label: `LogQL query {container=~"monitoring-app.*"} returns app container log lines`,
-        hint: "If no logs appear, check that Promtail is running (docker compose ps) and has had time to collect logs. Also verify the container name matches — run: docker ps | grep monitoring to see actual container names."
+        label: "Selecting the actual Docker container label returns app output",
+        hint: "Check the time picker, exact container name and collector logs. Look for the marker locally first."
       },
       {
         id: "text-filter",
-        label: `Text filter |= "GET" correctly narrows log results to lines containing 'GET'`,
-        hint: `The |= operator is Loki's contains filter. It scans the selected log stream for the literal string. Case-sensitive: |= "get" will not match 'GET'.`
+        label: `Text filter |= "orders-42" isolates marker lines`,
+        hint: "Use the exact case. Repeat the POST if the event has aged out of your selected interval."
       },
       {
         id: "label-query-model",
@@ -302,8 +286,8 @@ Once running, add Loki as a data source in Grafana (Settings > Data Sources > Ad
     {
       title: "Log Aggregation Stacks",
       items: [
-        { command: "ELK (Elasticsearch + Logstash + Kibana)", description: "Full-text indexed logs — powerful search but resource-heavy (2+ GB heap). Industry standard for large-scale deployments.", example: "Query: GET /logs/_search?q=NullPointerException" },
-        { command: "Loki + Promtail + Grafana", description: "Label-indexed logs — lightweight (no JVM), integrates with Grafana/Prometheus label model. 10x less storage than ELK.", example: "Query: {job='app'} |= 'error'" },
+        { command: "ELK (Elasticsearch + Logstash + Kibana)", description: "Full-text indexes for configured fields", example: "Query: GET /logs/_search?q=NullPointerException" },
+        { command: "Loki + Grafana", description: "Label-indexed logs. This lab uses legacy Promtail for collection.", example: `{container="monitoring-app-1"} |= "orders-42"` },
         { command: "Fluentd / Fluent Bit", description: "Log collectors/forwarders — ship logs from containers to any backend (ELK, Loki, Splunk, CloudWatch)", example: "Alternative to Promtail; more plugin ecosystem" },
       ]
     },
@@ -320,7 +304,7 @@ Once running, add Loki as a data source in Grafana (Settings > Data Sources > Ad
     {
       title: "Loki vs Elasticsearch",
       items: [
-        { command: "Loki index", description: "Indexes only labels — fast for label-targeted queries, uses 10x less storage", example: "{job='app', host='node-1'} |= 'error'" },
+        { command: "Loki index", description: "Select streams by labels, then scan matching chunks", example: `{job="app", host="node-1"} |= "error"` },
         { command: "Elasticsearch index", description: "Full-text inverted index — fast for any text search, but expensive (RAM, disk, CPU)", example: "GET /logs/_search?q=error" },
         { command: "When to use Loki", description: "Services with consistent labeling (Kubernetes, Docker Compose), Prometheus-based monitoring stacks, resource-constrained environments", example: "" },
         { command: "When to use ELK", description: "Large log volumes requiring full-text search across unstructured log data, compliance/audit log retention, existing ELK infrastructure", example: "" },
@@ -333,21 +317,21 @@ export const quiz = [
   {
     id: "logagg-q1",
     question: "What is the fundamental architectural difference between Loki and Elasticsearch for log storage?",
-    options: ["Loki stores logs in memory; Elasticsearch uses disk", "Loki indexes only label metadata, not log content; Elasticsearch creates a full-text inverted index of every word in every log line", "Elasticsearch uses pull-based ingestion; Loki uses push-based ingestion", "Loki is designed for application logs only; Elasticsearch handles infrastructure logs"],
+    options: ["Loki stores logs in memory; Elasticsearch uses disk", "Loki indexes stream labels; Elasticsearch can index terms in log text fields", "Elasticsearch uses pull-based ingestion; Loki uses push-based ingestion", "Loki is designed for application logs only; Elasticsearch handles infrastructure logs"],
     correctIndex: 1,
-    explanation: "Loki indexes only the label set attached to log streams, storing log content in compressed chunks without word-indexing it. Elasticsearch creates an inverted index mapping every word to every log line containing it. This makes Elasticsearch faster for arbitrary text search but uses roughly 10x more storage.",
+    explanation: "Loki narrows the search by labels and time before scanning chunks. An inverted index allows Elasticsearch to find documents by indexed terms directly.",
   },
   {
     id: "logagg-q2",
-    question: "You write the LogQL query {container=\"app\"} |= \"error\" but it returns no results. Logs exist from the app container. What is the most likely cause?",
+    question: `Docker shows a recent lowercase error from container monitoring-app-1. Loki uses the exact Docker name as its container label. Why does {container="app"} |= "error" miss it?`,
     options: ["LogQL does not support the |= operator for text filtering", "The actual container name does not match the label value in the selector — run docker ps to verify the container name", "Loki does not index log content so text filters always return empty", "The error text must be capitalized: |= \"Error\""],
     correctIndex: 1,
     explanation: "Loki queries start by selecting a log stream by its label set. If the container label value does not exactly match the actual container name as discovered by Promtail, the stream selector finds nothing and there is no data for the text filter to scan. Verify the container name with docker ps.",
   },
   {
     id: "logagg-q3",
-    question: "Your services already use consistent job and namespace labels from Prometheus for metrics. A new team member proposes adding Elasticsearch for log aggregation. Given your existing label infrastructure, which system is better suited, and why?",
-    options: ["Elasticsearch, because full-text search is always preferable to label-based querying", "Loki, because its label model mirrors Prometheus labels exactly — the same labels identifying metric time-series also identify log streams, enabling natural correlation without duplicating label infrastructure", "Neither — use a separate logging database with its own schema", "Elasticsearch for production; Loki for development only"],
+    question: "You want to investigate Prometheus alerts by service and namespace, not search all text across all services. Which log setup directly supports this?",
+    options: ["Elasticsearch, because full-text search is always preferable", "Loki with matching service and namespace labels configured on log streams", "A database with unrelated labels", "Elasticsearch for production; Loki for development only"],
     correctIndex: 1,
     explanation: "Loki's label model was deliberately designed to be consistent with Prometheus. When you already use job and namespace labels on metrics, those same labels applied to log streams let you correlate a firing alert with its log stream directly. This label alignment is the primary architectural advantage of Loki in Prometheus-based stacks.",
   },

@@ -13,7 +13,7 @@ tags: ["grafana", "dashboards", "visualization", "panels", "datasources", "provi
 
 ## Overview
 
-You have metrics in Prometheus. You can query them with PromQL in the Prometheus UI. But a Prometheus query box is not a monitoring system — it is a calculator. You have to manually type a query every time you want to see something. There is no history, no side-by-side comparison, no alert visualization.
+Prometheus can graph historical samples and show alert states. Now imagine comparing a latency spike with traffic, failures and resource pressure. Four separate query tabs make it easy to compare different time windows by mistake. Save the queries together and read them on one clock.
 
 Grafana fills this gap. Grafana is a visualization layer: it queries your data sources (Prometheus, Loki, databases, APIs) and renders the results as panels arranged in dashboards. A dashboard is a collection of panels, each answering one question about your system. The sum of those panels tells a story — the health of your application at a glance.
 
@@ -21,15 +21,16 @@ Grafana fills this gap. Grafana is a visualization layer: it queries your data s
 
 ### Grafana's Role in the Stack
 
-Grafana does not store data. It is a query-and-render system: it sends queries to data sources and renders the responses as visualizations. This is a critical design distinction.
+Grafana stores **configuration** such as dashboard layouts and data source connections. The samples stay in Prometheus. Watch which process answers each question when you refresh a panel.
 
-```
-Data flow:
-  Application → /metrics endpoint → Prometheus scrapes → TSDB stores
-  Grafana → sends PromQL query to Prometheus → Prometheus returns data → Grafana renders panel
-```
+<Walkthrough title="Where did the dot at 12:05 come from?" steps={[
+  {label: 'Browser', value: 'localhost:3001 · Last 15 minutes', detail: 'The browser asks Grafana for a dashboard and the results needed for its panels. Refreshing does not trigger an app scrape.'},
+  {label: 'Grafana', value: 'http://prometheus:9090', detail: 'The Grafana server uses the configured data source address inside Docker. It asks Prometheus to evaluate a query at a series of times.'},
+  {label: 'Prometheus', value: '12:05 · 600 requests / 300 s', detail: 'For a five-minute rate at 12:05, use samples in the preceding five minutes. Suppose they imply a steady increase of 600.'},
+  {label: 'Panel', value: '12:05 · 2 req/s', detail: 'Grafana plots the result at 12:05. Neighboring points can share most of their underlying samples.'}
+]} />
 
-Grafana is stateless with respect to metrics. If you delete Grafana, your metrics are still in Prometheus. If you delete Prometheus, Grafana has nothing to render. Grafana is the view layer; Prometheus is the data layer.
+A one-minute burst can affect five minutes of plotted points. Zooming in changes the visible interval, not a literal `[5m]` in the query. Compare the same query at the same time in Prometheus if a panel looks wrong.
 
 This also means Grafana can query multiple data sources in the same dashboard. A single dashboard can have panels querying Prometheus for metrics and panels querying Loki for logs — different data sources, same visualization surface.
 
@@ -63,9 +64,9 @@ Key details:
 - `access: proxy` means Grafana's backend queries Prometheus on your behalf — your browser does not reach Prometheus directly
 - `url: http://prometheus:9090` uses the Docker service name, not `localhost` — inside the Docker network, Grafana reaches Prometheus by service name
 - `isDefault: true` makes this the pre-selected datasource when creating new panels
-- `httpMethod: POST` is required for Prometheus v3 — older Grafana versions use GET by default, which does not work with long PromQL queries
+- `httpMethod: POST` puts query parameters in the request body, avoiding long URL limits. Prometheus also supports GET.
 
-Why provision over manual configuration: provisioned datasources appear automatically on every fresh stack start. Manual configuration requires clicking through the Grafana UI each time. In a team environment, provisioning ensures every developer has identical Grafana configuration — it is reproducible and version-controlled.
+Manual settings can survive restarts in Grafana's database on the `grafana-data` volume. Provisioning makes them reproducible even on a teammate's empty volume.
 
 <InlineCheck id="graf-q3" />
 
@@ -78,15 +79,13 @@ A **panel** is one visualization. Each panel has:
 - A visualization type (time series, stat, gauge, table, heatmap)
 - A title, display options, and optional alert configuration
 
-Panel types and when to use them:
+Choose based on the question, not just the metric name:
 
-| Panel Type | Best For | Example PromQL |
-|-----------|---------|----------------|
-| **Time Series** | Metrics that change over time — request rate, memory, error rate | `rate(http_requests_total[5m])` |
-| **Stat** | Single current value — uptime, current error rate, total users | `up{job="monitored-app"}` |
-| **Gauge** | Value with defined min/max and thresholds — CPU usage (0-100%) | `container_cpu_usage_seconds_total` |
-| **Table** | Tabular data — top 10 slowest routes, all active alerts | `topk(10, rate(http_requests_total[5m]))` |
-| **Heatmap** | Distribution over time — maps directly to histogram bucket data | `rate(http_request_duration_seconds_bucket[5m])` |
+- **Time Series:** when did traffic change? Plot `sum by (route) (rate(http_requests_total[5m]))`. Time runs left to right; height means requests per second. Each route gets a line.
+- **Stat:** did the latest scrape work? Display an instant query for `up{job="monitored-app"}`. A missing row isn't a successful scrape.
+- **Gauge:** how close are we to a limit? Show a ratio such as 18 busy connections out of 20, or 90%. A Grafana gauge is a display choice; it need not come from a Prometheus gauge.
+- **Table:** which routes are busiest? `topk(10, sum by (route) (rate(http_requests_total[5m])))` ranks by traffic, not latency.
+- **Heatmap:** is a second cluster of slow requests emerging? Use `sum by (le) (rate(http_request_duration_seconds_bucket[5m]))` with the Prometheus Heatmap format to turn cumulative buckets into separate bands. Time goes across, duration increases upward and color shows how much traffic fell in a band.
 
 <InlineCheck id="graf-q4" />
 
@@ -110,7 +109,7 @@ providers:
 
 Grafana scans the `path` directory every `updateIntervalSeconds` and loads any `.json` files it finds as dashboards. The `updateIntervalSeconds: 30` means changes to dashboard JSON files appear in Grafana within 30 seconds without restarting.
 
-Dashboard JSON is complex (100-500 lines per dashboard). The exercise for this lesson uses a provided starter dashboard JSON that includes the four golden signals. Focus your effort on understanding the PromQL queries inside each panel and the panel type choices — not the JSON structure itself.
+The lab includes the provider configuration but no starter dashboard JSON. An empty dashboard list is expected. Build and save a dashboard in the UI, then export its JSON if you want a version-controlled copy.
 
 ### Anonymous Access Configuration
 
@@ -151,11 +150,17 @@ Google's Site Reliability Engineering book defines four signals that, together, 
 3. **Errors** — the rate of requests that fail (5xx errors, timeouts)
 4. **Saturation** — how full the service's resources are (memory usage relative to limit, CPU utilization)
 
-A dashboard with panels for all four golden signals gives you immediate insight into service health. If all four look normal, the service is working. If any one spikes, you know where to investigate.
+Suppose traffic stays at 20 requests/s and failures stay near zero while P95 climbs from 80 to 600 ms. A connection pool now has 20 of 20 connections checked out. Predict what happens to the next query: it may wait rather than fail. Check pool wait times or a trace. A full pool is a lead, not proof. Even four normal charts can miss an unmeasured route.
+
+For errors, use a common population: 2 failures among 100 requests means **0.02**, displayed as **2%** with Percent (0.0–1.0). Sum away status labels before dividing or a failure row may match only itself. The lab has no deliberate server-error route, so we'll measure **non-2xx** responses and generate a known 404. This broader test includes client mistakes; don't silently call it a server failure rate.
 
 <InlineCheck id="graf-q5" />
 
 ## Hands-On Exercise
+
+Use the private local stack from the Prometheus lesson. From a fresh terminal start at the repository root. Browser instructions and PromQL below belong in Grafana; run only shell commands in your terminal. Choose **Prometheus → Code** in each query editor, run the query, set the title and unit under panel options, and return to the dashboard before adding the next visualization.
+
+The final panel uses an **illustrative** 128 MiB process memory budget, not a configured Docker limit. Dividing resident bytes by `128 * 1024 * 1024` measures fraction of that budget. To diagnose actual saturation, replace the example with the measured usage and enforced limit of the **same** resource.
 
 <ExerciseCard
   title="Build a Four Golden Signals Dashboard in Grafana"
@@ -175,60 +180,60 @@ A dashboard with panels for all four golden signals gives you immediate insight 
     },
     {
       step: 3,
-      description: "Verify the Prometheus datasource was auto-provisioned. Navigate to: Settings (gear icon) > Data Sources. You should see 'Prometheus' listed with a green checkmark.",
+      description: "Look under Connections → Data sources for Prometheus. Listing confirms configuration, not connectivity: in Explore, select Prometheus and run up to check for rows.",
       command: `curl -s 'http://localhost:3001/api/datasources' | python3 -c "import sys,json; sources=json.load(sys.stdin); [print(s['name'], '-', s['type']) for s in sources]"`
     },
     {
       step: 4,
-      description: "Create a new dashboard. Click the + icon > New Dashboard > Add visualization.",
-      command: "echo 'In the Grafana UI: click + (top right) > New Dashboard > + Add visualization'"
+      description: "First create route counters from the terminal, including one expected 404. Allow a baseline scrape. In Grafana choose Dashboards → New → New dashboard → Add visualization.",
+      command: "for route in health slow missing; do curl -sS -o /dev/null -w '%{http_code}\\n' http://localhost:3000/$route; done; sleep 20"
     },
     {
       step: 5,
       description: "Panel 1: Traffic (Request Rate). Select visualization type: Time Series. Enter this PromQL query and set the legend to {{route}}.",
-      command: "echo 'PromQL: sum(rate(http_requests_total[5m])) by (route)  |  Visualization: Time Series  |  Title: Request Rate (req/s)'"
+      command: `sum by (route) (rate(http_requests_total{job="monitored-app",route!="/metrics"}[5m]))`
     },
     {
       step: 6,
       description: "Panel 2: Latency (P95). Add a new panel. Select Time Series. Enter the histogram_quantile PromQL.",
-      command: "echo 'PromQL: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le, route))  |  Visualization: Time Series  |  Title: P95 Latency (seconds)'"
+      command: `histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{job="monitored-app",route!="/metrics"}[5m])))`
     },
     {
       step: 7,
-      description: "Panel 3: Error Rate. Add a new panel. Select Stat to show a single current percentage. Enter the error rate PromQL.",
-      command: `echo 'PromQL: rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m])  |  Visualization: Stat  |  Title: Error Rate  |  Unit: Percent (0-100)'`
+      description: "Panel 3: Non-2xx share. Choose Stat, query type Instant, unit Percent (0.0–1.0). Exclude scrapes on both sides. No traffic can give NaN (undefined), not zero failures.",
+      command: `sum(rate(http_requests_total{job="monitored-app",route!="/metrics",status_code!~"2.."}[5m])) / sum(rate(http_requests_total{job="monitored-app",route!="/metrics"}[5m]))`
     },
     {
       step: 8,
-      description: "Panel 4: Memory Saturation. Add a new panel. Select Time Series. Show process memory usage.",
-      command: `echo 'PromQL: process_resident_memory_bytes{job="monitored-app"}  |  Visualization: Time Series  |  Title: Memory Usage  |  Unit: bytes (IEC)'`
+      description: "Panel 4: Share of example 128 MiB RSS budget. Choose Gauge, Instant, Percent (0.0–1.0), min 0 and max 1. Record the fraction, not just the color.",
+      command: `process_resident_memory_bytes{job="monitored-app"} / (128 * 1024 * 1024)`
     },
     {
       step: 9,
-      description: "Save the dashboard. Click the Save icon (floppy disk), name it 'Four Golden Signals', and save.",
-      command: "echo 'In Grafana: click the save icon (top right), enter name: Four Golden Signals, click Save'"
+      description: "Save as Four Golden Signals. Set Last 15 minutes. In a terminal, compare the actual wall times of one fast and one intentionally delayed request before predicting the order of the latency lines.",
+      command: "for route in health slow; do curl -sS -o /dev/null -w '%{url_effective} %{time_total} s\\n' http://localhost:3000/$route; done"
     },
     {
       step: 10,
-      description: "Generate traffic to see the panels update. Send 100 requests to the app.",
-      command: "for i in $(seq 1 100); do curl -s http://localhost:3000/ > /dev/null; curl -s http://localhost:3000/health > /dev/null; done && echo 'Traffic generated — refresh Grafana dashboard'"
+      description: "Generate ten batches of nine successes and one 404. Wait for a scrape and refresh. Expect /slow above /health and roughly 10% non-2xx if other traffic is negligible. Earlier requests, scrape alignment and window estimation can shift the fraction.",
+      command: "for i in $(seq 1 10); do for route in health health health health health health health health slow missing; do curl -sS -o /dev/null http://localhost:3000/$route; done; done; sleep 20"
     }
   ]}
 >
   <ScenarioQuestion
     question="You provisioned the Prometheus datasource via a YAML file in /etc/grafana/provisioning/datasources/. A new teammate opens Grafana and cannot find the datasource. They say they need to add it manually through Settings > Data Sources. What is the fundamental difference between a provisioned datasource and a manually configured one, and why does the provisioned approach matter for a team?"
-    answer="A provisioned datasource is defined in a YAML file that is version-controlled and automatically loaded by Grafana at startup — it exists on every developer machine and every CI environment that runs the same Docker Compose stack without any manual steps. A manually configured datasource is stored only in Grafana's internal database, which means it disappears on a fresh container start and must be re-entered by hand each time. For a team, provisioning ensures every developer has identical Grafana configuration without setup instructions or tribal knowledge. When the datasource URL changes, one YAML edit in version control propagates to everyone on their next docker compose up."
+    answer="Provisioning loads the team's YAML on startup, even with an empty Grafana database. A manual entry belongs to one database and can persist on a volume. Check the mounted file and docker compose logs grafana before creating a duplicate."
   />
   <ScenarioQuestion
-    question="You built a dashboard with a Time Series panel for P95 latency and a Stat panel for current error rate. A teammate says you should use Stat for latency too since a single number is cleaner. Using the purpose of each panel type, explain why Time Series is the correct choice for latency but not for current error rate."
-    answer="P95 latency is a metric where trend and history matter — a latency value of 200ms is meaningless without knowing whether it was 50ms an hour ago (a degradation) or 400ms an hour ago (an improvement). A Time Series panel shows the shape of the metric over time, making regressions and recoveries immediately visible. Current error rate, by contrast, is most actionable as an instantaneous value: is the service throwing errors right now? The exact percentage in this moment drives the decision to page someone. A Stat panel emphasizes the current value prominently, which matches how on-call engineers consume error rate data — they need to know the number now, not its historical trajectory."
+    question="A Stat shows zero failures now. Does that rule out a spike ten minutes ago?"
+    answer="No. A five-minute rate evaluated now excludes that period. Switch to Time Series over the last hour and compare with traffic and latency. Use Stat for the current fraction, not for incident history."
   />
   <VerificationChecklist
     title="Verify Your Work"
     items={[
       {
         id: "datasource-provisioned",
-        label: "Prometheus data source appears in Grafana Settings > Data Sources as provisioned",
+        label: "Prometheus appears in Grafana data sources and an Explore query returns rows",
         hint: "Provisioned datasources show a 'Provisioned' badge. If no datasource appears, check that docker/monitoring/grafana/provisioning/datasources/prometheus.yml is mounted correctly."
       },
       {
@@ -239,7 +244,7 @@ A dashboard with panels for all four golden signals gives you immediate insight 
       {
         id: "latency-panel",
         label: "P95 Latency panel renders a value (even if small for a simple app)",
-        hint: "For the simple monitoring app, P95 latency will be under 10ms. The panel will show a flat line near 0 — that is correct. The panel type proves the query works even if the value is small."
+        hint: "Compare /slow with /health. If empty, check that requests happened between successful scrapes in the last five minutes."
       },
       {
         id: "panel-types",
@@ -277,8 +282,8 @@ A dashboard with panels for all four golden signals gives you immediate insight 
       items: [
         { command: "Latency", description: "How long requests take — use P95 or P99, not average (averages hide outliers)", example: "histogram_quantile(0.95, sum(rate(duration_bucket[5m])) by (le))" },
         { command: "Traffic", description: "How many requests per second the service handles", example: "sum(rate(http_requests_total[5m])) by (route)" },
-        { command: "Errors", description: "Rate of failed requests — 5xx errors, timeouts, rejected connections", example: "rate(http_requests_total{status_code=~'5..'}[5m]) / rate(http_requests_total[5m])" },
-        { command: "Saturation", description: "How full the service's constrained resource is — memory, CPU, connection pool", example: "process_resident_memory_bytes / container_spec_memory_limit_bytes" },
+        { command: "Errors", description: "Divide failures by all requests in the same population", example: "sum(rate(http_requests_total{status_code=~'5..'}[5m])) / sum(rate(http_requests_total[5m]))" },
+        { command: "Saturation", description: "Compare usage with capacity of the same resource", example: "18 busy connections / 20 allowed = 90%" },
       ]
     }
   ]}
@@ -304,7 +309,7 @@ export const quiz = [
     question: "What is the purpose of datasource provisioning via YAML files versus manual Grafana UI configuration?",
     options: ["YAML provisioning is faster to query than UI-configured datasources", "Provisioned datasources are version-controlled and auto-loaded at container startup, ensuring every developer and environment has identical configuration without manual steps", "Manual configuration persists across container restarts; YAML files do not", "YAML provisioning is required for Prometheus but optional for Loki"],
     correctIndex: 1,
-    explanation: "Provisioned datasources are defined in YAML files mounted at /etc/grafana/provisioning/datasources/. Grafana loads them automatically on startup, making configuration reproducible and version-controlled. Manual UI configuration is stored in Grafana's internal database and disappears on a fresh container start.",
+    explanation: "Grafana reads provisioned YAML at startup. A manual entry persists only where its database is retained, not on every new installation.",
   },
   {
     id: "graf-q4",
@@ -325,14 +330,14 @@ export const quiz = [
     question: "Grafana's compose.yml maps container port 3000 to host port 3001 with ports: [\"3001:3000\"]. Why is this necessary?",
     options: ["Grafana requires port 3001 for TLS termination", "The Node.js application also runs on port 3000, so Grafana is remapped to 3001 to avoid a port conflict on the host machine", "Docker does not allow two containers to share port 3000", "Port 3001 is the official Grafana port"],
     correctIndex: 1,
-    explanation: "Container port 3000 is Grafana's internal default. The host port 3001 is chosen to avoid a conflict with the monitored Node.js app, which also uses port 3000 on the host. Inside the Docker network, Prometheus still reaches Grafana at port 3000 by service name.",
+    explanation: "Each container can listen on 3000, but only one can publish the same host address and port. Use host port 3001 for Grafana.",
   },
   {
     id: "graf-q7",
     question: "Given that Grafana does not store metrics data, what happens to historical metric data if you delete the Grafana container?",
     options: ["All historical metric data is permanently lost", "Historical data is unaffected because Grafana only queries Prometheus, where data is stored", "Grafana caches 24 hours of data locally before forwarding to Prometheus", "The Prometheus container is also deleted when Grafana is removed"],
     correctIndex: 1,
-    explanation: "Grafana is a query-and-render layer — it sends PromQL queries to Prometheus and renders the responses. All data is stored in Prometheus's TSDB. Deleting and recreating the Grafana container simply means you lose dashboard configurations, not the underlying metric data.",
+    explanation: "Prometheus stores samples independently. Grafana configuration can also survive container replacement if its database volume is retained.",
   },
   {
     id: "graf-q8",

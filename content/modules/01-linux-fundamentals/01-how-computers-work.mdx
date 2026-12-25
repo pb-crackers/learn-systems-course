@@ -15,36 +15,34 @@ tags: ["hardware", "cpu", "memory", "storage", "io"]
 
 Your monitoring dashboard shows CPU at 98% and the application is crawling. Is this a code problem? A hardware scaling issue? A runaway process? You cannot answer that question without understanding what a CPU actually does — what "98% CPU" means at the machine level, and why it matters whether you have one fast core or many slower ones.
 
-This lesson explains the physical machinery that every operating system, container, and application runs on. Before you can understand Linux, you need to understand the hardware Linux is managing.
+Origins ended with effects: a program can change something outside itself. Take a request handler that increments a counter and writes a log. Which change could disappear on power loss? To answer, track where each byte lives and who moves it. You can follow the examples without Docker. For the optional labs, start in the course repository with Docker running; the first lab builds the image reused throughout Linux Fundamentals.
 
 ## How It Works
 
 ### The Central Processing Unit (CPU)
 
-The CPU is the brain of the computer. It executes instructions — billions per second on modern hardware. But speed alone is misleading. To understand performance, you need to understand the fetch-decode-execute cycle.
+A CPU **core** is circuitry that carries out machine instructions. A Python statement can take many instructions: the interpreter itself is a program running on that circuitry. Imagine instead a compiled counter update using a load, an add and a store. A **register** is a small named storage location inside the CPU; `r` below is a made-up register name. Predict when another load from the counter can see 42 in this same thread.
 
-**The fetch-decode-execute cycle:**
+<Walkthrough title="Follow one counter update" steps={[
+  {label: 'Load', value: 'counter = 41; r = 41', detail: 'The CPU reads the counter into a register. This copies the value; the register is not the counter itself.'},
+  {label: 'Add', value: 'counter = 41; r = 42', detail: 'The arithmetic/logic unit (ALU) adds one. Only the register result changes.'},
+  {label: 'Store', value: 'counter = 42; r = 42', detail: 'The CPU stores the result at the counter address. A later load here can see 42, even if the updated bytes are still in a CPU cache.'}
+]} />
 
-1. **Fetch**: The CPU reads the next instruction from memory (or cache) into its instruction register
-2. **Decode**: The control unit interprets the binary instruction — is this "add two numbers"? "Read from memory"? "Jump to address X"?
-3. **Execute**: The arithmetic/logic unit (ALU) performs the operation
+The store changes memory, not a file. It also does not make the whole update indivisible: two threads could both load 41 and both store 42.
 
-This cycle repeats billions of times per second. "Clock speed" (measured in GHz) is how many cycles per second the CPU can complete. 3 GHz = 3 billion cycles per second.
+For **each** instruction the CPU must **fetch** its bytes (the instruction pointer identifies where), **decode** the operation and operands, then **execute** it using the appropriate unit. A clock tick is not a trip around this loop. At 3 GHz there are three billion ticks per second. A load might take many ticks; independent instructions can overlap.
 
-**Registers** are the CPU's internal storage — the fastest memory that exists, but there are only ~32 of them on a typical x86-64 CPU. They hold the values currently being operated on. Moving data from RAM into a register is many times slower than working with data already in a register.
+**A thread** is one sequence of execution. Linux can move it between logical CPUs (hardware execution slots), but cannot execute two parts of that thread on separate cores simultaneously. Some cores expose two logical CPUs sharing hardware. More cores can help a server process more independent requests per second (throughput) without shortening one request (latency).
 
-**Cores** vs **clock speed**: A quad-core CPU at 2.5 GHz can do more total work per second than a single-core CPU at 3 GHz, but only if the work can be parallelized. A single-threaded program runs on one core — it cannot use the other three.
+<Callout type="deep-dive" title="Compare the same work">
+Pipelining overlaps stages of different instructions. Multiple execution units can finish several instructions in a tick. Branch prediction lets the CPU start down a likely path before a condition is known; a wrong guess discards work. These affect **IPC**, the average number of instructions completed per clock cycle.
 
-<Callout type="deep-dive" title="The Instruction Pipeline">
-Modern CPUs don't wait for one instruction to fully complete before starting the next. They use **pipelining** — while one instruction is being decoded, the next is already being fetched. This is why a 3 GHz CPU can often complete more than one instruction per clock cycle (instructions per cycle, or IPC, is often > 1 on modern CPUs).
-
-**Branch prediction** is a key optimization: the CPU speculatively executes the likely path of an if/else branch before the condition is known. When it guesses wrong (a branch misprediction), it must throw away speculative work — this is a measurable performance cost. This is also the mechanism behind Spectre/Meltdown vulnerabilities.
-
-**Context switching**: When the OS switches which process is running on a CPU core, it must save all the register values of the outgoing process and restore all the register values of the incoming process. This is a context switch — it has real overhead, which is why creating thousands of OS threads is expensive.
+Suppose the same computation needs 600 million instructions. At 3 GHz and 1 IPC it takes 0.20 seconds of CPU time. At 2 GHz and 2 IPC it takes 0.15 seconds. Compare the same input and measure the result before buying the higher GHz number. Neither calculation includes time asleep waiting for a reply.
 </Callout>
 
-<Callout type="tip" title="What 'CPU Usage' Actually Means">
-When `top` shows a process at 100% CPU, it means that process is consuming all available time on one CPU core — the fetch-decode-execute cycle is running as fast as the OS will allow it. A process can use more than 100% if it has multiple threads running on multiple cores simultaneously (you may see 400% on a quad-core system).
+<Callout type="tip" title="Read the denominator">
+In the usual Linux `top` per-process display, 980 milliseconds of CPU time in one second shows as 98%. That could be one busy thread, even one stalling on memory. Two threads each using 980 ms show as 196%. On a four-logical-CPU machine, 980 ms is only 24.5% of total capacity. A dashboard may report that normalized number instead. Neither tells you how many requests completed.
 </Callout>
 
 <InlineCheck id="hw-q3" />
@@ -53,27 +51,39 @@ When `top` shows a process at 100% CPU, it means that process is consuming all a
 
 RAM (Random Access Memory) is where running programs and their data live. It is **volatile** — when power is removed, the contents are lost. This is different from storage (disks), which persists.
 
-**The memory hierarchy** explains why performance varies so dramatically depending on where data lives:
+A **cache** keeps copies of recently used data closer to the core. L1 is the first level checked. On a miss the hardware looks farther away. Here are illustrative **latencies** (time to obtain one result), not device specifications. At 3 GHz, divide cycles by three for nanoseconds.
 
-| Level | Speed | Size | Where |
-|-------|-------|------|-------|
-| CPU Registers | ~1 cycle | ~64 bytes | Inside the CPU |
-| L1 Cache | ~4 cycles | ~32-64 KB | Per-core, inside CPU |
-| L2 Cache | ~12 cycles | ~256 KB - 1 MB | Per-core or shared |
-| L3 Cache | ~30-40 cycles | ~8-64 MB | Shared across cores |
-| RAM | ~100-300 cycles | GBs | On the motherboard |
-| SSD | ~10,000+ cycles | TBs | External storage |
-| HDD | ~500,000+ cycles | TBs | External storage |
+| Source | Example wait |
+|---|---|
+| L1 data cache | 4 cycles |
+| L2 | 12 cycles |
+| L3 | 40 cycles |
+| Main RAM | 100–300 cycles |
+| SSD random read | 100 microseconds (300,000 cycles) |
+| HDD random read | 5 milliseconds (15 million cycles) |
 
-**Why this matters**: A program that operates on data already in L1 cache is ~100x faster than one that must fetch data from RAM on every operation. Cache-friendly code (sequential memory access) is not just a micro-optimization — it is often the difference between a program being fast or slow.
-
-**Virtual memory**: Every process believes it has access to a large, contiguous block of memory (the virtual address space). The CPU's Memory Management Unit (MMU) translates these virtual addresses to physical RAM locations. This lets the OS isolate processes (each sees only its own virtual space), run programs larger than physical RAM (via swap), and share read-only code pages between multiple copies of the same program.
-
-<Callout type="deep-dive" title="What Happens When RAM Is Full">
-When RAM fills up, the OS uses **swap space** — a reserved area on disk — to store pages of memory that haven't been accessed recently. Accessing swapped-out data requires reading from disk, making it ~1000x slower than RAM. A system that is heavily swapping ("thrashing") will appear frozen. This is why memory pressure monitoring matters in production.
-</Callout>
+A RAM load in this example takes **25–75 times** as long as an L1 hit. That ratio is not a whole-program speedup. Hardware typically fetches a chunk called a cache line. With 64-byte lines, sixteen consecutive four-byte integers starting on a line boundary fit in one fill. Following scattered pointers may require a new fill before you even know the next address. Disk rows describe separate storage requests, not additional levels consulted by every CPU load.
 
 <InlineCheck id="hw-q5" />
+
+### Which byte of RAM?
+
+An address in a program is a **virtual** byte number. Linux sets up tables that map ranges called pages to physical RAM slots called frames, with permissions. There can be gaps. Predict whether the same number in two unrelated programs necessarily names the same byte.
+
+<Walkthrough title="Translate byte address 8205 with 4096-byte pages" steps={[
+  {label: 'Split', value: '8205 = 2 × 4096 + 13', detail: 'The CPU memory management unit (MMU) needs the mapping for virtual page 2. Offset 13 counts bytes from its start.'},
+  {label: 'Look up', value: 'A: page 2 → frame 9, readable', detail: 'The MMU checks a cache of translations (TLB). On a miss, hardware on common Linux CPUs walks the active page tables. A TLB miss alone is not a page fault.'},
+  {label: 'Read', value: '9 × 4096 + 13 = 36877', detail: 'With permission granted, the load refers to this physical byte. Its data might already be cached.'},
+  {label: 'Change program', value: 'B: page 2 → frame 5; byte 20493', detail: 'Using another address space changes the lookup, not the offset. Linux can also deliberately map both pages to the same frame for sharing.'}
+]} />
+
+These are invented mappings, not addresses to probe. If a translation is absent or disallows the operation, the CPU raises a **page fault**, transferring control to Linux. Linux might supply a fresh zeroed page and retry the instruction, or reject an illegal access. No disk read is required for that fresh page.
+
+<InlineCheck id="hw-q6" />
+
+<Callout type="deep-dive" title="When RAM is scarce">
+Linux also caches file contents in RAM (the **page cache**, distinct from L1). It can discard clean file pages and reread them later. Modified file data may need writing back first. If swap is configured, Linux can move some private pages to swap and recover them on a fault. Repeated eviction and refetching can dominate execution (thrashing). If reclaim fails, Linux may kill a process to free memory.
+</Callout>
 
 ### Storage
 
@@ -81,12 +91,12 @@ Storage devices hold data persistently — your operating system, program files,
 
 **Spinning disk (HDD)**: A physical platter spins at 5400-15000 RPM. A read/write head physically moves to the correct track. **Seek time** (the time for the head to move to the right track) is measured in milliseconds — thousands of times slower than RAM. Sequential reads are much faster than random reads because the head doesn't need to move far.
 
-**Solid State Drive (SSD)**: No moving parts. Data is stored in NAND flash cells, and reads happen by sending electrical signals. No seek time — any block can be read as fast as any other block (hence "random access"). SSDs are typically 10-100x faster than HDDs for random I/O.
+**Solid State Drive (SSD)**: Electrical reads from flash avoid mechanical seeks. Even here requests can queue and latency varies. A successful file write may only have reached the page cache. For an existing log file, software can request durable storage with `fsync` and must check for errors. Simply printing a log line gives no such guarantee.
 
 **Block devices**: From the OS perspective, storage is a **block device** — a device you can read and write in fixed-size chunks called blocks (typically 512 bytes or 4096 bytes). `/dev/sda`, `/dev/nvme0n1` are block devices. Filesystems are layered on top of block devices to organize blocks into files and directories.
 
 <Callout type="tip" title="Diagnosing I/O Bottlenecks">
-If a system is slow and CPU usage is low, the bottleneck is often I/O. `iostat -x 1` shows disk I/O wait time. `iotop` shows which processes are doing the most disk I/O. High `%iowait` in `top` means CPUs are idle waiting for disk operations to complete.
+Low CPU alone cannot distinguish slow storage, a delayed network reply or waiting on a lock. If request traces show slow local file reads, use `iostat -x 1` (from `sysstat`) on the host. After the initial summary, compare `r_await` (average milliseconds per read, including queue time) with a healthy interval. `%iowait` is CPU idle accounting with outstanding I/O, not an individual request timer.
 </Callout>
 
 <InlineCheck id="hw-q7" />
@@ -97,15 +107,15 @@ I/O (Input/Output) refers to all communication between the CPU/RAM and external 
 
 **Buses**: Physical pathways that carry data between components. PCIe (PCI Express) connects GPUs and NVMe SSDs. SATA connects HDDs and SATA SSDs. USB connects peripherals. Each bus has a maximum bandwidth — the rate at which data can flow.
 
-**Interrupts**: Rather than the CPU constantly polling "is the network card done yet?", devices signal the CPU when they need attention via **hardware interrupts**. The CPU temporarily pauses what it is doing, runs the interrupt handler (a small piece of OS code), then returns to the original work. This is far more efficient than polling.
+**DMA (Direct Memory Access)** moves bytes. For example, a Linux driver prepares buffers in RAM and gives the network card addresses it can use. The card places arriving data there without the CPU copying each byte from the device.
 
-**DMA (Direct Memory Access)**: For bulk data transfers, the CPU delegates to the DMA controller. Rather than the CPU reading each byte from a network card and writing it to RAM, DMA lets the device write directly to a region of RAM while the CPU continues executing. The CPU gets an interrupt only when the transfer is complete.
-
-<Callout type="deep-dive" title="Why I/O Is Usually the Bottleneck">
-Modern CPUs are incredibly fast. Most server applications spend the majority of their time waiting for I/O: waiting for a network response, waiting for a disk read, waiting for a database query. This is why asynchronous I/O (epoll, io_uring) and non-blocking architectures matter — they let one CPU handle thousands of concurrent I/O operations by working on other requests while waiting for I/O to complete.
-</Callout>
+**Interrupts** notify the CPU. A card can signal that buffers are ready. The CPU enters a kernel handler, which can arrange further processing. Under load the driver may instead check for batches of completions (polling). One packet need not mean one interrupt.
 
 <InlineCheck id="hw-q8" />
+
+**Exit decision:** If a handler spends 4 ms computing and 96 ms blocked on local reads, even halving computation saves only 2 ms. Measure the wait before proposing a CPU upgrade. Next, follow how Linux takes control when the handler asks for those bytes.
+
+<InlineCheck id="hw-q9" />
 
 ## Hands-On Exercise
 
@@ -151,7 +161,7 @@ Modern CPUs are incredibly fast. Most server applications spend the majority of 
     },
     {
       step: 3,
-      description: "Count the logical CPUs available (each 'processor' entry is one logical CPU — which may be a core or a hyperthread).",
+      description: "Count logical CPUs visible in this kernel view. In Docker these may describe the host or Linux VM, not your allowed CPU time. ARM may omit the x86 model and sibling fields. Memory totals can likewise exceed a container limit.",
       command: "grep -c '^processor' /proc/cpuinfo",
       annotations: [
         { token: "grep", description: "Searches file contents line by line and prints matching lines." },
@@ -173,7 +183,7 @@ Modern CPUs are incredibly fast. Most server applications spend the majority of 
     },
     {
       step: 5,
-      description: "Use free -h to see memory in a more readable format. Notice that 'available' differs from 'free' — Linux aggressively uses free RAM as disk cache (shown as 'buff/cache'), which it reclaims instantly if a program needs it.",
+      description: "Compare free (unused) with available (estimated usable without swapping). Some of buff/cache can be reclaimed, not necessarily all or immediately.",
       command: "free -h",
       annotations: [
         { token: "free", description: "Displays total, used, free, shared, buff/cache, and available memory for RAM and swap." },
@@ -201,18 +211,18 @@ Modern CPUs are incredibly fast. Most server applications spend the majority of 
 >
   <ScenarioQuestion
     question="You see 2 CPU cores in /proc/cpuinfo and your application is single-threaded. Your team lead is deciding between adding more cores or switching to a higher clock-speed CPU. Which upgrade would actually improve this application's performance, and why?"
-    answer="A higher clock-speed CPU would help a single-threaded application. A single thread can only run on one core at a time — extra cores sit idle waiting for work the application never sends them. Clock speed (GHz) directly determines how fast that one thread's fetch-decode-execute cycle runs. More cores only help if you can parallelize the work across multiple threads."
+    answer="Neither is guaranteed. Check CPU time versus elapsed time. For uninterrupted computation at equal IPC and instruction count, a higher sustained clock shortens this thread’s run. Extra cores could relieve competing work, but cannot split this thread. If the application sleeps waiting for storage, investigate that first."
   />
   <ScenarioQuestion
     question="free -h shows 200MB free out of 8GB total, but 6GB is listed under buff/cache. Your team lead sees '200MB free' and says the server is critically low on memory and needs a RAM upgrade immediately. Are they right? What does the 'available' column tell you that 'free' does not?"
-    answer="Your team lead is misreading the output. Linux intentionally fills free RAM with disk cache to speed up file reads — that 6GB of buff/cache is not wasted, it is useful. The kernel reclaims it instantly the moment an application needs more memory. The 'available' column accounts for this reclaimable cache and gives the real answer. If 'available' is several GB, the server is not memory-constrained and upgrading RAM would not help performance."
+    answer="Low free memory alone is not a reason to upgrade. Available estimates how much can be used without swapping, including reclaimable cache. Check that estimate over time and check container limits before drawing conclusions."
   />
   <VerificationChecklist
     title="Verify Your Work"
     items={[
       {
         id: "cpu-cores",
-        label: "You can identify the number of CPU cores from /proc/cpuinfo",
+        label: "You can count visible logical CPUs from /proc/cpuinfo",
         hint: "Run: grep -c '^processor' /proc/cpuinfo — each 'processor' entry is one logical CPU"
       },
       {
@@ -233,8 +243,6 @@ Modern CPUs are incredibly fast. Most server applications spend the majority of 
     ]}
   />
 </ExerciseCard>
-
-<InlineCheck id="hw-q9" />
 
 ## Quick Reference
 
@@ -278,7 +286,7 @@ export const quiz = [
       'Fetch, Execute, Decode',
     ],
     correctIndex: 2,
-    explanation: 'The CPU first fetches the instruction from memory into the instruction register, then the control unit decodes what operation to perform, and finally the ALU executes the operation. This sequence repeats billions of times per second.',
+    explanation: 'The CPU fetches instruction bytes, decodes the requested operation and executes it with the appropriate hardware. Different instructions can overlap.',
   },
   {
     id: 'hw-q2',
@@ -294,7 +302,7 @@ export const quiz = [
   },
   {
     id: 'hw-q3',
-    question: 'A single-threaded application is running slowly. Your server has a quad-core CPU at 2.5 GHz and a single-core alternative at 3 GHz. Which upgrade would improve the application\'s performance?',
+    question: 'One thread computes without waiting or competition. At identical instruction count and IPC, which finishes sooner: four cores sustaining 2.5 GHz or one sustaining 3 GHz?',
     options: [
       'The quad-core CPU, because more cores always means more throughput',
       'Neither upgrade would help without more RAM',
@@ -302,7 +310,7 @@ export const quiz = [
       'The quad-core CPU, because the OS can spread work across cores automatically',
     ],
     correctIndex: 2,
-    explanation: 'A single-threaded program can only run on one core at a time — it cannot use multiple cores simultaneously. Clock speed (GHz) directly determines how fast that single thread\'s fetch-decode-execute cycle runs, so a higher-GHz single core outperforms additional idle cores for single-threaded workloads.',
+    explanation: 'One thread uses one logical CPU at a time. With equal work per cycle, the same cycle count takes less time at 3 GHz. Different IPC or I/O waits can change the real comparison.',
   },
   {
     id: 'hw-q4',
@@ -318,27 +326,27 @@ export const quiz = [
   },
   {
     id: 'hw-q5',
-    question: 'Looking at the memory hierarchy table, approximately how much faster is L1 cache than RAM?',
+    question: 'A load takes 4 cycles from L1 or 100–300 cycles from RAM. How many times as long does the RAM load take?',
     options: [
-      'About 2 times faster',
-      'About 10 times faster',
-      'About 25 to 75 times faster',
-      'About 1000 times faster',
+      'About 2 times as long',
+      'About 10 times as long',
+      'About 25 to 75 times as long',
+      'About 1000 times as long',
     ],
     correctIndex: 2,
-    explanation: 'L1 cache takes roughly 4 cycles while RAM takes 100-300 cycles, making L1 cache approximately 25-75 times faster. This massive difference explains why cache-friendly code that accesses sequential memory is dramatically faster than code that causes frequent cache misses requiring RAM access.',
+    explanation: 'Divide each endpoint by 4: 100/4 = 25 and 300/4 = 75. This compares individual loads, not application runtimes.',
   },
   {
     id: 'hw-q6',
     question: 'What is virtual memory, and which hardware component translates virtual addresses to physical RAM locations?',
     options: [
       'Swap space on disk; translated by the CPU\'s ALU',
-      'A per-process abstraction of a contiguous address space; translated by the Memory Management Unit (MMU)',
+      'An address space with page mappings; translated by the Memory Management Unit (MMU)',
       'The L3 cache seen by each process; translated by the control unit',
       'Shared kernel memory; translated by the operating system scheduler',
     ],
     correctIndex: 1,
-    explanation: 'Virtual memory gives each process the illusion of owning a large contiguous address space. The CPU\'s MMU (Memory Management Unit) translates each virtual address to a physical RAM location at hardware speed. This enables process isolation and allows programs to use more memory than physically available via swap.',
+    explanation: 'Linux establishes mappings and permissions. The MMU translates mapped addresses and faults on missing or forbidden accesses. Virtual memory works even without swap.',
   },
   {
     id: 'hw-q7',
@@ -347,10 +355,10 @@ export const quiz = [
       'HDDs have larger capacity so random reads complete faster',
       'SSDs require a seek time to physically move a read head to the correct track; HDDs do not',
       'HDDs have no seek time because they store data electronically',
-      'SSDs have no seek time because there are no moving parts; any block can be read as fast as any other',
+      'SSDs avoid mechanical seeks because they have no moving read head',
     ],
     correctIndex: 3,
-    explanation: 'An HDD requires a physical read/write head to move to the correct track on a spinning platter, introducing millisecond seek times that dramatically slow random access. An SSD uses NAND flash cells read by electrical signals with no mechanical movement, so any block can be accessed equally fast regardless of its location.',
+    explanation: 'A random HDD read can require moving a head and waiting for platter rotation. Flash avoids both delays, though queueing still affects latency.',
   },
   {
     id: 'hw-q8',
@@ -362,11 +370,11 @@ export const quiz = [
       'A technique for compressing data before storing it in memory',
     ],
     correctIndex: 2,
-    explanation: 'DMA lets a peripheral device (like a network card) write bulk data directly into a designated RAM region without requiring the CPU to read each byte and copy it. The CPU is interrupted only when the entire transfer is complete, freeing it to execute other instructions during the transfer.',
+    explanation: 'The CPU sets up buffers but need not copy every byte from the device. Completion can be signaled by interrupt or discovered by polling.',
   },
   {
     id: 'hw-q9',
-    question: 'A system shows low CPU usage but responds very slowly. According to the lesson, what is the most likely bottleneck and which command would help diagnose it?',
+    question: 'A request spends 96 ms blocked on local file reads and 4 ms computing. Which hypothesis and command directly investigate device latency?',
     options: [
       'Insufficient RAM; use free -h to check available memory',
       'I/O bottleneck; use iostat -x 1 to check disk I/O wait time',
@@ -374,6 +382,6 @@ export const quiz = [
       'CPU cache thrashing; use lscpu to check cache sizes',
     ],
     correctIndex: 1,
-    explanation: 'When CPU usage is low but the system is slow, the CPUs are idle waiting for I/O operations to complete. The lesson notes that most server applications spend the majority of time waiting for I/O. The iostat -x 1 command shows disk I/O statistics including wait time, and high %iowait in top confirms CPUs are stalled on disk operations.',
+    explanation: 'Compare r_await during the slowdown with normal read latency. Low CPU alone cannot distinguish disk waits from locks or network delays.',
   },
 ]

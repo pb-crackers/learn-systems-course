@@ -15,48 +15,47 @@ tags: ["docker", "containers", "lifecycle", "docker-exec", "docker-logs", "resou
 
 Your container crashed at 3am — what happened? Without understanding the container lifecycle, you are left staring at an empty terminal. With it, you know exactly where to look: `docker logs` shows what the process printed before dying, `docker inspect` shows the exit code and when it stopped, and `docker exec` lets you walk through a running container's environment before the crash repeats.
 
-This lesson covers the full container lifecycle (created → running → stopped → removed), interactive debugging with `docker exec`, log inspection with `docker logs`, and resource limits via `--memory` and `--cpus`. The resource limits section connects back to the cgroups mechanism from the previous lesson.
+The distinction to keep in mind is **container identity versus process lifetime**. One container can start several times. Each start launches a new process; the container ID and private files stay put. Examples assume the image from lesson 2. If you cleaned up, rebuild from the repository root:
+
+```bash
+docker build -t myapp:v1 -f docker/app/Dockerfile.basic docker/app/
+```
+
+The command transcripts illustrate separate sessions. Use the exercise below for one continuous run.
 
 ## How It Works
 
-### Container Lifecycle: Five States
+### From creation to removal
 
-Every container passes through defined states. Understanding these states tells you what commands are available and what is happening to the process.
+Your app counts requests in memory and writes a debugging note to an ordinary file. Neither is on a separate mount. Predict which survives a stop, then follow container ID abc through the transitions.
 
-```
-Container Lifecycle
-────────────────────────────────────────────────────────────────────
+<Walkthrough title="What survives a restart?" steps={[
+  {label: 'Created', value: 'docker create --name api myapp:v1', detail: 'Docker records configuration and prepares storage. No server is listening yet.'},
+  {label: 'Running', value: 'docker start api', detail: 'Node starts. Imagine it processes three requests and writes the note. The counter is now 3.'},
+  {label: 'Paused', value: 'docker pause api', detail: 'Linux freezes the tasks. Memory is still allocated but requests cannot be processed. docker unpause api resumes with 3.'},
+  {label: 'Exited', value: 'docker stop api', detail: 'After unpausing, stop ends the process. Its memory is gone. The note and container abc still exist, visible via docker ps -a for the container and docker cp for the file.'},
+  {label: 'Started again', value: 'docker start api', detail: 'A fresh process starts in abc. Unless it reloads saved state, its counter starts at 0. It can still read the note.'},
+  {label: 'Removed', value: 'docker stop api && docker rm api', detail: 'The private file is discarded. A new container can reuse the name api but not the old identity.'}
+]} />
 
-  ┌─────────┐  docker start     ┌─────────┐  docker pause   ┌────────┐
-  │ Created │ ────────────────► │ Running │ ──────────────► │ Paused │
-  └─────────┘                  └────┬────┘ ◄─────────────── └────────┘
-       ▲                            │         docker unpause
-       │  docker create             │ docker stop
-       │                            │ (SIGTERM → SIGKILL after 10s)
-       │                            ▼
-  ┌────┴────┐  docker rm       ┌─────────┐
-  │ Removed │ ◄──────────────  │ Stopped │
-  └─────────┘                  └─────────┘
-                                    │
-                                    └─ docker start  (restart without recreate)
-```
+For a crashed service, start with `docker ps -a`. If it says Exited, inspect the previous run before starting another. There is no live process to join with exec.
 
 **Key transition details:**
 
-- `docker create` prepares the container (sets up namespaces, overlay FS) but does not start the process
+- `docker create` records the configuration and prepares storage without running the program
 - `docker start` starts the process (the CMD or ENTRYPOINT from the image)
 - `docker run` = `docker create` + `docker start` in one command
-- `docker stop` sends **SIGTERM** to PID 1 inside the container, then waits 10 seconds; if the process hasn't exited, it sends **SIGKILL**
+- `docker stop` asks the main process to exit (default signal **SIGTERM**); if still running after the grace period (normally 10 seconds on Linux), Docker forces termination (**SIGKILL**). The signal and timeout are configurable.
 - `docker kill` sends SIGKILL immediately (no grace period)
-- `docker pause` uses the `SIGSTOP` cgroup freezer — process is suspended, not terminated
+- `docker pause` uses the Linux cgroup freezer to suspend tasks in place
 - `docker rm` removes a stopped container — the writable overlay layer is discarded
 
 <Callout type="tip" title="Graceful Shutdown: Why It Matters">
 When your application handles SIGTERM correctly, it can finish in-flight requests, flush write buffers, and release database connections before exiting. This is critical for zero-downtime deployments.
 
-For SIGTERM to reach your application, it must be PID 1 in the container. If you use `CMD ["npm", "start"]`, npm is PID 1 and it may not pass signals to the Node.js process it spawned. Use `CMD ["node", "app.js"]` — node becomes PID 1 and receives signals directly.
+Docker signals PID 1. A wrapper such as npm may or may not forward the signal. Prefer `CMD ["node", "app.js"]` to launch Node directly, or use an init process that forwards signals. Your code still needs a shutdown handler to stop accepting requests, drain existing ones and exit.
 
-To measure the shutdown timing difference: `time docker stop <container>` with `CMD ["node", "app.js"]` vs `CMD ["npm", "start"]`. The npm version will always wait the full 10 second grace period before SIGKILL.
+Time a stop and correlate it with logs. A fast exit alone does not prove requests finished.
 </Callout>
 
 <TerminalBlock
@@ -79,7 +78,7 @@ To measure the shutdown timing difference: `time docker stop <container>` with `
     { type: 'comment', content: 'Restart the same container (same overlay FS, same name, new process)' },
     { type: 'command', content: 'docker start myapp' },
     { type: 'comment', content: 'Remove the container permanently (must be stopped first, or use -f)' },
-    { type: 'command', content: 'docker rm myapp' },
+    { type: 'command', content: 'docker stop myapp && docker rm myapp' },
   ]}
 />
 
@@ -113,7 +112,7 @@ docker run --rm node:20 node -e "console.log('Node version: ' + process.version)
     { type: 'command', content: 'ls /app' },
     { type: 'output', content: 'app.js  node_modules  package.json' },
     { type: 'command', content: 'env | grep PORT' },
-    { type: 'output', content: 'PORT=3000' },
+    { type: 'output', content: '(no output: app.js defaults to 3000 when PORT is absent)' },
     { type: 'command', content: 'exit' },
     { type: 'comment', content: 'exit closes the shell — container keeps running (PID 1 is still node)' },
   ]}
@@ -122,7 +121,7 @@ docker run --rm node:20 node -e "console.log('Node version: ' + process.version)
 <Callout type="warning" title="docker exec vs docker attach: Important Difference">
 `docker exec` starts a NEW process inside the container's namespaces. When you exit the exec shell, the container continues running.
 
-`docker attach` connects your terminal to the container's **PID 1** stdin/stdout. If you press Ctrl+C while attached, you send SIGINT to PID 1 — this KILLS the container's main process, stopping the container. Use `Ctrl+P Ctrl+Q` to detach without stopping.
+`docker attach` connects to the main process’s streams. Ctrl+C can send SIGINT and stop the service if it exits in response. With an interactive TTY, the default detach sequence is `Ctrl+P Ctrl+Q`.
 
 For debugging, always prefer `docker exec -it <name> /bin/sh`. Reserve `docker attach` for the rare case where you specifically need to interact with PID 1's input stream.
 </Callout>
@@ -136,15 +135,15 @@ docker exec debug-app ls -la /app
 # Read an environment variable
 docker exec debug-app printenv NODE_ENV
 
-# Run a health check command
-docker exec debug-app node -e "require('./app.js')" 2>&1 | head -5
+# Probe the existing server instead of launching a second copy
+docker exec debug-app node -e "fetch('http://127.0.0.1:3000/health').then(r=>console.log(r.status))"
 ```
 
 <InlineCheck id="dkr-q3" />
 
 ### Logs and Inspection
 
-**Container logs** are whatever the container's PID 1 writes to stdout and stderr. Docker captures this output and stores it per container.
+**Container logs** normally collect standard output and standard error (stdout and stderr) from the main process and children inheriting those streams. A file written to `/app/error.log` is not automatically included. Retention and availability depend on the logging driver. Output from a separate exec session goes back to its caller.
 
 <TerminalBlock
   title="Container log commands"
@@ -174,23 +173,23 @@ docker exec debug-app node -e "require('./app.js')" 2>&1 | head -5
 | `.State.ExitCode` | Exit code of PID 1 (0 = clean, 137 = SIGKILL, 1 = error) |
 | `.State.StartedAt` | When the container started |
 | `.State.FinishedAt` | When it stopped (and why, combined with ExitCode) |
-| `.NetworkSettings.IPAddress` | Container's IP on the Docker bridge network |
+| `.NetworkSettings.Networks` | Addresses for each attached network |
 | `.Mounts` | Volumes or bind mounts attached to the container |
-| `.HostConfig.Memory` | Memory limit in bytes (0 = unlimited) |
+| `.HostConfig.Memory` | Memory limit in bytes (0 = no explicit per-container limit) |
 
 <InlineCheck id="dkr-q5" />
 
 ### Resource Limits: Connecting Back to cgroups
 
-In the previous lesson (What Are Containers), you learned that cgroups are the kernel mechanism Docker uses for resource limits. The `--memory` and `--cpus` flags on `docker run` directly write values to the cgroup files you saw at `/sys/fs/cgroup/`.
+The first Docker lesson introduced cgroups. Compare `docker inspect` (configured limits and state) with `docker stats` (current resource usage). A quiet sample after a restart cannot reveal yesterday’s peak.
 
 <Callout type="deep-dive" title="What --memory and --cpus Write to cgroups">
 When you run `docker run --memory=128m --cpus=0.5`, Docker:
-1. Creates a cgroup at `/sys/fs/cgroup/system.slice/docker-<id>.scope/`
+1. Creates a cgroup, for example `/sys/fs/cgroup/system.slice/docker-<id>.scope/` on a systemd host with cgroup v2
 2. Writes `134217728` (128 * 1024 * 1024 bytes) to `memory.max`
 3. Writes `50000 100000` to `cpu.max` (50,000 microseconds per 100,000 microsecond period = 50% of one CPU)
 
-When the container process exceeds `memory.max`, the kernel OOM killer fires and terminates the process. The container stops with exit code 137 (SIGKILL). This is why memory-constrained containers can die suddenly without any application-level error message.
+If Linux cannot reclaim enough memory, the OOM killer may terminate the main process. Exit **137** is consistent with SIGKILL (128 + signal 9), but a stop timeout or manual kill can look identical. Check `.State.OOMKilled` and host kernel logs before blaming the limit.
 </Callout>
 
 <TerminalBlock
@@ -234,19 +233,21 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
 
 <InlineCheck id="dkr-q6" />
 
+<InlineCheck id="dkr-q9" />
+
 ## Hands-On Exercise
 
 <ExerciseCard
   title="Debug a Misbehaving Container in Production"
   difficulty="Foundation"
-  scenario="It's 9am. A Slack alert fires: the API container has been restarting every 5 minutes. Your job is to investigate. You will inspect logs, exec into the running container to check the environment, apply resource limits to prevent it from consuming all host memory, and practice the graceful stop vs force-kill timing difference."
-  objective="By the end of this exercise, you will be able to inspect container logs, exec into a container for live debugging, apply memory and CPU limits, monitor resource usage with docker stats, and observe the graceful vs force-kill shutdown timing difference."
+  scenario="It's 9am. A Slack alert fires: the API container has been restarting every 5 minutes. Your job is to investigate. You will inspect logs, exec into the running container to check the environment, apply resource limits to prevent it from consuming all host memory, and measure shutdown on a local copy, without assuming it will crash."
+  objective="By the end of this exercise, you will be able to inspect container logs, exec into a container for live debugging, apply memory and CPU limits, monitor resource usage with docker stats, and interpret shutdown timing alongside exit state."
   annotated={true}
   steps={[
     {
       step: 1,
       description: "Run the progressive app container. You need the image from the previous lesson — if you removed it, rebuild it first.",
-      command: "docker run -d --name debug-app -p 3000:3000 myapp:v1",
+      command: "docker run -d --name debug-app -p 127.0.0.1:3000:3000 myapp:v1",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI, which communicates with the Docker daemon to manage images and containers." },
         { token: "run", description: "Creates and starts a new container from the specified image in a single command." },
@@ -254,7 +255,7 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
         { token: "--name", description: "Assigns a human-readable name to the container for use in subsequent commands." },
         { token: "debug-app", description: "Sets the container name to debug-app, used in docker logs, docker exec, and docker stop commands below." },
         { token: "-p", description: "Publishes a container port to the host network so it is reachable from outside the container." },
-        { token: "3000:3000", description: "Maps host port 3000 to container port 3000, forwarding requests to localhost:3000 into the container." },
+        { token: "127.0.0.1:3000:3000", description: "Maps host port 3000 to container port 3000, forwarding requests to localhost:3000 into the container." },
         { token: "myapp:v1", description: "Specifies the image to use — the myapp image tagged v1 built in the previous lesson." }
       ]
     },
@@ -270,7 +271,7 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
     },
     {
       step: 3,
-      description: "Exec into the container and inspect the running process. Check: what PID is node? What files are in /app? What environment variables are set?",
+      description: "In the shell, run cat /proc/1/status, ls /app and printenv NODE_ENV. An unset variable produces no output. Type exit before the next step.",
       command: "docker exec -it debug-app /bin/sh",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon." },
@@ -283,7 +284,7 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
     },
     {
       step: 4,
-      description: "Back on the host — stop the container and observe the shutdown time. The node process handles SIGTERM, so it should exit quickly.",
+      description: "Measure the stop. Then run docker inspect -f '{{json .State}}' debug-app. The example app has no explicit draining handler. Was there evidence of a forced kill?",
       command: "time docker stop debug-app",
       annotations: [
         { token: "time", description: "Measures and reports how long the following command takes to run, showing real, user, and sys elapsed time." },
@@ -295,7 +296,7 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
     {
       step: 5,
       description: "Start a new container with resource limits applied. The --memory flag sets the cgroup memory.max value you learned about in Lesson 1.",
-      command: "docker run -d --name limited-app --memory=128m --cpus=0.5 -p 3001:3000 myapp:v1",
+      command: "docker run -d --name limited-app --memory=128m --cpus=0.5 -p 127.0.0.1:3001:3000 myapp:v1",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon." },
         { token: "run", description: "Creates and starts a new container from the specified image." },
@@ -305,7 +306,7 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
         { token: "--memory=128m", description: "Sets the cgroup memory.max limit to 128 megabytes; the OOM killer fires if the container exceeds this." },
         { token: "--cpus=0.5", description: "Limits the container to half a CPU core by writing 50000 100000 to the cgroup cpu.max file." },
         { token: "-p", description: "Publishes a container port to the host network." },
-        { token: "3001:3000", description: "Maps host port 3001 to container port 3000 to avoid conflicting with the stopped debug-app mapping." },
+        { token: "127.0.0.1:3001:3000", description: "Maps host port 3001 to container port 3000 so you can distinguish this instance." },
         { token: "myapp:v1", description: "Specifies the image to use for the resource-limited container." }
       ]
     },
@@ -373,14 +374,14 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
       },
       {
         id: "graceful-stop",
-        label: "docker stop completed in under 2 seconds (node handled SIGTERM gracefully)",
-        hint: `Run: time docker stop debug-app — you should see 'real 0m0.XXXs' — a fraction of a second. If it takes 10+ seconds, the process did not handle SIGTERM and Docker waited for the kill timeout. This is the difference between 'CMD ["node", "app.js"]' and 'CMD ["npm", "start"]'.`
+        label: "You compared shutdown time with the exit state rather than assuming graceful completion",
+        hint: "A wait near the timeout followed by exit 137 suggests forced termination. Compare OOMKilled and the last log entries."
       }
     ]}
   />
 </ExerciseCard>
 
-<InlineCheck id="dkr-q9" />
+The next lesson moves the note out of the private layer so it survives **replacement**, not just restart.
 
 ## Quick Reference
 
@@ -430,7 +431,7 @@ When the container process exceeds `memory.max`, the kernel OOM killer fires and
         { command: "Exit code 0", description: "Clean exit — process exited normally" },
         { command: "Exit code 1", description: "Application error — process exited due to an unhandled error" },
         { command: "Exit code 137", description: "SIGKILL (128 + 9) — container was force-killed (OOM or docker kill)" },
-        { command: "Exit code 143", description: "SIGTERM (128 + 15) — process received SIGTERM and exited cleanly" },
+        { command: "Exit code 143", description: "SIGTERM (128 + 15) — consistent with termination by SIGTERM; not proof of cleanup" },
       ]
     }
   ]}
@@ -451,7 +452,7 @@ export const quiz = [
   },
   {
     id: "dkr-q2",
-    question: "What sequence of signals does docker stop send to a container's PID 1?",
+    question: "With the default Linux stop timeout and no custom stop signal, what does docker stop send?",
     options: [
       "SIGKILL immediately, with no grace period",
       "SIGINT first, then SIGTERM after 10 seconds",
@@ -459,7 +460,7 @@ export const quiz = [
       "SIGHUP first, then SIGTERM after 5 seconds"
     ],
     correctIndex: 2,
-    explanation: "docker stop sends SIGTERM to PID 1 inside the container, giving the application a chance to finish in-flight work and release resources gracefully. If the process has not exited after 10 seconds, Docker sends SIGKILL. This grace period is what enables zero-downtime deployments when applications handle SIGTERM correctly.",
+    explanation: "Docker sends SIGTERM first, then SIGKILL if the process is still running after the default 10 seconds. Applications can use this window for cleanup.",
   },
   {
     id: "dkr-q3",
@@ -491,7 +492,7 @@ export const quiz = [
     options: [
       "All files written to the container's filesystem during its lifetime",
       "The kernel-level system calls made by the container process",
-      "Whatever the container's PID 1 writes to stdout and stderr",
+      "Captured stdout and stderr from the main process and children that inherit those streams",
       "Network traffic flowing in and out of the container"
     ],
     correctIndex: 2,
@@ -503,11 +504,11 @@ export const quiz = [
     options: [
       "The application exited normally after completing its work",
       "The container encountered a port conflict on startup",
-      "The container was force-killed by SIGKILL, either from OOM or docker kill",
+      "SIGKILL ended the process, possibly from OOM, a stop timeout or docker kill",
       "The application caught SIGTERM and exited with a custom error code"
     ],
     correctIndex: 2,
-    explanation: "Exit code 137 is 128 + 9 (SIGKILL signal number). SIGKILL is sent either by the Linux OOM killer when the container exceeds its memory cgroup limit, or by docker kill. To determine which occurred, check docker inspect for OOMKilled: true. A graceful SIGTERM exit would produce code 143 (128 + 15).",
+    explanation: "137 conventionally indicates 128 + 9 (SIGKILL). It does not identify the sender. Check OOMKilled, host logs and stop timing.",
   },
   {
     id: "dkr-q7",
@@ -519,7 +520,7 @@ export const quiz = [
       ".NetworkSettings.Memory"
     ],
     correctIndex: 1,
-    explanation: ".HostConfig.Memory contains the memory limit in bytes as set by the --memory flag when the container was created. A value of 0 means unlimited. This field reflects what Docker wrote to the cgroup memory.max file when the container was started.",
+    explanation: "HostConfig.Memory stores the configured limit in bytes. Zero means no explicit container limit; host RAM and enclosing cgroups can still constrain the process.",
   },
   {
     id: "dkr-q8",

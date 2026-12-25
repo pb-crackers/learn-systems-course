@@ -1,6 +1,6 @@
 ---
 title: "Advanced Capstone: Full-Stack Monitoring Pipeline"
-description: "Deploy a complete application with CI/CD, IaC, and monitoring — then diagnose an intentional failure using everything you have learned"
+description: "Run a monitored Docker stack, investigate memory growth, review a CI workflow and compare Compose with OpenTofu."
 module: "Monitoring & Observability"
 moduleSlug: "08-monitoring"
 lessonSlug: "07-advanced-capstone"
@@ -19,115 +19,151 @@ left no monitoring, no dashboards, no alerting. Your mission: set up the full ob
 pipeline and diagnose the hidden problem.
 
 <Callout type="tip" title="The Course Finale">
-This is the final project of the course. Everything you have learned — Linux fundamentals,
-networking, Docker, CI/CD, IaC, and monitoring — comes together here. There are no
-step-by-step instructions. You have a brief, starter code, and a verification script.
+Bring the Docker networking, shell, CI and OpenTofu skills from earlier modules. The core investigation needs Docker Compose, a browser, `curl`, Bash and Python 3. OpenTofu is optional. Start from the repository root on a private development machine: Grafana grants anonymous admin access.
+
+Before reading the solution discussion, make a prediction: if a resource grows because of requests, what should happen when you stop sending them? Record evidence that would make you change your mind.
 </Callout>
 
 ## What You Will Build
 
-The capstone integrates all eight modules into a complete system:
+Your deliverable is an incident report backed by a working dashboard, not just four running containers. Use the supplied Express app and Prometheus, Grafana and Alertmanager configuration. Review the CI workflow and explain what it does **not** verify. Optionally compare a separate OpenTofu-managed deployment.
 
-- **Application layer:** Node.js API instrumented with prom-client (Docker, from Module 3)
-- **CI/CD pipeline:** GitHub Actions workflow that lints and builds the app (from Module 5)
-- **Infrastructure as Code:** OpenTofu config provisioning Prometheus via Docker provider (from Module 6)
-- **Monitoring:** Prometheus scraping app metrics, Grafana dashboards, Alertmanager routing (from Module 8)
-- **The Challenge:** An intentional failure hidden in the application that you must diagnose using your monitoring stack
-
-<InlineCheck id="advcap-q1" />
+Keep the evidence from three layers distinct: what the user observed, what the monitoring system measured, and what the source code can explain. A slow route and a rising chart are not necessarily the same bug.
 
 ### Architecture
 
-```
-[GitHub Actions CI]
-       |
-       v
-  [Docker Build]
-       |
-       v
-  [Docker Compose Stack]
-  +-----------+    +------------+    +---------+
-  |   App     |--->| Prometheus |--->| Grafana |
-  | (Node.js) |    | (scrape)   |    | (dash)  |
-  +-----------+    +------------+    +---------+
-       |                |
-       v                v
-  [/metrics]      [Alert Rules]
-                       |
-                       v
-                [Alertmanager]
-                       |
-                       v
-                [Webhook -> App logs]
-```
+Read the hostnames from the point of view of the caller. Which requests would break if you moved Prometheus and Alertmanager together to another Docker network?
 
-All four services run in a single Docker Compose network called `capstone`. Prometheus scrapes
-the app's `/metrics` endpoint every 15 seconds. Alert rules evaluate on the same interval.
-When an alert fires, Alertmanager routes it to a webhook receiver on the app itself — creating
-a visible notification loop without requiring Slack or PagerDuty credentials.
+<Walkthrough title="Who contacts whom in the capstone?" steps={[
+  {label: 'User', value: 'localhost:3000/slow', detail: 'From the host, request a response. The app records the route, status and elapsed time. Other services use the Compose name app, not your host loopback address.'},
+  {label: 'Scrape', value: 'app:3000/metrics · job="app"', detail: 'Every 15 seconds Prometheus requests measurements over the capstone network. The job label changed from monitored-app in the earlier stack.'},
+  {label: 'Display', value: 'Grafana → prometheus:9090', detail: 'Your browser opens localhost:3001. Grafana asks Prometheus for stored samples. You can lose Grafana without losing those samples.'},
+  {label: 'Evaluate', value: 'Prometheus → alertmanager:9093', detail: 'A separate 15-second schedule evaluates rules, even with the dashboard closed. Prometheus forwards firing alerts to Alertmanager.'},
+  {label: 'Deliver', value: 'POST app:3000/alert-webhook', detail: 'Alertmanager sends a notification back to the app. Inspect app logs while it is running. A dead app cannot report its own outage through this receiver.'}
+]} />
+
+Moving the middle two services together preserves their mutual connection. It breaks the scrape, the dashboard's data source and the return webhook unless you provide new routes and names. To debug a failure, name the caller before testing the address.
 
 <InlineCheck id="advcap-q8" />
 
 ## The Capstone Brief
 
+**Free the ports first.** From the repository root stop just the earlier lab if running. The two Compose projects publish the same ports. These commands preserve named volumes.
+
+```bash
+docker compose -f docker/monitoring/compose.yml --profile loki down
+cd docker/advanced-capstone
+```
+
+Keep this directory as your working directory. The app has a 256 MiB container limit and an intentional fault. Don't leave it running unattended. Capture the time range, export your dashboard and stop the stack when finished. If the app exits, inspect `docker compose ps -a`, `docker compose logs app` and the container state before restarting. An exit code alone does not establish that it ran out of memory.
+
+### Dashboard recipe
+
+In Grafana select **Prometheus → Code** and enter one expression per panel. These examples isolate `/`, `/slow` and a deliberately missing `/missing` route. Excluding `/health` and `/metrics` matters: Docker and Prometheus generate their own traffic even when you stop.
+
+**Traffic** (Time Series, requests/s):
+
+```promql
+sum by (route) (
+  rate(http_requests_total{job="app",route=~"/|/slow|/missing"}[1m])
+)
+```
+
+**Latency** (Time Series, seconds):
+
+```promql
+histogram_quantile(0.95,
+  sum by (le, route) (
+    rate(http_request_duration_seconds_bucket{job="app",route=~"/|/slow|/missing"}[1m])
+  )
+)
+```
+
+**Non-2xx response share** (Stat, Instant, Percent 0.0–1.0). The deliberate 404 demonstrates client errors, not backend failure. To isolate server errors, change only the status test to `status_code=~"5.."`. Expect a missing numerator if no such status series exists.
+
+```promql
+sum(rate(http_requests_total{job="app",route=~"/|/slow|/missing",status_code!~"2.."}[1m]))
+/
+sum(rate(http_requests_total{job="app",route=~"/|/slow|/missing"}[1m]))
+```
+
+**Memory pressure** (Time Series, Percent 0.0–1.0): use `process_resident_memory_bytes{job="app"} / (256 * 1024 * 1024)`. This compares process-resident memory with the container budget, an approximation. Compare with `docker stats --no-stream` for the container view. No capstone cAdvisor is running.
+
+**Why the short window?** One minute spans about four scrapes, so you'll see the traffic stop quickly. Use the time picker to revisit the load period if a later panel shows no data. A percentile of zero observations is undefined.
+
+### Investigation
+
 <ExerciseCard
   title="Advanced Capstone: Full-Stack Monitoring Pipeline"
   difficulty="Challenge"
-  scenario="You are the new DevOps engineer. The app works but users report mysterious slowness. Set up the full monitoring pipeline, build a Grafana dashboard showing the four golden signals, and find the problem hidden in the application metrics. No step-by-step guidance — use everything you have learned."
-  objective="Connect a Dockerized Node.js app to CI/CD, IaC, Prometheus, Grafana, and Alertmanager. Build a dashboard. Diagnose an intentional failure using PromQL. Write a postmortem."
+  scenario="Users report intermittent slowness. Build the four panels, vary one input at a time and explain which observations your diagnosis can and cannot account for."
+  objective="Collect a baseline, compare load with idle, connect a metric to code, and propose a verifiable prevention plan."
   challengePrompt="Deploy a Dockerized Node.js application with a complete observability pipeline: Prometheus scraping the app's /metrics endpoint, a Grafana dashboard showing the four golden signals, and Alertmanager routing to a webhook receiver. The application contains an intentional hidden failure that produces a distinctive metric signature. Identify the failure using PromQL, trace it to the source code, and write a blameless postmortem documenting the root cause as a system failure with concrete action items to prevent recurrence."
   steps={[
     {
       step: 1,
-      description: "Navigate to docker/advanced-capstone/ and read README.md for the full capstone brief."
+      description: "Read the brief and inspect the resolved Compose services. Identify which service has a memory limit and which ports face the host.",
+      command: "docker compose config"
     },
     {
       step: 2,
-      description: "Start the stack: docker compose up -d"
+      description: "Start the stack, note the time and confirm all four services. Look at service logs if one exits.",
+      command: "docker compose up -d && date -u && docker compose ps"
     },
     {
       step: 3,
-      description: "Verify all services are running: docker compose ps"
+      description: "Check the user path and inspect the metric names exported by the app. Which numbers can go down without a restart?",
+      command: "curl -fsS http://localhost:3000/health; curl -fsS http://localhost:3000/metrics | grep -E '^(nodejs_heap|process_resident)'"
     },
     {
       step: 4,
-      description: "Open Prometheus at http://localhost:9090 — check the Targets page to confirm the app is being scraped (status should show UP)"
+      description: "In Prometheus at localhost:9090, check Targets and execute this PromQL. Look for one successful app scrape before interpreting other metrics.",
+      command: `up{job="app"}`
     },
     {
       step: 5,
-      description: "Open Grafana at http://localhost:3001 — verify the Prometheus datasource is auto-provisioned (no login required)"
+      description: "Open localhost:3001, confirm the Prometheus data source works in Explore and build the four panels above. Capture a baseline before generating sustained load.",
+      command: "docker stats --no-stream $(docker compose ps -q app)"
     },
     {
       step: 6,
-      description: "Build a Grafana dashboard with 4 panels: request rate, P95 latency, error rate, and memory usage"
+      description: "Seed all three routes and allow a scrape. Expect 200, 200, 404. The slow response has a built-in delay; don't mistake that for a newly discovered failure.",
+      command: "for route in / /slow /missing; do curl -sS -o /dev/null -w '%{http_code} %{time_total} s\\n' http://localhost:3000$route; done; sleep 20"
     },
     {
       step: 7,
-      description: "Generate traffic: for i in $(seq 1 100); do curl -s http://localhost:3000/ > /dev/null; curl -s http://localhost:3000/slow > /dev/null; done"
+      description: "Record start and end times. Send 100 pairs of successful requests and ten deliberate 404s. Refresh after another scrape. Compare the measured non-2xx fraction with 10/210; scrape windows need not include the whole run.",
+      command: "date -u; for i in $(seq 1 100); do curl -fsS http://localhost:3000/ >/dev/null; curl -fsS http://localhost:3000/slow >/dev/null; if [ $((i % 10)) -eq 0 ]; then curl -sS http://localhost:3000/missing >/dev/null; fi; done; date -u"
     },
     {
       step: 8,
-      description: "Let the app run for 5-10 minutes. Watch your dashboard. Something is wrong — use PromQL to identify the issue."
+      description: "Stop sending requests. Watch the one-minute rate fall. During five to ten minutes of total observation, compare the memory graph with traffic and container usage. Stop early if near the limit. Did growth require your requests?",
+      command: "docker stats --no-stream $(docker compose ps -q app)"
     },
     {
       step: 9,
-      description: "Write the diagnostic PromQL query that proves the problem exists."
+      description: "Graph the app's heap gauge in Prometheus. Record a trough before, during and after traffic. Check process_start_time_seconds for restarts before comparing them. Save your own diagnostic expression and its units.",
+      command: `nodejs_heap_size_used_bytes{job="app"}`
     },
     {
       step: 10,
-      description: "Find the root cause in the source code (docker/advanced-capstone/app/app.js)."
+      description: "Inspect the Alerts page and localhost:9093. Compare a firing alert with the actual receiver logs. If there was no alert, inspect the threshold and duration rather than assuming notification failed.",
+      command: "docker compose logs --since 10m app alertmanager"
     },
     {
       step: 11,
-      description: "Write a postmortem document following the template from the Incident Response lesson (Module 8, Lesson 5)."
+      description: "Now read app/app.js. Find what allocates data, what retains it and what would release it. Distinguish the intentional route delay from behavior that continues at idle.",
+      command: "less app/app.js"
     },
     {
       step: 12,
-      description: "(Optional) Run tofu init && tofu apply in the iac/ directory to provision Prometheus via OpenTofu. Examine the state file it creates."
+      description: "Check the running stack. Passing confirms instrumentation, not your explanation. Save your dashboard and write a blameless report with a timeline, impact, mechanism and two owned prevention actions.",
+      command: "bash verify.sh"
     },
     {
       step: 13,
-      description: "Run bash verify.sh from the docker/advanced-capstone/ directory to check your progress."
+      description: "Capture final evidence and stop Compose. Continue with the deployment review and compare your diagnosis with the worked interpretation below.",
+      command: "docker compose down"
     },
   ]}
 >
@@ -145,10 +181,10 @@ a visible notification loop without requiring Slack or PagerDuty credentials.
       {
         title: "Prometheus Queries",
         items: [
-          { command: "up{job=\"monitored-app\"}", description: "Returns 1 when Prometheus successfully scrapes the target, 0 when the scrape fails", example: "Check Status > Targets for DOWN indicators" },
+          { command: `up{job="app"}`, description: "1 for a successful scrape, 0 for failure", example: "Inspect the last Target error for details." },
           { command: "rate(metric[5m])", description: "Computes the per-second rate of increase for a counter over a 5-minute window", example: "rate(http_requests_total[5m])" },
           { command: "histogram_quantile(0.95, sum(rate(bucket[5m])) by (le))", description: "Computes the 95th percentile latency from histogram bucket data", example: "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))" },
-          { command: "increase(metric[5m])", description: "Returns the total increase of a counter over 5 minutes rather than the per-second rate", example: "increase(nodejs_heap_used_bytes[5m])" },
+          { command: "deriv(gauge[5m])", description: "Fit a straight line to the last five minutes of a gauge and read its slope per second", example: `deriv(nodejs_heap_size_used_bytes{job="app"}[5m])` },
           { command: "process_resident_memory_bytes", description: "Gauge metric exposing the current resident memory size of the process in bytes", example: "Read directly without rate() — gauge values are meaningful raw" }
         ]
       },
@@ -165,14 +201,14 @@ a visible notification loop without requiring Slack or PagerDuty credentials.
         items: [
           { command: "tofu init", description: "Initializes an OpenTofu working directory and downloads required provider plugins", example: "Run from the iac/ directory" },
           { command: "tofu apply", description: "Creates or updates infrastructure resources defined in the OpenTofu configuration", example: "Creates Prometheus container via the Docker provider" },
-          { command: "bash verify.sh", description: "Runs the capstone verification script that checks all success criteria", example: "Run from docker/advanced-capstone/ directory" }
+          { command: "bash verify.sh", description: "Check service status and instrumentation; review the dashboard, workflow behavior and report yourself", example: "Run from docker/advanced-capstone/" }
         ]
       }
     ]}
   />
   <ScenarioQuestion
-    question="After letting the stack run for 10 minutes with generated traffic, you notice that process_resident_memory_bytes remains flat but increase(nodejs_heap_used_bytes[5m]) returns a consistently positive and growing value. What does this discrepancy tell you about the nature of the memory problem, and how does it point you toward the root cause in the application source code?"
-    answer="The discrepancy is diagnostic. process_resident_memory_bytes includes all memory the OS has allocated to the process — including pages that have been freed by the JavaScript garbage collector but not yet returned to the OS. A flat resident memory reading can mask a JavaScript heap leak because the OS keeps those pages allocated as a performance optimization. The growing increase(nodejs_heap_used_bytes[5m]) tells you that the JavaScript heap itself is growing continuously without being reclaimed by garbage collection, which happens when live object references accumulate and cannot be freed. This points directly to a module-scope data structure — an array or object — that is being populated on a timer or per-request without ever being cleared. The garbage collector cannot free those objects because the module-scope reference keeps them alive indefinitely."
+    question="A graph climbs while you generate traffic. What comparison distinguishes a background task from work triggered by user requests?"
+    answer="Stop your workload while keeping the process running. If the user-route rate falls to zero but the baseline keeps rising, look for timers and other background activity. Remember that scrapes and health checks still run. Confirm ownership in code."
   />
   <VerificationChecklist
     title="Success Criteria"
@@ -190,17 +226,17 @@ a visible notification loop without requiring Slack or PagerDuty credentials.
       {
         id: "adv-cap-03",
         label: "Grafana dashboard has panels for the four golden signals",
-        hint: "Open http://localhost:3001. Create a new dashboard with panels using: rate(http_requests_total[5m]) for traffic, histogram_quantile(0.95, ...) for latency, rate(http_requests_total{status_code=~'5..'}[5m]) for errors, and process_resident_memory_bytes for saturation"
+        hint: "Record units and labels on traffic, P95, non-2xx share and process memory relative to the container budget."
       },
       {
         id: "adv-cap-04",
-        label: "PromQL query identifies the memory leak (increase(nodejs_heap_used_bytes[5m]) is growing)",
-        hint: "In Prometheus, run: increase(nodejs_heap_used_bytes[5m]) — if this value is consistently positive and growing, you have found the symptom. Compare it to a healthy process where heap should fluctuate but not trend upward indefinitely."
+        label: "A heap graph and a gauge trend query compare load with idle for the same process",
+        hint: "Graph nodejs_heap_size_used_bytes and its five-minute deriv() slope. Check whether low points rise after garbage collection."
       },
       {
         id: "adv-cap-05",
-        label: "Root cause identified: leakStore array in app.js accumulating objects via setInterval",
-        hint: "Open docker/advanced-capstone/app/app.js and look for a module-scope array. A setInterval calling a function that pushes objects onto that array runs every second. Those objects are never removed, so memory grows without bound."
+        label: "Source code explains why allocations remain reachable even without user traffic",
+        hint: "Trace timer callbacks to the collections they modify. Look for a limit or removal policy."
       },
       {
         id: "adv-cap-06",
@@ -211,78 +247,99 @@ a visible notification loop without requiring Slack or PagerDuty credentials.
   />
 </ExerciseCard>
 
+## Interpret your evidence
+
+A **heap** is the region in which JavaScript stores objects. The **garbage collector** (GC) reclaims space for objects the program can no longer reach. **RSS** is the process's memory currently resident in RAM, including more than the used JavaScript heap. The runtime can reuse already resident space, so heap and RSS need not move together.
+
+Imagine a gauge sampled every minute reads 12, 19, 15, 23, 18 MiB. It drops twice, but the low points climb from 12 to 15 to 18. `increase()` and `rate()` would treat drops as counter resets and overstate growth. Instead try:
+
+```promql
+deriv(nodejs_heap_size_used_bytes{job="app"}[5m])
+```
+
+`deriv` fits a straight line through the samples. Its slope is **bytes per second**. A slope of 60,000 B/s corresponds to about 18 million additional bytes over 300 seconds if sustained. A steady positive slope need not itself get bigger. The capstone `HeapGrowthAnomaly` rule watches for more than 50,000 B/s for three minutes; `HighMemoryUsage` watches RSS above 200,000,000 bytes for two minutes. Either is a reason to investigate, not proof of a leak.
+
+<InlineCheck id="advcap-q1" />
+
+### Why a timer matters
+
+Predict what a collector can reclaim after a timer callback returns. Is the local variable going out of scope enough?
+
+<Walkthrough title="Follow one object past the end of a callback" steps={[
+  {label: 'Allocate', value: '100 objects per tick', detail: 'About once a second setInterval calls simulateLeak. Each iteration makes an object containing an ID, timestamp and a string from 1,024 bytes encoded as hexadecimal.'},
+  {label: 'Retain', value: 'leakStore.push(object)', detail: 'The callback appends a reference to the module-level array. The active timer keeps the callback reachable, and that callback still needs the array.'},
+  {label: 'Collect', value: 'Old entries are still reachable', detail: 'Temporary buffers may be reclaimed, but the array still points to every stored object and its string. No eviction or size limit removes old references.'},
+  {label: 'Repeat', value: 'About 6,000 entries per minute', detail: 'The timer does not depend on incoming requests. Five minutes gives about 30,000 entries if callbacks run on schedule. Each string has 2,048 hex characters; exact RAM use depends on runtime representation and overhead.'}
+]} />
+
+The reference path explains **unbounded retention**. GC pauses can delay requests, but `/slow` already waits 100–499 ms by design. Without timings showing that pauses align with additional delays, report the cause of the memory growth as confirmed and the reported slowness as a separate, unconfirmed link. Memory exhaustion can also end the process before a rule finishes pending.
+
+<InlineCheck id="advcap-q2" />
+
+### What the automated checks miss
+
+`bash verify.sh` checks service status, scrape success, Grafana health, the presence of rules and a heap series, and whether the workflow file exists. It can skip optional OpenTofu state. It cannot see your reasoning or prove that a dashboard, an alert delivery or a CI run worked.
+
 <InlineCheck id="advcap-q7" />
 
-## Skills Integrated
+## Deployment review
 
-<Callout type="deep-dive" title="Eight Modules in One Project">
-Count the modules you are applying in this capstone:
+**CI:** Inspect `.github/workflows/ci.yml` under `docker/advanced-capstone` alongside `app/package.json`. The build depends on the lint-and-test job, but both npm scripts only print success messages. The example is nested, so GitHub Actions won't discover it at this location. In a repository you control, put the workflow under the repository root's `.github/workflows/`, preserving its app paths, and replace those scripts with actual checks before relying on it. The image build uses `push: false`; nothing deploys to your machine. A useful regression check would run many timer ticks and assert that retained entries stay bounded.
 
-1. **Linux Fundamentals** — reading logs, understanding processes, memory management concepts
-2. **Networking** — HTTP endpoints, port mapping, DNS resolution between containers (app resolves to `app:3000` inside the Compose network)
-3. **Docker** — Compose stack with 4 services, multi-stage Dockerfile, HEALTHCHECK, resource limits (`mem_limit: 256m`)
-4. **System Administration** — service management, log analysis, resource monitoring
-5. **CI/CD** — GitHub Actions pipeline for linting and building the container image
-6. **Infrastructure as Code** — OpenTofu provisioning Docker resources using the kreuzwerker/docker provider
-7. **Cloud Fundamentals** — the local Docker setup maps directly to what cloud engineers do with managed Kubernetes, CloudWatch, and Terraform
-8. **Monitoring** — Prometheus metrics, PromQL queries, Grafana dashboards, Alertmanager routing, incident response and postmortem writing
+**Infrastructure as code:** `iac/main.tf` creates a separate Docker network and a Prometheus container, not the four-service stack. Review the plan after stopping Compose. If using this optional exercise, check your Docker context first and proceed only against your private local daemon. Review each proposed change before approving it.
 
-This is what real-world DevOps looks like. Not one tool, not one module — the whole stack working together.
-</Callout>
+```bash
+docker context show
+cd iac
+tofu init
+tofu plan
+tofu apply
+tofu state list
+tofu output prometheus_url
+```
+
+The default published port is 9090, also used by Compose. A different port avoids a bind conflict but doesn't connect networks. On the separate network, expect a Prometheus self-scrape but no reachable `app:3000` or `alertmanager:9093`. Compare Targets with your earlier result. Keep state private. After reviewing that only your exercise resources are managed, remove them:
+
+```bash
+tofu destroy
+cd ..
+```
 
 <InlineCheck id="advcap-q5" />
 
-## Quick Reference
+## Hand off the incident
 
-<QuickReference title="Capstone Module-to-Skill Map">
-  | Module | Key Skill Used in Capstone | Where It Appears |
-  |--------|---------------------------|------------------|
-  | 01 — Linux Fundamentals | Process management, shell scripting | verify.sh, reading Docker logs, diagnosing the leak |
-  | 02 — Networking | Port mapping, DNS between services | `app:3000` in prometheus.yml, `prometheus:9090` in Grafana |
-  | 03 — Docker | Compose, Dockerfile, health checks | compose.yml, app/Dockerfile with mem_limit |
-  | 04 — System Administration | Resource monitoring, log analysis | Watching memory metrics, docker compose logs |
-  | 05 — CI/CD | GitHub Actions pipeline | .github/workflows/ci.yml lint + build workflow |
-  | 06 — Infrastructure as Code | OpenTofu Docker provider | iac/main.tf provisioning Prometheus container |
-  | 07 — Cloud Fundamentals | Cloud-local mapping | Understanding how this stack maps to ECS/GKE/AKS |
-  | 08 — Monitoring | Prometheus, Grafana, Alertmanager, postmortem | The entire capstone monitoring stack |
-</QuickReference>
+Use your own observations for the report. A defensible handoff separates the following:
+
+- **Impact:** report measured latency and memory pressure. Don't invent an outage or a user count.
+- **Timeline:** record deployment, baseline, load, idle, alert and shutdown times. Mark anything you didn't observe.
+- **Root cause:** the timer holds a growing collection reachable. Restarting releases the process memory but restarts the same faulty behavior.
+- **Actions:** for example, the API owner removes the unnecessary timer by Friday and adds a bounded-retention test. The on-call lead tests an independent receiver by the next drill. Specify how to verify each change.
 
 <InlineCheck id="advcap-q4" />
-<Callout type="tip" title="Congratulations on Completing Learn Systems">
-You have built the entire stack from bare Linux concepts to production monitoring. Every tool
-you used — Docker, Prometheus, Grafana, OpenTofu, GitHub Actions — is the same toolchain used
-by real DevOps teams at companies ranging from startups to large enterprises.
 
-The difference between a junior and senior engineer is not knowing more tools; it is
-understanding WHY each tool exists and HOW it works under the hood. You now have that
-foundation. The memory leak you diagnosed in this capstone is a real class of production
-incident that has caused outages at companies you use every day. You found it with PromQL and
-identified the root cause in source code — that is real observability work.
+### Carry this into your own application
 
-What comes next is practice. Pick a personal project, instrument it, and watch the metrics.
-Build a pipeline for something you care about. Provision infrastructure with code and
-understand what `tofu apply` is actually doing to your containers and networks. The tools are
-the same — the skill is in using them deliberately.
-</Callout>
+Take one route you maintain. Name the caller and network boundary, what the process retains, how the container constrains it, which deployment check could catch a regression and which observation would prove recovery. In a cloud deployment, replace Docker names with the actual service discovery mechanism, inspect the managed resource limits and check who owns the notification path. The same reasoning connects all eight modules even when the tools change.
 
 export const quiz = [
   {
     id: "advcap-q1",
-    question: "After running the capstone stack for 10 minutes, increase(nodejs_heap_used_bytes[5m]) returns a consistently positive and growing value, but process_resident_memory_bytes is flat. What does this discrepancy reveal about the nature of the problem?",
-    options: ["The application has a network bottleneck, not a memory issue", "The JavaScript heap is growing continuously (a leak) but the OS has not yet reclaimed freed pages, masking the heap growth in resident memory — the growing increase() value is the reliable signal", "Both metrics confirm there is no memory leak — flat resident memory means everything is healthy", "Prometheus is scraping the wrong instance and the metrics are from a different container"],
+    question: "The low points of a Node app's used JavaScript heap rise during steady load while process RSS stays flat. What can you conclude?",
+    options: ["This proves a network bottleneck", "Heap use may grow within already resident memory. Investigate retained objects before concluding there is a leak", "Flat RSS rules out a leak", "Prometheus must be scraping the wrong instance"],
     correctIndex: 1,
-    explanation: "process_resident_memory_bytes includes OS-allocated pages that the garbage collector has freed but the OS has not yet reclaimed, creating a lagging indicator. increase(nodejs_heap_used_bytes[5m]) measures the live JavaScript heap directly — consistent positive growth means live object references are accumulating and garbage collection cannot free them, the signature of a leak.",
+    explanation: "Resident memory includes more than the used heap. Confirm a rising baseline across collections, compare against traffic and inspect which references remain reachable.",
   },
   {
     id: "advcap-q2",
-    question: "You discover a module-scope array in app.js populated every second by setInterval without ever being cleared. Users see intermittent slowness every few minutes. Connect the source code to the symptom: why does the slowness appear intermittently rather than continuously?",
+    question: "A timer keeps appending objects to an unbounded JavaScript array. Which mechanism could explain intermittent latency spikes as the heap grows?",
     options: ["The setInterval runs on a separate thread that only occasionally blocks the main thread", "JavaScript garbage collection runs periodically, causing brief pauses (GC pressure) when the heap grows large enough to trigger a major collection cycle — these pauses manifest as latency spikes", "The container hits the CPU limit every few minutes and throttles", "Docker network congestion causes periodic delays unrelated to the application"],
     correctIndex: 1,
-    explanation: "As the leakStore array grows, the heap accumulates more objects. Periodically the V8 garbage collector triggers a major (full) collection, which pauses JavaScript execution. These GC pause events manifest as latency spikes visible in P95 metrics. Between GC cycles, the app runs normally — explaining the intermittent pattern.",
+    explanation: "Some garbage collection phases pause JavaScript execution. Compare pause timing with latency before attributing a specific slowdown to GC.",
   },
   {
     id: "advcap-q3",
-    question: "Your capstone Alertmanager is configured with a webhook receiver pointing to http://app:3000/alert-webhook. up{job=\"monitored-app\"} drops to 0, the AppDown alert fires after 1 minute, but you never see a webhook log in the app container. What is the most likely explanation?",
+    question: "Alertmanager posts to http://app:3000/alert-webhook. You stop that same app container, AppDown fires, and there is no new webhook log while it is stopped. Why?",
     options: ["Alertmanager cannot send webhooks to the same Docker network as Prometheus", "Because the app is down (up == 0), the webhook target http://app:3000/alert-webhook is also unreachable — Alertmanager cannot deliver the notification to a dead service", "Alertmanager only sends webhooks when there are multiple alerts grouped together", "The AppDown alert uses a different receiver that does not include webhook_configs"],
     correctIndex: 1,
     explanation: "When the app container is down, its HTTP server is also down. Alertmanager tries to POST to http://app:3000/alert-webhook but the connection is refused because the same process handling the webhook endpoint is the one that is unreachable. This is a known limitation of self-referential webhook patterns — in production, the webhook target must be an independent service.",
@@ -292,14 +349,14 @@ export const quiz = [
     question: "A teammate reviewing your capstone postmortem says the action item \"Fix the memory leak\" is sufficient. Why is this not a good action item, and what would make it better?",
     options: ["The action item is too short — it needs a longer description of the technical fix", "\"Fix the memory leak\" is vague, not assignable, and does not prevent recurrence in new code — better action items would be specific technical changes like adding a heap growth alert rule and requiring load tests in CI that fail on memory growth trends", "Action items in a postmortem should only describe what happened, not future work", "The postmortem should not include action items for code that is being deprecated"],
     correctIndex: 1,
-    explanation: "Good postmortem action items are concrete, assignable, and prevent recurrence at the system level. \"Fix the memory leak\" addresses one instance but does not prevent the same class of bug from appearing again. Better items: add increase(nodejs_heap_used_bytes[5m]) alert rule, add a CI load test with memory growth assertion, update code review checklist to flag module-scope collections modified on timers.",
+    explanation: "Name the owner, deadline, change and test. For example: the API owner removes the timer and verifies bounded retained entries across repeated ticks by Friday.",
   },
   {
     id: "advcap-q5",
-    question: "The capstone uses OpenTofu with the kreuzwerker/docker provider. What does tofu apply actually do in this context?",
+    question: "An OpenTofu plan declares a Prometheus container and network through the kreuzwerker/docker provider. What does approving tofu apply do?",
     options: ["It compiles the Node.js application into a Docker image", "It reads the OpenTofu configuration describing Docker resources and creates or updates those containers to match the declared state, using the Docker socket API", "It pushes the Docker image to Docker Hub", "It runs docker compose up with the generated configuration"],
     correctIndex: 1,
-    explanation: "OpenTofu (and Terraform) providers are plugins that translate HCL resource declarations into API calls. The kreuzwerker/docker provider talks to the Docker daemon via the Docker socket to create, update, or destroy containers and networks as declared in main.tf. The result is identical infrastructure to docker compose but managed through IaC state.",
+    explanation: "The provider issues Docker API calls for the declared resources and records the managed objects in state. Other Compose services do not automatically join this network.",
   },
   {
     id: "advcap-q6",
@@ -310,24 +367,24 @@ export const quiz = [
   },
   {
     id: "advcap-q7",
-    question: "You run verify.sh and it reports that advcap-04 failed: the heap metric is not growing. You just started the stack. What is the most likely reason and what should you do?",
-    options: ["The memory leak was accidentally fixed in a recent commit to app.js", "The stack needs time and traffic to accumulate heap growth — generate traffic with curl loops and wait several minutes before rerunning verify.sh, since increase() over 5 minutes needs at least 5 minutes of data", "Prometheus is not scraping the correct /metrics endpoint on the app container", "nodejs_heap_used_bytes is not exported by prom-client by default"],
+    question: "A verification script finds a heap gauge in Prometheus. The process just started. What else is needed to diagnose a possible memory leak?",
+    options: ["A second successful script run alone", "Compare low points across several collections under load and at idle, then inspect what code retains", "Wait for a failed scrape to prove a leak", "Apply rate() to the heap gauge and treat every drop as a reset"],
     correctIndex: 1,
-    explanation: "increase(nodejs_heap_used_bytes[5m]) requires at least 5 minutes of data to compute a 5-minute increase. A freshly started stack has no historical data for this window. Generate continuous traffic to keep the setInterval running, wait 5-10 minutes, then re-verify. The metric window must be fully populated for the query to return a meaningful value.",
+    explanation: "Metric presence confirms instrumentation. Trend estimation needs multiple samples, and diagnosing retention requires observations across time plus evidence of which objects remain reachable.",
   },
   {
     id: "advcap-q8",
-    question: "The capstone architecture connects app, prometheus, grafana, and alertmanager in a single Docker Compose network. What would happen if you split prometheus and alertmanager into a separate Docker Compose project without linking the networks?",
-    options: ["No impact — Docker service names are globally resolvable across all Compose projects", "Prometheus could no longer reach the app to scrape /metrics, and Alertmanager could not receive firing alerts from Prometheus, because Docker DNS only resolves service names within the same network", "The alert rules would continue to fire but notifications would stop", "Grafana would lose its Prometheus datasource but alerts would still work"],
+    question: "Four services use Docker service names. Prometheus and Alertmanager move together to an isolated network; the app and Grafana stay behind. What changes?",
+    options: ["All Compose names remain globally resolvable", "Prometheus can still reach Alertmanager, but loses the app target; Grafana loses Prometheus and the webhook loses the app", "Only notifications stop", "Only Grafana loses its data source"],
     correctIndex: 1,
-    explanation: "Docker Compose creates an isolated network per project by default. Service names only resolve to container IPs within the same network. Splitting into two projects without an explicit shared network means Prometheus cannot reach app:3000 to scrape, and Prometheus cannot deliver alerts to alertmanager:9093. All cross-project communication would fail.",
+    explanation: "Service names resolve over shared Docker networks. Prometheus and Alertmanager still share one, but connections across the two isolated groups no longer work by service name.",
   },
   {
     id: "advcap-q9",
-    question: "Given that the memory leak is caused by a module-scope array accumulating objects via setInterval, identify the PromQL query that would be MOST diagnostic for detecting this specific class of problem in production.",
-    options: ["rate(http_requests_total[5m]) > 100", "increase(nodejs_heap_used_bytes[5m]) > 0 sustained over multiple 5-minute windows", "process_resident_memory_bytes > 200000000", "up{job=\"monitored-app\"} == 0"],
+    question: "Which PromQL query estimates the trend in used JavaScript heap bytes per second over five minutes, allowing for real decreases during garbage collection?",
+    options: ["rate(http_requests_total[5m])", "deriv(nodejs_heap_size_used_bytes[5m])", "process_resident_memory_bytes > 200000000", "increase(nodejs_heap_size_used_bytes[5m])"],
     correctIndex: 1,
-    explanation: "A module-scope leak produces a monotonically growing heap that never decreases between GC cycles. increase(nodejs_heap_used_bytes[5m]) being consistently positive across multiple consecutive windows is the definitive signal — it shows the heap is growing each period rather than fluctuating around a stable baseline, which is expected healthy GC behavior.",
+    explanation: "deriv() estimates a slope from gauge samples. A positive trend is a clue, not proof; compare several windows without restarts and inspect object ownership.",
   },
 ]
 

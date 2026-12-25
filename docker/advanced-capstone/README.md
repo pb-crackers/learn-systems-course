@@ -22,12 +22,12 @@ can reproduce. Your job:
 - `grafana/` — Grafana with auto-provisioned Prometheus datasource
 - `alertmanager/` — Alert routing config
 - `iac/` — OpenTofu config to provision Prometheus via Docker provider
-- `.github/workflows/ci.yml` — CI pipeline (lint + build)
+- `.github/workflows/ci.yml` — example CI workflow, not active from this subdirectory. The sample lint and test scripts only print messages.
 - `compose.yml` — Docker Compose stack
 
 ## Steps
 
-1. Start the stack: `docker compose up -d`
+1. From `docker/advanced-capstone/`, start the stack on a private development machine: `docker compose up -d`. Stop the earlier monitoring stack first; it uses the same ports.
 2. Verify all services are running: `docker compose ps`
 3. Open Prometheus at http://localhost:9090 — check Targets page
 4. Open Grafana at http://localhost:3001 — verify Prometheus datasource
@@ -35,13 +35,15 @@ can reproduce. Your job:
    memory usage
 6. Let the app run for 5-10 minutes. Watch the metrics.
 7. Something is wrong. Find it with PromQL.
-8. Write the diagnostic PromQL query that proves the issue.
+8. Save a PromQL query and explain what the trend suggests. Check source code before drawing a conclusion.
 9. Identify the root cause in the source code.
 10. Write a postmortem document.
 
 ## Verification
 
-Run `bash verify.sh` from the project root to check your progress.
+Run `bash verify.sh` from `docker/advanced-capstone/` to check the services and instrumentation, not the diagnosis. If you try the optional separate OpenTofu deployment while Compose is running, use a free port (for example `tofu plan -var='prometheus_port=9091'` and the same variable for apply and destroy). It does not share the Compose network.
+
+Stop the lab with `docker compose down` after capturing your evidence. The app is deliberately faulty and can exhaust its memory limit.
 
 ## Hints (only if stuck)
 
@@ -52,7 +54,7 @@ Watch memory-related metrics. Is anything growing without bound?
 
 <details>
 <summary>Hint 2: The PromQL query</summary>
-Try: increase(nodejs_heap_used_bytes[5m])
+Graph `nodejs_heap_size_used_bytes{job="app"}` and `deriv(nodejs_heap_size_used_bytes{job="app"}[5m])`. The first is a gauge in bytes. The second fits a trend in bytes per second. Garbage collection can make the gauge drop; avoid counter functions such as `increase()` here.
 </details>
 
 <details>

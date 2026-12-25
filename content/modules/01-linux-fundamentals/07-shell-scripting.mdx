@@ -13,7 +13,7 @@ tags: ["bash", "scripting", "automation", "functions", "error-handling"]
 
 ## Overview
 
-You need to provision 50 identical servers. Doing it manually means 50 chances for human error — a missed step, a typo, a wrong value in one environment variable. A well-written shell script does it identically every time, handles errors gracefully, and leaves a log of exactly what happened. Shell scripting transforms one-time manual operations into repeatable, auditable automation. That's the foundation of every CI/CD pipeline, every deployment script, every infrastructure management tool.
+A script that installs a configuration has three audiences. Another program needs a status code, an operator needs diagnostics, and the next command may need output bytes. Keep them separate. Work in Bash, not `sh`; recall that zero means success and that the shell expands arguments before running a command.
 
 ## How It Works
 
@@ -28,7 +28,7 @@ A shell script is a text file containing bash commands. The first line tells the
 echo "Hello from a script"
 ```
 
-The `#!` is called a **shebang**. When the kernel sees it, it reads the rest of the first line as the interpreter path and runs the file through it.
+When you execute `./myscript.sh`, Linux recognizes the **shebang** (`#!`), starts `/usr/bin/env` with `bash` as an argument and passes the script path. The env program finds Bash. Running `bash myscript.sh` instead chooses the interpreter yourself and only requires that Bash can read the script.
 
 **Why `#!/usr/bin/env bash` instead of `#!/bin/bash`?**
 
@@ -65,13 +65,15 @@ readonly MAX_RETRIES=3
 # Local variables — only inside functions (covered in Functions section)
 ```
 
-<Callout type="warning" title="Spaces Around = Are a Syntax Error">
+<Callout type="warning" title="Spaces around = turn assignment into a command">
 `NAME = "alice"` is not assignment — bash interprets it as running a command named `NAME` with arguments `=` and `"alice"`. Assignment in bash requires NO spaces: `NAME="alice"`. This is one of the most common errors in shell scripting.
 </Callout>
 
 <InlineCheck id="script-q1" />
 
 ### Conditionals: if/elif/else
+
+Unlike Python’s `if value:`, Bash `if` runs a **command** and tests its status. Try `if false; then echo yes; else echo no; fi`. The command `false` returns 1, so the result is `no`. The brackets below are also a command; leave spaces around them.
 
 ```bash filename="conditionals.sh"
 #!/usr/bin/env bash
@@ -85,7 +87,7 @@ if [ -f "$FILE" ]; then
 elif [ -d "$FILE" ]; then
   echo "$FILE is a directory"
 else
-  echo "$FILE does not exist"
+  echo "$FILE is inaccessible, absent or a different file type"
 fi
 
 # Numeric comparison
@@ -100,7 +102,7 @@ if [ "$STATUS" = "running" ]; then
 fi
 ```
 
-**`[` vs `[[`:** The single `[` is an external command (a POSIX-compatible test utility). The double `[[` is a bash keyword with more features and safer behavior.
+**`[` vs `[[`:** Bash supplies `[` as a builtin (an external version also exists). Its final argument must be `]`. Bash parses `[[ ... ]]` directly, so it can recognize extra operators.
 
 | Feature | `[ ]` | `[[ ]]` |
 |---------|-------|---------|
@@ -139,11 +141,12 @@ Prefer `[[ ]]` in bash scripts. Use `[ ]` only when writing for `sh` (POSIX port
 # for loop — iterating over a list
 for server in web01 web02 web03; do
   echo "Checking $server..."
-  ping -c 1 "$server" > /dev/null && echo "$server: OK" || echo "$server: UNREACHABLE"
+  printf 'probe target: %s\n' "$server"
 done
 
 # for loop — iterating over files
 for logfile in /var/log/*.log; do
+  [[ -f "$logfile" ]] || continue  # skip an unmatched literal pattern
   echo "Processing: $logfile"
 done
 
@@ -152,34 +155,27 @@ for ((i = 1; i <= 5; i++)); do
   echo "Iteration $i"
 done
 
-# while loop — condition-based
-RETRIES=0
-MAX=3
-while [ $RETRIES -lt $MAX ]; do
-  RETRIES=$((RETRIES + 1))
-  echo "Attempt $RETRIES..."
-  # Try something that might fail
-  curl -s https://api.example.com/health && break
+# while repeats on success; until repeats on failure.
+tries=0
+while [[ $tries -lt 3 ]]; do
+  tries=$((tries + 1))
+  echo "Attempt $tries"
 done
-
-# until loop — runs until condition is TRUE (opposite of while)
-until ping -c 1 db.internal > /dev/null 2>&1; do
-  echo "Waiting for database..."
-  sleep 5
+until [[ $tries -eq 0 ]]; do
+  tries=$((tries - 1))
 done
-echo "Database is reachable"
 ```
 
 <Callout type="tip" title="Safe Line-by-Line File Reading">
 The safest pattern for reading a file line by line in bash is:
 
 ```bash
-while IFS= read -r line; do
+while IFS= read -r line || [[ -n $line ]]; do
   echo "Line: $line"
 done < /path/to/file
 ```
 
-`IFS=` prevents leading/trailing whitespace from being stripped. `-r` prevents backslash interpretation. Without these, lines with leading spaces or backslashes are mangled. This pattern handles files with unusual content correctly.
+`IFS=` preserves leading and trailing spaces. `-r` preserves backslashes. A final line without a newline makes `read` report failure even though it captured text; the extra test processes that last fragment. This pattern is for text, not arbitrary binary data.
 </Callout>
 
 Use `break` to exit a loop early. Use `continue` to skip the rest of the current iteration and move to the next.
@@ -207,12 +203,12 @@ validate_input() {
     return 1  # non-zero exit code = failure
   fi
 
-  if [[ ! "$input" =~ ^[0-9]+$ ]]; then
-    echo "Error: '$input' is not a number" >&2
+  if [[ ! "$input" =~ ^[0-9]{1,3}$ ]]; then
+    echo "Expected one to three decimal digits" >&2
     return 1
   fi
 
-  if (( input < min || input > max )); then
+  if (( 10#$input < min || 10#$input > max )); then
     echo "Error: $input is not in range [$min, $max]" >&2
     return 1
   fi
@@ -229,15 +225,11 @@ else
 fi
 
 # Functions return STRINGS via stdout, not via return value
-get_server_ip() {
-  local hostname="$1"
-  # Return a value by printing it
-  echo "192.168.1.$(( RANDOM % 254 + 1 ))"
+report_name() {
+  printf '%s-report.txt\n' "$1"
 }
-
-# Capture string return value with command substitution
-SERVER_IP=$(get_server_ip "web01")
-echo "Server IP: $SERVER_IP"
+name=$(report_name "web01")
+printf 'Report: %s\n' "$name"
 ```
 
 **Important:** `return` only returns an exit code (0-255), not a string. To return a string from a function, print it to stdout and capture it with `$()`. This is a fundamental bash pattern.
@@ -246,7 +238,7 @@ echo "Server IP: $SERVER_IP"
 
 ### Error Handling: set -euo pipefail
 
-The most important line in any production bash script:
+A useful starting policy for this lab, not exception handling:
 
 ```bash filename="robust-script.sh"
 #!/usr/bin/env bash
@@ -257,23 +249,38 @@ Each flag changes bash's default (lenient) error behavior:
 
 | Flag | Default behavior | With flag |
 |------|-----------------|-----------|
-| `-e` | Script continues after a failing command | Script exits immediately on any non-zero exit code |
+| `-e` | Continues after failure | Exits on an unhandled failure in many contexts, not tests such as `if` |
 | `-u` | Unset variables expand to empty string silently | Unset variables cause an immediate exit with error |
-| `-o pipefail` | Pipeline exit code = last command's exit | Pipeline exit code = first non-zero exit in pipeline |
+| `-o pipefail` | Last stage’s status | Rightmost failing stage’s status, or zero |
 
-Without `set -euo pipefail`, a broken script will happily continue past errors, applying later steps to a partially-broken state. With it, the script fails loudly at the first problem.
+A search with `grep` has three outcomes. Predict whether a missing file should produce the same report as a readable file containing no matches.
 
-**Example of what `-u` catches:**
+<Walkthrough title="Treat no matches differently from an error" steps={[
+  {label: 'Test', value: 'if grep -F ERROR app.log; then', detail: 'The if condition explicitly tests status. Bash does not terminate here because of set -e.'},
+  {label: 'Matched', value: 'status 0', detail: 'grep prints matching lines. The then branch can record success separately on stderr.'},
+  {label: 'Not found', value: 'status 1', detail: 'In else, save $? immediately. One means no matching lines, a valid empty report.'},
+  {label: 'Failed', value: 'status 2', detail: 'GNU grep reports a read or syntax error. Preserve that failure so the caller does not trust an empty report.'}
+]} />
+
+```bash
+if grep -F ERROR app.log; then
+  echo 'matches found' >&2
+else
+  rc=$?
+  if [[ $rc -ne 1 ]]; then exit "$rc"; fi
+  echo 'no matches' >&2
+fi
+```
+
+`grep ... || true` discards **both** nonzero outcomes. The left side of `||` is another exception to `-e`. A function invoked as an `if` test can also run with `-e` suppressed inside it. Explicitly check essential operations in such functions.
+
+`-u` catches an **unset** variable, not a defined but empty one. This harmless probe rejects both; it does not validate that a nonempty path is safe.
 
 ```bash
 #!/usr/bin/env bash
-# Without set -u:
-echo "Backup dir: $BACKUP_DIR"  # prints: Backup dir:  (silently empty!)
-rm -rf "$BACKUP_DIR"/*           # rm -rf /* — deletes everything if BACKUP_DIR is empty!
-
-# With set -u:
-# script: line 2: BACKUP_DIR: unbound variable
-# Script exits before the dangerous rm runs
+set -u
+: "${BACKUP_DIR:?provide a nonempty backup directory}"
+printf 'Destination: %s\n' "$BACKUP_DIR"
 ```
 
 <InlineCheck id="script-q3" />
@@ -289,12 +296,14 @@ set -euo pipefail
 # Create a temporary directory
 TMPDIR=$(mktemp -d)
 
-# Register cleanup — runs on EXIT (normal or error), INT (Ctrl+C), TERM (kill)
+# Register cleanup once; the signal traps request an exit
 cleanup() {
   echo "Cleaning up $TMPDIR..."
   rm -rf "$TMPDIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Do work using the temp directory
 cp /etc/hosts "$TMPDIR/hosts.bak"
@@ -305,12 +314,13 @@ echo "Processing..."
 ```
 
 <Callout type="deep-dive" title="trap ERR with Stack Trace">
-For debugging, add a trap on ERR to print a stack trace when a command fails:
+For debugging, use `set -E` to inherit an ERR trap in functions. ERR has exceptions much like `-e`. EXIT is distinct: Bash runs it on normal or explicit exit and on an exit caused by `-e`. Neither trap can run after SIGKILL or power loss.
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
+set -E
 err_handler() {
   echo "Error on line $1" >&2
   echo "Stack trace:" >&2
@@ -336,7 +346,7 @@ Bash provides special variables for accessing command-line arguments:
 | `$0` | Script name itself |
 | `$1`, `$2`, ... | Positional arguments |
 | `$#` | Number of arguments passed |
-| `$@` | All arguments as separate words |
+| `$@` | Unquoted expansion can split and expand patterns again |
 | `"$@"` | All arguments, each properly quoted |
 
 **Always use `"$@"` (quoted) when forwarding arguments.** Without quotes, arguments with spaces get split:
@@ -385,7 +395,7 @@ set -x
 set +x
 ```
 
-`bash -x` prints each command with a `+` prefix before executing it, with all variables expanded. It's the fastest way to see exactly what your script is doing.
+`bash -x` shows expanded arguments with a `+` prefix. Avoid tracing secrets into logs. `bash -n` parses syntax but cannot tell you whether a path exists or permissions allow a write.
 
 <TerminalBlock
   title="bash — debugging with set -x"
@@ -400,6 +410,41 @@ set +x
   ]}
 />
 
+### Worked deployment: protect the previous version
+
+Use this in the disposable lab only. Predict which file remains if the backup copy fails. The config here deliberately contains just one non-secret version line and has one writer. Stage the replacement beside it so the final rename stays on one filesystem.
+
+```bash filename="deploy.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+log() { printf '%s\n' "$*" >&2; }
+usage() { log "usage: $0 /etc/myapp/config.env X.Y.Z"; exit 2; }
+[[ $# == 2 ]] || usage
+[[ $1 == /etc/myapp/config.env && -f $1 ]] || usage
+[[ $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
+config=$1
+backup() {
+  local stamp copy
+  stamp=$(date +%Y%m%d-%H%M%S)
+  copy=$(mktemp "$config.$stamp.XXXXXX")
+  cp -- "$config" "$copy"
+  log "backup: $copy"
+}
+stage=$(mktemp -d /etc/myapp/stage.XXXXXX)
+cleanup() { rm -rf -- "$stage"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+printf 'version=%s\n' "$2" > "$stage/config.env"
+backup
+mv -- "$stage/config.env" "$config"
+log "installed $2"
+```
+
+The standalone `backup` call is not an `if` test. A failed copy exits before `mv`, so the live config still has its original contents. The EXIT trap removes only the staging directory. A failed backup may leave a partial backup file; trust the success log only after checking the exit status. A same-filesystem rename changes what new opens see, not existing descriptors. This teaching script does not promise power-loss durability or preserve custom ownership and permissions.
+
+**Exit:** Explain why a printed success message, an exit status and a new file are three different observations. Next, process the output of many commands without losing the distinction between no matches and failure.
+
 ## Hands-On Exercise
 
 <ExerciseCard
@@ -411,7 +456,7 @@ set +x
     {
       step: 1,
       description: "Start a container to work in.",
-      command: "docker run -it --rm ubuntu:22.04 /bin/bash"
+      command: "docker run -it --rm learn-systems-linux /bin/bash"
     },
     {
       step: 2,
@@ -425,12 +470,12 @@ set +x
     },
     {
       step: 4,
-      description: "Open the script in a text editor (vi or nano) and build it out: add a usage() function, argument validation ($# check), a backup() function that copies the config with a timestamp suffix, and a log() function that writes to stderr.",
-      command: "vi /usr/local/bin/deploy.sh"
+      description: "Install the worked script. The quoted EOF keeps the current shell from expanding variables before the script runs.",
+      command: "cat > /usr/local/bin/deploy.sh <<'EOF'\n#!/usr/bin/env bash\nset -euo pipefail\nlog() { printf '%s\\n' \"$*\" >&2; }\nusage() { log \"usage: $0 /etc/myapp/config.env X.Y.Z\"; exit 2; }\n[[ $# == 2 ]] || usage\n[[ $1 == /etc/myapp/config.env && -f $1 ]] || usage\n[[ $2 =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || usage\nconfig=$1\nbackup() {\n  local stamp copy\n  stamp=$(date +%Y%m%d-%H%M%S)\n  copy=$(mktemp \"$config.$stamp.XXXXXX\")\n  cp -- \"$config\" \"$copy\"\n  log \"backup: $copy\"\n}\nstage=$(mktemp -d /etc/myapp/stage.XXXXXX)\ncleanup() { rm -rf -- \"$stage\"; }\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\nprintf 'version=%s\\n' \"$2\" > \"$stage/config.env\"\nbackup\nmv -- \"$stage/config.env\" \"$config\"\nlog \"installed $2\"\nEOF"
     },
     {
       step: 5,
-      description: "Add a trap for cleanup: create a TMPDIR with mktemp -d, register trap cleanup EXIT, and use the temp dir during deployment.",
+      description: "Syntax-check the completed script. Identify the EXIT trap and the command that publishes the staged file.",
       command: "bash -n /usr/local/bin/deploy.sh && echo 'syntax OK'"
     },
     {
@@ -441,12 +486,12 @@ set +x
     {
       step: 7,
       description: "Test a successful run: deploy a new config version and verify the backup was created.",
-      command: "/usr/local/bin/deploy.sh /etc/myapp/config.env 2.0.0 && ls /etc/myapp/"
+      command: "/usr/local/bin/deploy.sh /etc/myapp/config.env 2.0.0; result=$?"
     },
     {
       step: 8,
       description: "Check the exit code and verify it is 0 on success.",
-      command: `echo "Exit code: $?"`
+      command: "echo Exit code: $result; grep -H '^version=' /etc/myapp/config.env*"
     }
   ]}
 >
@@ -456,7 +501,7 @@ set +x
   />
   <ScenarioQuestion
     question="Your backup function copies the config with a timestamp suffix before deployment. If the script fails halfway through, the trap cleanup runs. Why is trap EXIT more reliable than putting cleanup code at the bottom of the script?"
-    answer="Code at the bottom of a script only runs if execution reaches that line. With set -e active, any failing command causes the script to exit immediately — the cleanup code at the bottom is simply never reached. trap EXIT registers a handler that runs whenever the script exits, regardless of whether it exited normally (fell off the end), via set -e catching a failed command, or via an explicit exit N call. Even if the script receives SIGTERM (if you add INT TERM to the trap), the cleanup still runs. The trap is attached to the exit event itself, not to a position in the code, making it the correct mechanism for guaranteed cleanup in bash scripts."
+    answer="A standalone failed copy under set -e can exit before the bottom of the script. EXIT runs when Bash performs that exit. Explicit signal handlers can request exit as well. SIGKILL and power failure bypass shell cleanup."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -577,19 +622,19 @@ export const quiz = [
   },
   {
     id: 'script-q3',
-    question: 'A script uses "set -e" and runs: "grep pattern file.txt" which exits with code 1 when no match is found. The script exits immediately. How do you run grep in a set -e script without aborting when no match is found?',
+    question: 'With set -e, grep status 1 means no match and 2 means an error. How can a script accept 1 but still propagate 2?',
     options: [
       'Wrap it in if: "if grep pattern file.txt; then echo found; fi"',
       'Use single brackets instead of double brackets for the grep call',
       'Add "|| true" after the grep: "grep pattern file.txt || true"',
-      'Both A and C are valid approaches',
+      'Use grep as the if condition, save $? first in else and exit with it unless it equals 1',
     ],
     correctIndex: 3,
-    explanation: 'set -e exits on any non-zero exit code. Two patterns prevent this: using the command in an if condition (bash does not trigger set -e on the condition command), or appending "|| true" which makes the overall expression exit 0 regardless of grep\'s result. Both approaches intentionally handle the non-zero exit and prevent set -e from aborting the script.',
+    explanation: 'An if test is exempt from automatic exit. Inspect its status before any other command overwrites it. Ignoring every failure would mask a missing file.'
   },
   {
     id: 'script-q4',
-    question: 'A function needs to return the string "192.168.1.5" to the calling code. Which approach works correctly in bash?',
+    question: 'How can a Bash function pass the string "192.168.1.5" to its caller without modifying global state?',
     options: [
       'Use "return 192.168.1.5" at the end of the function',
       'Print the string with echo inside the function and capture it with command substitution: IP=$(get_ip)',
@@ -604,12 +649,12 @@ export const quiz = [
     question: 'Why is "trap cleanup EXIT" more reliable than placing cleanup code at the bottom of a script?',
     options: [
       'trap runs the cleanup code in a separate process so it does not affect the script\'s exit code',
-      'Code at the bottom only runs if execution reaches that line; set -e can exit mid-script before it, while trap EXIT runs on any exit',
+      'An early exit can skip the final command, but Bash runs the EXIT trap when handling that exit',
       'trap can access variables that are out of scope for bottom-of-script code',
       'trap cleanup EXIT is required by bash strict mode and is simply more correct syntax',
     ],
     correctIndex: 1,
-    explanation: 'With set -e active, any failing command causes immediate script exit, bypassing any code below it. Code placed at the bottom of a script only executes if no failure triggered set -e. trap EXIT registers a handler that fires whenever the script exits — whether due to normal completion, set -e catching a failure, or an explicit exit call — guaranteeing cleanup always runs.',
+    explanation: 'EXIT covers normal completion, explicit exit and errexit. It cannot run when SIGKILL ends the shell or power is lost.'
   },
   {
     id: 'script-q6',

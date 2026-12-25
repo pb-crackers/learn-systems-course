@@ -20,7 +20,11 @@ groups:
           description: "P95 latency is {{ $value | humanizeDuration }} on route {{ $labels.route }}"
 
       - alert: HighErrorRate
-        expr: rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.05
+        expr: >
+          sum(rate(http_requests_total{job="monitored-app",status_code=~"5.."}[5m]))
+          /
+          sum(rate(http_requests_total{job="monitored-app"}[5m]))
+          > 0.05
         for: 2m
         labels:
           severity: warning

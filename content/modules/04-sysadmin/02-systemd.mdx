@@ -13,21 +13,17 @@ tags: ["systemd", "systemctl", "journald", "units", "services", "targets", "init
 
 ## Overview
 
-Your Node.js API is crashing under load. Every time it crashes, someone has to SSH in and manually restart it. The correct fix is not a shell script in a while loop — it is a systemd service unit that automatically restarts the process, logs output to the journal, and starts on boot. Understanding systemd is the difference between a fragile process and a managed service.
+A deployment job runs `node server.js` over SSH. If the program stays in the foreground the job never finishes; if you background it, who notices when it exits? On many Linux servers **systemd** is the long-lived program responsible for starting and supervising services. A service is work managed independently of your terminal. Restarting it buys recovery time, not a fix for the crash.
 
-systemd is PID 1 — the first process the kernel starts. Everything else on the system is a child or descendant of systemd. It manages service dependencies, parallelizes boot, and provides structured logging. This lesson explains how it works before showing you the commands.
+### What PID 1 does
 
-<Callout type="warning" title="Practicing systemd in Docker Containers">
-In this course we practice systemd inside Docker containers using a special systemd-enabled image (`jrei/systemd-ubuntu:22.04`). This image requires the `--privileged` flag and specific `--tmpfs` mounts so systemd can manage cgroups correctly inside the container. In production, you manage systemd on real Linux hosts — the container gives you a safe sandbox to practice the commands without risking a real system.
+The kernel starts an **init** program as process number (PID) 1. On a systemd host that program is systemd, running in user space. The kernel schedules processes, delivers signals and reports exits. It doesn't read `Restart=`. The manager reads that policy, starts children and collects their exit statuses. Loss of the host's init causes a kernel panic.
 
-On Apple Silicon Macs, add `--platform linux/amd64` to the docker run command — the image is amd64-only and runs via Rosetta 2 emulation.
+<Callout type="warning" title="Whose PID 1?">
+A container usually has a separate **PID namespace** (its own view of process numbers), not a separate kernel. `cat /proc/1/comm` might show `node` or `bash`. If that process exits, the container stops, not the host. Installing `systemctl`, a client program, doesn't create a system manager for it to contact. Use the container platform's restart policy and logs there. The labs that require systemd use a disposable Linux virtual machine (VM) with its own kernel, never a privileged container.
 </Callout>
 
-## How It Works
-
-### What PID 1 Does
-
-When the Linux kernel finishes booting, it needs to hand control to user space. It does this by executing one process: PID 1. That process is responsible for starting everything else — every service, every daemon, every user session. If PID 1 dies, the kernel panics.
+<InlineCheck id="sysd-q1" />
 
 Before systemd, this was handled by **SysV init** — a set of shell scripts in `/etc/init.d/` that ran sequentially. Sequential startup was slow: each service waited for the previous one to finish. Dependency management was manual and fragile. A broken init script could hang the entire boot process.
 
@@ -35,10 +31,8 @@ Before systemd, this was handled by **SysV init** — a set of shell scripts in 
 - **Parallel startup**: services with no dependencies start simultaneously
 - **Declarative dependency management**: you describe what depends on what, systemd calculates the order
 - **Socket activation**: systemd can listen on a port and start a service on demand when the first connection arrives
-- **Unified logging**: all service output goes to journald (structured binary log), accessible via `journalctl`
-- **Automatic restart**: services can be configured to restart on failure with configurable backoff
-
-<InlineCheck id="sysd-q1" />
+- **Unified logging**: service output can go to journald, a background log collector queried with `journalctl`
+- **Automatic restart**: services can be configured to restart on failure with a delay
 
 ### Unit File Anatomy
 
@@ -58,6 +52,7 @@ Wants=network.target
 
 [Service]
 Type=simple
+User=app
 ExecStart=/usr/local/bin/hello.sh
 Restart=on-failure
 RestartSec=5s
@@ -73,9 +68,13 @@ WantedBy=multi-user.target
 | Directive | Meaning |
 |-----------|---------|
 | `Description=` | Human-readable name shown in `systemctl status` |
-| `After=` | Start this unit AFTER these units are active (ordering only) |
-| `Requires=` | Hard dependency — if the required unit fails, this unit fails too |
-| `Wants=` | Soft dependency — if the wanted unit fails, this unit still starts |
+| `After=` | If both start, wait for the named start job to finish, even if it fails |
+| `Requires=` | Pull the named unit in; combine with `After=` to block startup on its activation failure |
+| `Wants=` | Request a start without requiring success |
+
+`After=network.target` alone doesn't request anything, and that target doesn't guarantee a working route or reachable database. Even `network-online.target` depends on local configuration and can't guarantee a remote API stays up. Handle connection failures in the app.
+
+<InlineCheck id="sysd-q4" />
 
 **`[Service]` section** — how to run the service:
 
@@ -85,10 +84,11 @@ WantedBy=multi-user.target
 | `Type=forking` | Process daemonizes — forks and parent exits |
 | `Type=oneshot` | Process runs once and exits (scripts, setup tasks) |
 | `Type=notify` | Process notifies systemd when it is ready via `sd_notify()` |
-| `ExecStart=` | Command to start the service (must be an absolute path) |
+| `User=app` | Set process credentials for an existing app account; omitted system services normally run as root |
+| `ExecStart=` | Executable and arguments; prefer an absolute path. No implicit shell pipelines or redirects |
 | `ExecStop=` | Command to stop it gracefully (default: SIGTERM) |
-| `Restart=on-failure` | Restart only if the process exits with non-zero status |
-| `Restart=always` | Restart regardless of exit status |
+| `Restart=on-failure` | Retry failures such as exit 1, crashes or timeouts |
+| `Restart=always` | Also retry clean self-exits. An explicit stop still stops it |
 | `RestartSec=5s` | Wait this long before restarting |
 | `StandardOutput=journal` | Send stdout to journald |
 | `StandardError=journal` | Send stderr to journald |
@@ -114,33 +114,35 @@ SysV init had numbered runlevels (0=halt, 1=single-user, 3=multi-user, 5=graphic
 | `graphical.target` | runlevel 5 | Multi-user with GUI |
 | `reboot.target` | runlevel 6 | Reboot |
 
-When you "enable" a service with `WantedBy=multi-user.target`, systemd creates a symlink in `/etc/systemd/system/multi-user.target.wants/` pointing to your unit file. When the system reaches `multi-user.target`, it starts all units in that directory.
+`systemctl enable hello.service` reads `WantedBy=multi-user.target` and creates a symbolic link (a path pointing to the unit file) in `/etc/systemd/system/multi-user.target.wants/`. Now requesting the target during boot pulls in the service too. This doesn't launch it now. `start` launches now without enabling; `enable --now` does both.
 
 <InlineCheck id="sysd-q8" />
 
-### Service Lifecycle
-
-A unit moves through states:
-
-```
-loaded
-  └─ inactive (not running)
-       └─ activating (starting up — ExecStartPre, ExecStart running)
-            └─ active (running normally)
-                 └─ deactivating (stopping — ExecStop running)
-                      └─ inactive
-                           └─ failed (exited with error, not configured to restart)
-```
-
-`systemctl status` shows the current state plus recent journal entries for that unit.
+Try a different starting state. You used `start` yesterday, and the service is still active. Enabling it today adds the boot link without restarting that running process.
 
 <InlineCheck id="sysd-q3" />
+
+### Service Lifecycle
+
+`systemctl status` reports three different facts: whether a definition was **loaded**, whether it is **enabled** for future boots and what is **active** now. Predict which of those changes if a running process crashes. Watch the process number too.
+
+<Walkthrough title="An enabled API exits with status 1" steps={[
+  {label: 'Start', value: 'active (running) · PID 421', detail: 'With Type=simple the manager considers startup complete as soon as it forks the process. The HTTP socket might not be listening yet.'},
+  {label: 'Exit', value: 'code=exited, status=1', detail: 'The kernel reports the failed exit. The loaded definition and boot link are unchanged.'},
+  {label: 'Wait', value: 'activating (auto-restart)', detail: 'Restart=on-failure selects another attempt. RestartSec=5s delays that attempt. Repeated rapid starts can hit a rate limit and leave the unit failed.'},
+  {label: 'Retry', value: 'active (running) · PID 447', detail: 'The manager launches a fresh process with new memory. A client in the middle of a request may have seen a failure.'},
+  {label: 'Stop', value: 'inactive (dead) · enabled', detail: 'An operator explicitly stops the service. The manager honors the stop instead of retrying. The boot link still exists.'}
+]} />
+
+For CI/CD, distinguish three changes. After editing the **unit**, `systemctl daemon-reload` refreshes the manager's definitions but leaves the running process alone. `systemctl restart hello.service` launches a new process (also useful after replacing the program). `systemctl reload hello.service` instead asks a supporting program to reread its own settings. After deployment, check a real readiness endpoint with a deadline. An active process can still return HTTP 500.
+
+<InlineCheck id="sysd-q2" />
 
 ### journald: Structured Logging
 
 journald is systemd's logging daemon. Unlike traditional syslog (which wrote text files), journald stores **structured binary logs** with indexed metadata: timestamp, unit name, PID, priority level, hostname, and the message. This enables fast queries by any of those fields.
 
-journald stores logs in `/run/log/journal/` (volatile, cleared on reboot) or `/var/log/journal/` (persistent, if that directory exists). Access logs with `journalctl`:
+With `Storage=auto`, journald uses `/var/log/journal/` for persistent logs if available; otherwise `/run/log/journal/` is cleared on reboot. Explicit storage settings can override this. Previous boots are only available if retained. Query with `journalctl`:
 
 ```bash
 journalctl -u hello.service          # logs for specific unit
@@ -160,6 +162,8 @@ Priority levels (from lowest to highest): `debug`, `info`, `notice`, `warning`, 
 
 ## Hands-On Exercise
 
+Use a **fresh disposable Ubuntu VM** with sudo access and no existing `hello.service` or `/usr/local/bin/hello.sh`. Stop if either exists or PID 1 isn't systemd. Commands stay in this VM. Verify the checklist **before** cleanup. No VM? In the walkthrough, compare the two active states: what evidence would distinguish them? The PID and journal history do, even though `is-active` reports success for both.
+
 <ExerciseCard
   title="Create a Self-Healing Service with systemd"
   difficulty="Foundation"
@@ -169,125 +173,67 @@ Priority levels (from lowest to highest): `debug`, `info`, `notice`, `warning`, 
   steps={[
     {
       step: 1,
-      description: "Start the systemd-enabled lab container. The --privileged and --tmpfs flags are required for systemd to function correctly inside a container.",
-      command: "docker run -d --name sysadmin-lab --privileged --tmpfs /tmp --tmpfs /run --tmpfs /run/lock -v /sys/fs/cgroup:/sys/fs/cgroup:ro jrei/systemd-ubuntu:22.04",
+      description: "Confirm systemd, check for name collisions and verify sudo access. Continue only if you see ready.",
+      command: "test \"$(cat /proc/1/comm)\" = systemd && test ! -e /usr/local/bin/hello.sh && ! systemctl cat hello.service && sudo -v && echo ready",
       annotations: [
-        { token: "docker", description: "Runs the Docker CLI, which communicates with the Docker daemon to manage images and containers." },
-        { token: "run", description: "Creates and starts a new container from the specified image." },
-        { token: "-d", description: "Runs the container in detached mode so it keeps running in the background after the command returns." },
-        { token: "--name", description: "Assigns a human-readable name to the container so you can reference it by name instead of a random ID." },
-        { token: "sysadmin-lab", description: "The container name to assign — used in later commands like docker exec to identify this specific container." },
-        { token: "--privileged", description: "Grants the container extended permissions including full access to host devices and kernel features required by systemd." },
-        { token: "--tmpfs", description: "Mounts a temporary in-memory filesystem at the specified path, required for systemd to write runtime state." },
-        { token: "/tmp", description: "Path for the first tmpfs mount — systemd uses this directory for temporary files during service startup." },
-        { token: "--tmpfs", description: "Mounts a second temporary in-memory filesystem, required for systemd PID files and socket files." },
-        { token: "/run", description: "Path for the second tmpfs mount — systemd stores runtime state, sockets, and PID files here." },
-        { token: "--tmpfs", description: "Mounts a third temporary in-memory filesystem for systemd lock files." },
-        { token: "/run/lock", description: "Path for the third tmpfs mount — systemd uses this directory for lock files to serialize access to resources." },
-        { token: "-v", description: "Binds a host directory into the container, making the host path accessible at the container path." },
-        { token: "/sys/fs/cgroup:/sys/fs/cgroup:ro", description: "Mounts the host cgroup filesystem into the container as read-only so systemd can manage process resource limits." },
-        { token: "jrei/systemd-ubuntu:22.04", description: "Specifies the image to use — a systemd-enabled Ubuntu 22.04 image that includes all required init system components." }
+        { token: "systemctl cat", description: "Displays the current definition if one exists. A missing unit is expected here." }
       ]
     },
     {
       step: 2,
-      description: "Wait a moment for systemd to finish initializing, then open a shell in the running container.",
-      command: "docker exec -it sysadmin-lab bash",
+      description: "Create a root-owned executable that prints its UID once and then a heartbeat every five seconds.",
+      command: "sudo tee /usr/local/bin/hello.sh >/dev/null <<'EOF'\n#!/bin/bash\nid -u\nwhile true; do\n  echo \"$(date -Is) Hello from systemd service\"\n  sleep 5\ndone\nEOF\nsudo chmod 0755 /usr/local/bin/hello.sh",
       annotations: [
-        { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon." },
-        { token: "exec", description: "Runs a command inside an already-running container without creating a new container." },
-        { token: "-it", description: "Allocates a pseudo-TTY and keeps stdin open so you can interact with the shell session." },
-        { token: "sysadmin-lab", description: "The name of the running container to execute the command inside." },
-        { token: "bash", description: "The command to run inside the container — opens an interactive Bash shell." }
+        { token: "tee", description: "Writes the supplied script as root." },
+        { token: "0755", description: "Only the owner can edit it. The service can execute it." }
       ]
     },
     {
       step: 3,
-      description: "Create the script that the service will run. The -e flag on echo prevents literal backslash-n interpretation issues. This script loops forever, printing a message every 5 seconds.",
-      command: "cat > /usr/local/bin/hello.sh << 'EOF'\n#!/bin/bash\nwhile true; do\n  echo \"[$(date '+%Y-%m-%d %H:%M:%S')] Hello from systemd service\"\n  sleep 5\ndone\nEOF\nchmod +x /usr/local/bin/hello.sh",
+      description: "Use a temporary unprivileged identity instead of requiring an existing app account. No network dependency is needed.",
+      command: "sudo tee /etc/systemd/system/hello.service >/dev/null <<'EOF'\n[Unit]\nDescription=Lab heartbeat\n[Service]\nType=simple\nDynamicUser=yes\nExecStart=/usr/local/bin/hello.sh\nRestart=on-failure\nRestartSec=5s\nStandardOutput=journal\nStandardError=journal\n[Install]\nWantedBy=multi-user.target\nEOF",
       annotations: [
-        { token: "cat", description: "Reads from standard input and writes to standard output — used here to write a heredoc to a file via redirection." },
-        { token: ">", description: "Redirects stdout to the specified file path, creating the file if it does not exist or overwriting it if it does." },
-        { token: "/usr/local/bin/hello.sh", description: "The destination path for the script file — /usr/local/bin is in the default PATH so the script can be called by name." },
-        { token: "chmod", description: "Changes the file permission bits to control who can read, write, or execute the file." },
-        { token: "+x", description: "Adds the execute permission bit for owner, group, and others so the script can be run as a program." },
-        { token: "/usr/local/bin/hello.sh", description: "The script file to make executable — required before systemd can call it as the ExecStart command." }
+        { token: "DynamicUser=yes", description: "Lets systemd allocate a service identity for the lifetime of the service." }
       ]
     },
     {
       step: 4,
-      description: "Write the systemd unit file. Type=simple means the process stays in the foreground. Restart=on-failure means it restarts only if it exits with a non-zero status.",
-      command: "cat > /etc/systemd/system/hello.service << 'EOF'\n[Unit]\nDescription=Hello World Service\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/hello.sh\nRestart=on-failure\nRestartSec=5s\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\nEOF",
+      description: "Load the definition, launch it and note the main PID.",
+      command: "sudo systemctl daemon-reload && sudo systemctl start hello.service && systemctl status --no-pager hello.service",
       annotations: [
-        { token: "cat", description: "Reads from standard input and writes to standard output — used here to write a heredoc into the unit file via redirection." },
-        { token: ">", description: "Redirects stdout to the specified file path, creating or overwriting the unit file." },
-        { token: "/etc/systemd/system/hello.service", description: "The unit file path in the local override directory — systemd reads unit files from here during daemon-reload." }
+        { token: "daemon-reload", description: "Refreshes definitions, not application processes." }
       ]
     },
     {
       step: 5,
-      description: "Tell systemd to reload its unit file configuration. This must be done every time you create or modify a unit file — otherwise systemd still has the old (or absent) version in memory.",
-      command: "systemctl daemon-reload",
+      description: "Enable boot startup separately. The process should keep its PID.",
+      command: "sudo systemctl enable hello.service && systemctl show hello.service -p MainPID -p UnitFileState",
       annotations: [
-        { token: "systemctl", description: "The primary command-line tool for managing systemd units, services, and system state." },
-        { token: "daemon-reload", description: "Instructs systemd to re-read all unit files from disk, picking up any new or modified service definitions." }
+        { token: "UnitFileState", description: "Look for enabled." }
       ]
     },
     {
       step: 6,
-      description: "Start the service and check its status immediately. Active: active (running) confirms it started successfully.",
-      command: "systemctl start hello.service && systemctl status hello.service",
+      description: "Simulate an unexpected failure of only the lab script. Unlike stop, this asks for a signal without requesting shutdown. Wait through the restart delay.",
+      command: "sudo systemctl kill --kill-who=main --signal=SIGKILL hello.service && sleep 7 && systemctl show hello.service -p MainPID -p NRestarts -p ActiveState",
       annotations: [
-        { token: "systemctl", description: "The primary command-line tool for managing systemd units, services, and system state." },
-        { token: "start", description: "Activates the specified unit immediately, launching the process defined in ExecStart." },
-        { token: "hello.service", description: "The name of the unit to start — systemd looks up this name in its loaded unit file table." },
-        { token: "&&", description: "Runs the next command only if the previous command exited with success, so status is checked only after a successful start." },
-        { token: "systemctl", description: "The primary command-line tool for managing systemd units, services, and system state." },
-        { token: "status", description: "Displays the current state of the unit including active/inactive status, PID, recent journal output, and last exit code." },
-        { token: "hello.service", description: "The unit to inspect — shows whether it reached active (running) state after the start command." }
+        { token: "NRestarts", description: "Counts automatic restarts. Expect one and a new main PID." }
       ]
     },
     {
       step: 7,
-      description: "Enable the service so it starts automatically on the next boot. This creates a symlink in /etc/systemd/system/multi-user.target.wants/.",
-      command: "systemctl enable hello.service",
+      description: "Find the numeric UID, failure, restart and new heartbeat. Complete the checklist now.",
+      command: "sudo journalctl -b -u hello.service -n 25 --no-pager",
       annotations: [
-        { token: "systemctl", description: "The primary command-line tool for managing systemd units, services, and system state." },
-        { token: "enable", description: "Installs the unit for automatic startup by creating a symlink in the WantedBy target directory." },
-        { token: "hello.service", description: "The unit to enable — systemd will start this service automatically when the system reaches multi-user.target." }
+        { token: "-b", description: "Limits results to this boot." }
       ]
     },
     {
       step: 8,
-      description: "Read the service's log output using journalctl. The -f flag follows new entries as they arrive (like tail -f). Press Ctrl+C to stop following.",
-      command: "journalctl -u hello.service -f",
+      description: "Remove the boot link and stop the lab service. Verify inactive before removing just the two files you created, or discard the VM.",
+      command: "sudo systemctl disable --now hello.service && test \"$(systemctl show hello.service -p ActiveState --value)\" = inactive && sudo rm /etc/systemd/system/hello.service /usr/local/bin/hello.sh && sudo systemctl daemon-reload",
       annotations: [
-        { token: "journalctl", description: "Queries and displays entries from the systemd journal, the structured binary log store." },
-        { token: "-u", description: "Filters journal output to show only entries from the specified systemd unit." },
-        { token: "hello.service", description: "The unit name to filter by — shows only log entries produced by this service." },
-        { token: "-f", description: "Follows the journal in real time, printing new entries as they arrive (similar to tail -f on a log file)." }
-      ]
-    },
-    {
-      step: 9,
-      description: "Stop the service and verify it stopped. Active: inactive (dead) is the expected state.",
-      command: "systemctl stop hello.service && systemctl status hello.service",
-      annotations: [
-        { token: "systemctl", description: "The primary command-line tool for managing systemd units, services, and system state." },
-        { token: "stop", description: "Deactivates the specified unit, sending SIGTERM to the process and waiting for it to exit." },
-        { token: "hello.service", description: "The unit to stop — systemd sends the stop signal to the running process for this service." },
-        { token: "&&", description: "Runs the next command only if the previous command exited with success, so status is checked only after a successful stop." },
-        { token: "systemctl", description: "The primary command-line tool for managing systemd units, services, and system state." },
-        { token: "status", description: "Displays the current state of the unit — should show inactive (dead) after a successful stop." },
-        { token: "hello.service", description: "The unit to inspect — confirms the service has transitioned to the inactive state." }
-      ]
-    },
-    {
-      step: 10,
-      description: "Clean up the container when done.",
-      command: "exit",
-      annotations: [
-        { token: "exit", description: "Ends the current shell session, returning control to the host terminal and closing the container exec connection." }
+        { token: "--now", description: "Also stops the running service. It should not restart." }
       ]
     }
   ]}
@@ -321,13 +267,13 @@ Priority levels (from lowest to highest): `debug`, `info`, `notice`, `warning`, 
       {
         id: "journal-output",
         label: "journalctl shows timestamped output from the service",
-        hint: "Run: journalctl -u hello.service --no-pager | tail -10 — should show lines like '[2026-...] Hello from systemd service'"
+        hint: "Run: sudo journalctl -u hello.service --no-pager -n 15 — look for Hello from systemd service"
       }
     ]}
   />
 </ExerciseCard>
 
-<InlineCheck id="sysd-q2" />
+If `-p err` hides the crash, remove the priority filter. Application text like `ERROR` is not necessarily tagged as an error. Next you'll follow one message from a program to its destination.
 
 ## Quick Reference
 
@@ -339,12 +285,12 @@ Priority levels (from lowest to highest): `debug`, `info`, `notice`, `warning`, 
         { command: "systemctl start <unit>", description: "Start a unit immediately", example: "systemctl start nginx" },
         { command: "systemctl stop <unit>", description: "Stop a unit (sends SIGTERM, then SIGKILL)", example: "systemctl stop nginx" },
         { command: "systemctl restart <unit>", description: "Stop and start a unit", example: "systemctl restart nginx" },
-        { command: "systemctl reload <unit>", description: "Send SIGHUP to reload config without restart", example: "systemctl reload nginx" },
+        { command: "systemctl reload <unit>", description: "Request the configured application reload, if supported", example: "systemctl reload nginx" },
         { command: "systemctl status <unit>", description: "Show current state, recent logs, and PID", example: "systemctl status sshd" },
         { command: "systemctl enable <unit>", description: "Enable unit to start on boot (creates symlink)", example: "systemctl enable myapp" },
         { command: "systemctl disable <unit>", description: "Disable unit from starting on boot", example: "systemctl disable myapp" },
         { command: "systemctl daemon-reload", description: "Reload unit file configurations from disk — required after editing unit files", example: "systemctl daemon-reload" },
-        { command: "systemctl is-active <unit>", description: "Returns 'active' or 'inactive' (exit 0 or 1)", example: "systemctl is-active nginx" },
+        { command: "systemctl is-active <unit>", description: "Exit zero if active, nonzero otherwise", example: "systemctl is-active nginx" },
         { command: "systemctl is-enabled <unit>", description: "Returns 'enabled' or 'disabled'", example: "systemctl is-enabled nginx" },
         { command: "systemctl list-units --type=service", description: "List all loaded service units and their state", example: "systemctl list-units --type=service --state=running" },
       ]
@@ -365,9 +311,9 @@ Priority levels (from lowest to highest): `debug`, `info`, `notice`, `warning`, 
       items: [
         { command: "Type=simple", description: "Process stays in foreground — the most common type for modern services" },
         { command: "Type=oneshot", description: "Run once and exit — for scripts and setup tasks" },
-        { command: "Restart=on-failure", description: "Restart only when process exits with non-zero status" },
-        { command: "Restart=always", description: "Restart regardless of how the process exits" },
-        { command: "After=network.target", description: "Start after network is up — ordering dependency (not hard)" },
+        { command: "Restart=on-failure", description: "Retry failed exits, crashes and timeouts" },
+        { command: "Restart=always", description: "Also retry clean self-exits, not explicit stops" },
+        { command: "After=network.target", description: "Order after that start job, not a connectivity test" },
         { command: "WantedBy=multi-user.target", description: "Enable as part of normal boot — soft dependency from target to unit" },
       ]
     }
@@ -377,7 +323,7 @@ Priority levels (from lowest to highest): `debug`, `info`, `notice`, `warning`, 
 export const quiz = [
   {
     id: "sysd-q1",
-    question: "What is PID 1 in a Linux system, and what happens if it dies?",
+    question: "On a Linux host booted with systemd as init, what is host PID 1 and what happens if it exits?",
     options: [
       "PID 1 is the first user login session; if it dies, that user is logged out",
       "PID 1 is systemd; if it dies, the kernel panics",
@@ -385,7 +331,7 @@ export const quiz = [
       "PID 1 is the cron daemon; if it dies, scheduled tasks stop running"
     ],
     correctIndex: 1,
-    explanation: "PID 1 is the first process the kernel starts in user space — in modern Linux this is systemd. Every other process on the system is a child or descendant of PID 1. If PID 1 dies, the kernel has no process to hand off to and triggers a kernel panic, which crashes the system.",
+    explanation: "The kernel treats loss of host init as fatal. A container with its own PID namespace can lose its PID 1 and stop without taking down the host.",
   },
   {
     id: "sysd-q2",
@@ -416,12 +362,12 @@ export const quiz = [
     question: "What is the difference between 'After=network.target' and 'Requires=network.target' in a unit file's [Unit] section?",
     options: [
       "After= starts the service in parallel with network; Requires= waits for network first",
-      "After= is only for ordering (starts after network is active); Requires= is a hard dependency that fails the service if network fails",
+      "After= orders jobs already requested; Requires= pulls in the named unit without specifying order",
       "They are equivalent — both ensure the service does not start before network is up",
       "Requires= is deprecated; After= is the modern replacement for all dependency types"
     ],
     correctIndex: 1,
-    explanation: "After= controls ordering only — the service starts after network.target is active, but if network.target fails, this service still attempts to start. Requires= is a hard dependency — if the required unit fails or cannot be activated, this unit will also fail. Wants= is a soft dependency that starts the required unit but does not fail if it is unavailable.",
+    explanation: "Use Requires= with After= when activation failure should prevent startup. Neither guarantees a remote service is reachable.",
   },
   {
     id: "sysd-q5",
@@ -433,7 +379,7 @@ export const quiz = [
       "The service crashes due to a segmentation fault"
     ],
     correctIndex: 2,
-    explanation: "Restart=on-failure restarts the service only when it exits with a non-zero exit status, is killed by a signal (except SIGTERM from systemctl stop), or hits a timeout. If the process exits cleanly with code 0, systemd considers the job done and does not restart it. Use Restart=always to restart regardless of exit status.",
+    explanation: "A clean exit does not trigger on-failure. Failures include unexpected SIGKILL, crashes, nonzero exit codes and timeouts. Explicit stops suppress automatic restarts, even with always.",
   },
   {
     id: "sysd-q6",
@@ -449,7 +395,7 @@ export const quiz = [
   },
   {
     id: "sysd-q7",
-    question: "What journalctl command shows only error-level messages from a specific service?",
+    question: "What journalctl command shows messages tagged error or more severe from myapp.service?",
     options: [
       "journalctl -u myapp.service --level=error",
       "journalctl -u myapp.service -p err",
@@ -476,16 +422,16 @@ export const quiz = [
     question: "What is the key advantage of systemd's 'Type=oneshot' versus 'Type=simple' for a backup script?",
     options: [
       "Type=oneshot allows the script to run with root privileges without a password",
-      "Type=simple keeps the process in the foreground; Type=oneshot is for scripts that run once and exit",
+      "Type=oneshot waits for script completion before considering startup finished; Type=simple does not",
       "Type=oneshot provides better logging than Type=simple",
       "Type=simple requires a network connection; Type=oneshot works offline"
     ],
     correctIndex: 1,
-    explanation: "Type=simple expects the service process to stay running in the foreground — it is for long-running daemons. Type=oneshot is designed for processes that complete their work and exit, like backup scripts or setup tasks. With Type=oneshot, systemd correctly considers the service 'done' after the process exits with 0, rather than treating a clean exit as a failure.",
+    explanation: "An ordered follow-up job needs to wait for the backup to finish, not merely start. Both types can exit cleanly. A successful oneshot normally returns to inactive.",
   },
   {
     id: "sysd-q10",
-    question: "Where does journald store logs by default, and what must you do to make logs persist across reboots?",
+    question: "With Storage=auto and no /var/log/journal directory, where do systemd journal entries go and how can future boots retain them?",
     options: [
       "Logs are stored in /var/log/journal/ by default and persist automatically",
       "Logs are stored in /run/log/journal/ (volatile tmpfs) by default; creating /var/log/journal/ enables persistence",
@@ -493,6 +439,6 @@ export const quiz = [
       "Logs are stored in /etc/journal/ and persist by default unless the directory is deleted"
     ],
     correctIndex: 1,
-    explanation: "By default, journald stores logs in /run/log/journal/ which is a tmpfs — a volatile in-memory filesystem that is cleared on every reboot. To make logs persist across reboots, you must create the /var/log/journal/ directory, run systemd-tmpfiles --create --prefix /var/log/journal, and restart systemd-journald. Once this directory exists, journald will use it for persistent storage.",
+    explanation: "Auto uses volatile storage if the persistent directory is absent. Provision /var/log/journal with appropriate permissions and use journalctl --flush to move runtime data when persistent storage is available. Verify retained boots with journalctl --list-boots.",
   },
 ]

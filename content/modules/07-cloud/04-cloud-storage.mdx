@@ -1,6 +1,6 @@
 ---
 title: "Cloud Storage: Object, Block, and File Storage"
-description: "Map Docker volumes to block storage, learn what object storage adds that Docker cannot replicate, and choose the right type for each workload"
+description: "Follow a database commit, a photo upload and a shared file read to see how storage interfaces differ."
 module: "Cloud Fundamentals"
 moduleSlug: "07-cloud"
 lessonSlug: "04-cloud-storage"
@@ -13,92 +13,89 @@ tags: ["storage", "object-storage", "block-storage", "file-storage", "s3", "ebs"
 
 ## Overview
 
-In the Docker volumes lesson, you learned that containers have ephemeral writable layers — data written inside a container disappears when the container is removed. Named volumes solved that for local development. Cloud storage solves it at infrastructure scale, across multiple machines and availability zones.
+A shopper uploads a photo, reloads, and sees a 404. Reload again and the photo returns. Before blaming the disk, ask: **which machine wrote the bytes and how does a different machine find them?** A Docker named volume survives container removal but doesn't automatically follow a request to another host.
 
-Cloud storage comes in three fundamentally different types: block, object, and file. Choosing wrong is one of the most expensive architectural mistakes in cloud infrastructure — the wrong choice either limits your scale, increases your cost by 10x, or breaks your application in subtle ways. Understanding the model of each type prevents that.
+Choose storage by the operations your program needs. A **block** device accepts reads and writes at numbered positions. A **file** service knows paths and directories. An **object** service accepts requests for named blobs of bytes. Persistence, sharing and protection against deletion are separate decisions.
 
 ## How It Works
 
-### Block Storage = Docker Named Volumes
+### Block: who turns paths into disk writes?
 
-In the Docker volumes lesson, you created named volumes with `docker volume create` and mounted them at container paths. Cloud block storage works exactly the same way — a virtual disk that attaches to a VM or container and persists when the instance stops.
+Amazon Elastic Block Store (EBS), Google Persistent Disk and Azure Managed Disks expose virtual disks. The guest OS sees numbered blocks, not the provider's physical drives. You usually create a filesystem like ext4 on a **new, verified empty** device, then mount it at a directory. Formatting a disk with existing data can destroy it. On Linux, `lsblk -f` shows devices and filesystems; `df -h` shows mounted space.
+
+Suppose PostgreSQL acknowledges order 42. Must the final database table page already be on disk? Follow a normal commit with durable writes enabled.
+
+<Walkthrough title="What survives losing RAM?" steps={[
+  {label: 'Change', value: 'INSERT order 42', detail: 'PostgreSQL changes a cached table page in memory and prepares a write-ahead log (WAL) record describing the change. RAM alone cannot survive a crash.'},
+  {label: 'Flush', value: 'WAL through commit record', detail: 'PostgreSQL asks the OS to make the log durable. The filesystem maps file offsets to numbered blocks and sends writes and required flushes through the virtual disk interface.'},
+  {label: 'Acknowledge', value: 'COMMIT succeeds', detail: 'The storage service handles persistence and redundancy behind that interface. Once durable log completion is reported, PostgreSQL can acknowledge the transaction even if the table page is still in RAM.'},
+  {label: 'Recover', value: 'order 42 visible again', detail: 'After a crash with the volume intact, PostgreSQL can replay logged changes not yet present in table files. If the whole volume is lost, this local log cannot rescue it.'}
+]} />
+
+This is why random page writes, reliable flushes and latency matter, not just capacity. **IOPS** counts input/output operations per second. A disk rated for many operations in parallel might still make a single commit wait on a slow flush.
+
+EBS normally attaches to a single EC2 instance in the **same zone** and replicates within that zone. Specialized Multi-Attach volumes require coordinated writers; mounting an ordinary ext4 disk read-write on two hosts risks corruption. A stopped VM retains EBS. Termination may delete it depending on `DeleteOnTermination`. Separate snapshots and tested backups protect against other failures.
+
+<Callout type="deep-dive" title="The root disk is not a Docker layer">
+An EBS-backed EC2 VM can boot from a volume initialized from an image snapshot. Its kernel mounts a root filesystem. A Docker container on that guest can instead see image layers plus a writable layer and separate mounted directories. A named volume usually supplies a directory on an existing filesystem, not a new block device.
+</Callout>
+
+**Optional local experiment:** predict whether the table survives replacing the PostgreSQL process. Use one shell with Docker and a fresh volume. The password here is disposable; no port is published. Wait for the final server to accept TCP before each SQL command; if `pg_isready` reports no response, repeat that check before proceeding.
 
 ```bash
-# Docker: create a named volume and attach it to a container
-docker volume create dbdata
-docker run -v dbdata:/var/lib/postgresql/data postgres:16
-
-# Cloud equivalent (conceptual):
-# Create an EBS volume in AWS (a virtual 100GB disk)
-# Attach it to your EC2 instance at /dev/xvdf
-# Format it: mkfs.ext4 /dev/xvdf
-# Mount it: mount /dev/xvdf /var/lib/postgresql/data
-# Now PostgreSQL writes to the volume, not the ephemeral instance disk
+vol=$(docker volume create)
+start_db() {
+  docker run -d -e POSTGRES_PASSWORD=localdemo \
+    -v "$vol:/var/lib/postgresql/data" postgres:16-alpine
+}
+db=$(start_db)
+docker exec "$db" pg_isready -h 127.0.0.1 -U postgres
 ```
 
-Block storage is formatted with a filesystem (ext4, xfs, NTFS) exactly like a physical hard drive. You run the same filesystem commands you learned in the sysadmin module — `df -h`, `mount`, `lsblk`, `mkfs`. When an EC2 instance stops, the EBS volume persists — just like a named Docker volume survives `docker rm`.
+```bash
+docker exec "$db" psql -U postgres -c 'CREATE TABLE test (id int);'
+docker stop "$db" && docker rm "$db"
+db=$(start_db)
+docker exec "$db" pg_isready -h 127.0.0.1 -U postgres
+```
 
-<TerminalBlock
-  title="Docker named volume persistence — block storage equivalent"
-  lines={[
-    { type: 'comment', content: 'Create a named volume (equivalent to allocating a cloud block volume)' },
-    { type: 'command', content: 'docker volume create dbdata' },
-    { type: 'output', content: 'dbdata' },
-    { type: 'comment', content: 'Run PostgreSQL with the volume attached (equivalent to attaching EBS to EC2)' },
-    { type: 'command', content: 'docker run -d --name db -v dbdata:/var/lib/postgresql/data -e POSTGRES_PASSWORD=secret postgres:16-alpine' },
-    { type: 'output', content: 'a1b2c3d4...' },
-    { type: 'comment', content: 'Write data, stop and remove the container, start a new one' },
-    { type: 'command', content: 'docker exec db psql -U postgres -c "CREATE TABLE test (id int);" && docker rm -f db' },
-    { type: 'output', content: 'CREATE TABLE' },
-    { type: 'comment', content: 'New container, same volume — data persists (same as EBS surviving instance stop)' },
-    { type: 'command', content: 'docker run --rm -v dbdata:/var/lib/postgresql/data postgres:16-alpine psql -U postgres -c "\\dt"' },
-    { type: 'output', content: '        List of relations' },
-    { type: 'output', content: ' Schema | Name | Type  |  Owner   ' },
-    { type: 'output', content: '--------+------+-------+----------' },
-    { type: 'output', content: ' public | test | table | postgres ' },
-    { type: 'comment', content: 'Clean up' },
-    { type: 'command', content: 'docker volume rm dbdata' },
-  ]}
-/>
+```bash
+docker exec "$db" psql -U postgres -c '\dt'
+# Expect: public | test | table | postgres
+docker stop "$db" && docker rm "$db" && docker volume rm "$vol"
+```
 
-Key limitation: a block volume attaches to **one instance at a time**. You cannot mount the same EBS volume to two EC2 instances simultaneously. This mirrors the Docker volume behavior — you can share a named volume across containers on the same host, but not across different Docker hosts.
-
-| Provider | Block Storage Service | Equivalent |
-|----------|----------------------|------------|
-| AWS | EBS (Elastic Block Store) | docker volume with local driver |
-| GCP | Persistent Disk | docker volume with local driver |
-| Azure | Azure Disk Storage | docker volume with local driver |
-
-<Callout type="deep-dive" title="Cloud VMs Use Block Storage for Their Root Disk">
-Remember Docker's overlay filesystem and storage driver from the container internals lesson? Cloud VMs use a similar layered approach. The root volume of an EC2 instance (the disk that contains the OS) is an EBS volume backed by a snapshot. Additional volumes are attached as block devices — `/dev/xvdf`, `/dev/xvdg`, etc. The `df` and `mount` commands you learned in sysadmin work identically on cloud VMs. When you run `df -h` on an EC2 instance, you see EBS volumes listed like physical disks.
-</Callout>
+The second server opened the same database files. This demonstrates lifetime across container replacement, **not** survival across host failure.
 
 <InlineCheck id="cstor-q1" />
 
-### Object Storage = No Direct Docker Equivalent
+### Object: one bucket, one key, many clients
 
-This is where cloud genuinely adds something new. Object storage stores files as key-value pairs accessible via HTTP URLs — no filesystem, no mount points, no directories, no `ls` command, no `chmod`. Just a flat namespace of objects with globally unique identifiers.
+An S3 **bucket** groups objects. A **key** identifies one object within it. In a general-purpose bucket `2026/march/report.pdf` is one key; slashes let clients group keys by prefix. A normal upload (HTTP PUT for a small object) replaces the value at that key. A GET can return all bytes or a requested range, but that does not give PostgreSQL filesystem locks, random writes or durable flush calls.
+
+Read these commands as an example unless you have an authorized private practice bucket, AWS CLI credentials and a non-sensitive PDF. Storage and requests can incur charges. Use a fresh key; uploading to an existing key can replace data.
 
 ```bash
-# No Docker equivalent — this is cloud-native
-
-# Store a file (AWS S3 using the AWS CLI):
-aws s3 cp report.pdf s3://my-company-reports/2026/march/report.pdf
-
-# Retrieve the file directly via HTTP (if bucket is public):
-curl -O https://my-company-reports.s3.amazonaws.com/2026/march/report.pdf
-
-# The "path" (2026/march/) is just part of the key — there are no real directories.
-# S3 simulates directory structure by treating "/" as a delimiter in the key name.
+# Set BUCKET to your practice bucket name first.
+key=2026/march/report.pdf
+aws s3 cp report.pdf "s3://${BUCKET:?set BUCKET}/$key"
+aws s3 cp "s3://$BUCKET/$key" downloaded.pdf
 ```
 
-The HTTP interface is the defining feature. Any client with an internet connection and the right credentials can retrieve an object from its URL. You do not need to SSH into a machine. You do not need to mount a drive. The object is just a URL.
+The CLI signs requests with your credentials. For a private invoice, first check that the signed-in customer owns the order. Then your API can create a **presigned URL**: a time-limited authorization for a specific request, such as GET on this one key. Anyone holding it can use it while valid. Avoid logging it. The browser downloads directly from storage without making the bucket public.
 
-This matters for two reasons:
+<InlineCheck id="cstor-q5" />
 
-1. **Scale.** Object storage scales to billions of files and petabytes with no performance degradation. A block volume tops out at the size of a single disk. An NFS share tops out at the performance of a single file server. S3 serves 11 nines (99.999999999%) durability — AWS redundantly stores each object across multiple AZs automatically.
+Return to the missing photo. What changes if requests alternate between two servers?
 
-2. **Access model.** A block volume requires an attached instance. An object in S3 is accessible from anywhere — your API, a browser, a CDN, a Lambda function, a developer's laptop — all via HTTP.
+<Walkthrough title="Upload on A, download on B" steps={[
+  {label: 'Local write', value: 'A: /uploads/42.jpg', detail: 'Server A writes a file to its own ordinary EBS volume. The load balancer has no role in copying the bytes.'},
+  {label: 'Local miss', value: 'B: 404', detail: 'B opens the same path on a different volume. Both disks work perfectly, but only one contains the photo.'},
+  {label: 'Shared key', value: 'PUT photos/42-v1.jpg', detail: 'Change the upload path. A waits for a successful S3 write, then records the key with the order. Use a fresh versioned name to avoid stale cached images.'},
+  {label: 'Shared read', value: 'GET photos/42-v1.jpg', detail: 'B retrieves the recorded key. Authorized readers of the same S3 bucket can read the completed write immediately. Caches outside S3 can still have their own rules.'}
+]} />
+
+If the database update fails after the PUT, you have an unreferenced object. Plan cleanup; the two writes are not one transaction.
 
 | Provider | Object Storage Service | Pricing Model |
 |----------|----------------------|--------------|
@@ -106,30 +103,25 @@ This matters for two reasons:
 | GCP | Cloud Storage | Per GB stored + per operation |
 | Azure | Azure Blob Storage | Per GB stored + per operation |
 
-<Callout type="tip" title="The Most Common Architectural Mistake">
-Using block storage (an EBS volume or a named Docker volume) to store files that should be in object storage. If your files are accessed via HTTP and do not need filesystem operations (`ls`, `chmod`, `grep`), use object storage. It scales infinitely and costs significantly less per GB. Block storage is for databases and applications that need a local filesystem. Object storage is for anything users or services retrieve over HTTP — user uploads, static assets, reports, backups, logs.
-</Callout>
+**Durability** asks whether the bytes survive. S3 Standard is designed for 99.999999999% annual object durability using redundant storage across multiple zones. That isn't an uptime promise (**availability**), and some other classes are single-zone. Replication alone won't undo an authorized delete. Consider versioning, retention controls and restore tests.
+
+Include request rate, transfer, retrieval charges and storage class when pricing. Uploads, static assets, report exports, archived logs and backups often suit objects; the ability to serve HTTP alone doesn't require object storage.
 
 <InlineCheck id="cstor-q2" />
 
-### File Storage = Network-Mounted Filesystem
+### File: multiple machines, one directory tree
 
-File storage bridges block and object. It is a managed NFS server — multiple instances mount the same filesystem simultaneously, and they all see each other's changes in real-time. No copy-on-write, no HTTP — just a networked filesystem.
+A legacy app expects `open("/mnt/shared/config.json")` and directory listings. It cannot call an object API without changes. With **Network File System (NFS)**, the client's kernel translates filesystem operations into requests to a file service. Clients mount the same export (shared directory). SMB is another file-sharing protocol.
 
 ```bash
-# Mount an NFS share (the local equivalent of cloud file storage)
-# From the networking module, NFS works the same way as cloud file storage
-
+# Example only: requires the NFS client, an authorized server export,
+# a reachable network path and an existing empty mount directory.
 sudo mount -t nfs 10.0.0.5:/shared /mnt/shared
-# After this mount, any file written to /mnt/shared by this machine
-# is immediately visible to all other machines that have mounted the same NFS share.
-
-# Cloud file storage: same model, provider manages the NFS server
-# AWS EFS: mount target is at a DNS name like fs-abc12345.efs.us-east-1.amazonaws.com
-# sudo mount -t nfs4 fs-abc12345.efs.us-east-1.amazonaws.com:/ /mnt/efs
+# After closing files and leaving the directory:
+sudo umount /mnt/shared
 ```
 
-The key differentiation from block storage: multiple instances can mount the same file storage volume simultaneously. This makes it useful for applications that need shared configuration, shared uploads visible to all app servers, or legacy applications that expect a filesystem interface but need to run on multiple machines.
+A write now crosses the network. The service manages the underlying filesystem; clients may cache data or directory entries. A program holding an old file open may need to reopen it. Coordinate concurrent writers using supported locks or a single writer, and check the service's consistency guarantees. Sharing a mount doesn't turn two database processes into a safe cluster.
 
 | Provider | File Storage Service | Protocol |
 |----------|---------------------|---------|
@@ -148,8 +140,10 @@ The key differentiation from block storage: multiple instances can mount the sam
 | Static website assets (images, CSS, JS) | Object | Served directly to browsers via HTTP |
 | Application logs (archive) | Object | Written once, read occasionally, HTTP retrieval works |
 | Shared config files for multiple app servers | File (NFS) | Multiple instances need simultaneous read access |
-| Container/VM root disk | Block | OS needs a filesystem to boot from |
+| Conventional EC2 boot volume | Block | Guest needs a bootable disk; containers instead share the host kernel |
 | ML training datasets | Object | Large files, batch access, HTTP from compute cluster |
+
+For an EBS-backed VM, an object store can hold backups, but a bucket is not a boot device. A tool that presents object keys as paths does not automatically implement a disk interface.
 
 <InlineCheck id="cstor-q8" />
 
@@ -164,12 +158,12 @@ The key differentiation from block storage: multiple instances can mount the sam
     {
       step: 1,
       description: "Evaluate the PostgreSQL database. It needs filesystem IOPS, random read/write access, and must only be attached to one database server at a time. Which storage type? Which Docker equivalent?",
-      command: "# Block storage (EBS/Persistent Disk/Azure Disk) — same model as Docker named volume"
+      command: "# Block storage with a filesystem. Docker analogy: separate data lifetime, not the same device interface.",
     },
     {
       step: 2,
-      description: "Evaluate the product photos. They are uploaded by sellers, stored indefinitely, and served directly to buyers' browsers via the storefront. Does the storefront need a filesystem to serve them? What storage type scales to millions of photos without performance degradation?",
-      command: "# Object storage (S3/Cloud Storage/Azure Blob) — HTTP access, arbitrary scale, no filesystem needed"
+      description: "Evaluate the product photos. Can browsers fetch them without requiring a disk on every app server?",
+      command: "# Object storage (S3/Cloud Storage/Azure Blob). Keep keys in the product catalog.",
     },
     {
       step: 3,
@@ -178,18 +172,18 @@ The key differentiation from block storage: multiple instances can mount the sam
     },
     {
       step: 4,
-      description: "What would go wrong if you used block storage (EBS) to store the product photos? Think about: what happens when you add a second app server, what happens at 1 million photos, what is the cost per GB of EBS vs S3?",
-      command: "# EBS attaches to one instance — second server cannot read photos. Doesn't scale to billions of files. EBS is ~$0.10/GB vs S3 ~$0.023/GB."
+      description: "What would go wrong with an ordinary single-attach disk when a second server handles a photo request? Which costs would you compare?",
+      command: "# Separate disks disagree. Compare provisioned disk, backup and serving costs with object storage, request and transfer costs.",
     }
   ]}
 >
   <ScenarioQuestion
     question="You are designing storage for the PostgreSQL database that holds all order records. A colleague suggests storing the database files in S3 because it is cheaper per GB and scales automatically. Why is object storage the wrong choice for a running PostgreSQL database, and what property of the database's access pattern makes block storage the correct type?"
-    answer="PostgreSQL requires a filesystem with random read/write access and consistent low-latency IOPS — the ability to read or write any 8KB database page in microseconds in any order. Object storage has no filesystem at all: there is no concept of seeking to a byte offset within an object, no way to update a portion of a file without replacing the entire object, and HTTP round-trip latency for each read would be hundreds of milliseconds instead of microseconds. PostgreSQL also requires POSIX filesystem semantics for its write-ahead log and lock files, which S3 does not provide. Block storage presents as a virtual disk with a filesystem (ext4 or xfs), which PostgreSQL interacts with using the same kernel filesystem calls it would use on a physical hard drive. The Docker named volume analogy holds exactly: just as PostgreSQL inside a container writes to a named volume that behaves like a local disk, an EC2 instance attaches an EBS volume that behaves like a local disk."
+    answer="PostgreSQL updates pages at specific offsets, uses filesystem locking and flushes a write-ahead log before acknowledging durable commits. General-purpose S3 can return a range of bytes but cannot directly perform those filesystem operations. EBS with an appropriate filesystem is a conventional fit. S3 can still hold backups."
   />
   <ScenarioQuestion
     question="Your e-commerce site currently stores all product photos on an EBS volume mounted to one EC2 instance. The team wants to scale to three EC2 instances behind a load balancer during peak sale periods. What breaks when you add the second and third instances, and what storage migration solves it?"
-    answer="EBS volumes attach to one EC2 instance at a time. When a second or third instance starts, they cannot mount the same EBS volume — each instance would need its own separate volume, meaning each instance has its own isolated copy of the photos. When a seller uploads a new photo, the load balancer routes the upload to one instance. That instance writes the photo to its EBS volume. The other two instances have no copy of the new photo — when a buyer visits a product page and the load balancer routes their request to a different instance, the photo is missing. The application appears to randomly lose files depending on which server handles each request. Migrating to S3 solves this because S3 is not attached to any instance — all three instances make HTTP calls to the same S3 API, and every photo uploaded by any seller is immediately available to every instance. The storage is external and shared rather than local and isolated."
+    answer="With ordinary per-instance disks, the second and third servers cannot see a photo written only to the first disk. Copy existing photos to a private bucket, verify them, record keys and switch both upload and read paths. Account for writes during migration. If the code must keep filesystem paths, consider shared file storage instead."
   />
   <VerificationChecklist
     title="Verify Your Understanding"
@@ -197,7 +191,7 @@ The key differentiation from block storage: multiple instances can mount the sam
       {
         id: "cld-04-block",
         label: "Can explain why database files go in block storage, with the Docker named volume analogy",
-        hint: "Block storage = virtual disk with a filesystem. Databases need filesystem IOPS, random access, and single-writer semantics. Docker named volume is block storage under the hood."
+        hint: "A disk supplies numbered blocks. A filesystem supplies files and flush operations. A Docker volume supplies a mount, often just a directory."
       },
       {
         id: "cld-04-object",
@@ -207,7 +201,7 @@ The key differentiation from block storage: multiple instances can mount the sam
       {
         id: "cld-04-decision",
         label: "Can explain why user-uploaded files should go in object storage, not block storage",
-        hint: "HTTP access from any client, arbitrary scale, lower cost per GB. Block storage requires a mounted instance — doesn't scale to multiple app servers and is expensive."
+        hint: "All authorized servers can request the same key instead of synchronizing separate disks. Compare request and transfer costs too."
       },
       {
         id: "cld-04-providers",
@@ -225,24 +219,24 @@ The key differentiation from block storage: multiple instances can mount the sam
     {
       title: "Storage Types",
       items: [
-        { command: "Block Storage", description: "Virtual disk with filesystem. Attaches to one instance. Use for: databases, VM root disk. EBS (AWS), Persistent Disk (GCP), Azure Disk." },
-        { command: "Object Storage", description: "Key-value store accessed via HTTP. No filesystem. Scales infinitely. Use for: uploads, static assets, backups. S3 (AWS), Cloud Storage (GCP), Azure Blob." },
-        { command: "File Storage", description: "Managed NFS server. Multiple instances mount simultaneously. Use for: shared config, legacy apps. EFS (AWS), Filestore (GCP), Azure Files." }
+        { command: "Block Storage", description: "Virtual disk, usually with a filesystem and one writer. EBS, Persistent Disk, Azure Managed Disks." },
+        { command: "Object Storage", description: "HTTP operations on keys. Useful for uploads, assets and backups. S3, Cloud Storage, Azure Blob." },
+        { command: "File Storage", description: "Shared mounted filesystem over NFS or SMB. EFS, Filestore, Azure Files." }
       ]
     },
     {
       title: "Docker to Cloud Mapping",
       items: [
-        { command: "docker volume create", description: "Cloud equivalent: allocating an EBS volume or Persistent Disk" },
-        { command: "docker run -v myvolume:/data", description: "Cloud equivalent: attaching a block volume to an EC2 instance at /dev/xvdf and mounting it" },
-        { command: "(no equivalent)", description: "Object storage is cloud-native. There is no local Docker equivalent — this is what cloud adds over local infrastructure." }
+        { command: "docker volume create", description: "Creates a managed volume, not necessarily a disk." },
+        { command: "docker run -v myvolume:/data", description: "Mounts storage at a path. The backing filesystem might be local or networked." },
+        { command: "Object API", description: "Use an HTTP client, CLI or SDK rather than a Docker mount." }
       ]
     },
     {
       title: "Decision Guide",
       items: [
         { command: "Database files?", description: "Block storage — needs filesystem ops and IOPS" },
-        { command: "Files served via HTTP (uploads, images, PDFs)?", description: "Object storage — HTTP access, scales infinitely, cheaper per GB" },
+        { command: "Independent photos or PDFs?", description: "Object storage — check access, retention, request and transfer costs." },
         { command: "Multiple servers need shared filesystem access?", description: "File storage (NFS) — EFS, Filestore, Azure Files" }
       ]
     }
@@ -252,7 +246,7 @@ The key differentiation from block storage: multiple instances can mount the sam
 export const quiz = [
   {
     id: "cstor-q1",
-    question: "A PostgreSQL database running on an EC2 instance needs its data files to survive a stop/restart cycle. Which storage type is the correct choice and why?",
+    question: "PostgreSQL on EC2 needs a persistent virtual disk for a local ext4 filesystem that survives EC2 stop/start. Which storage fits?",
     options: [
       "Object storage (S3), because it scales to any size and is cheaper per GB",
       "File storage (EFS), because multiple instances might need to query the database simultaneously",
@@ -260,7 +254,7 @@ export const quiz = [
       "The EC2 instance store, because it provides the lowest latency",
     ],
     correctIndex: 2,
-    explanation: "PostgreSQL requires a filesystem with POSIX semantics, random read/write access, and consistent low-latency IOPS. Block storage (EBS) provides a virtual disk formatted with ext4 or xfs that PostgreSQL interacts with like a physical hard drive. Object storage has no filesystem — you cannot seek to a byte offset or update part of a file without replacing the whole object. Instance store is ephemeral and does not survive stop/restart.",
+    explanation: "EBS supplies a persistent disk; ext4 supplies filesystem operations. Instance store does not survive a stop. A shared filesystem is not a raw disk and SQL clients do not mount database files.",
   },
   {
     id: "cstor-q2",
@@ -272,11 +266,11 @@ export const quiz = [
       "Block storage with a RAID configuration across multiple EBS volumes",
     ],
     correctIndex: 2,
-    explanation: "Photos accessed by browsers over HTTP are a perfect fit for object storage. S3 serves files via HTTP URL from anywhere, scales to billions of objects with no performance degradation, and costs roughly $0.023/GB versus $0.10/GB for EBS. No mounted disk or filesystem operations are needed to serve a photo to a browser. Block storage would require the app server to read the file and proxy it, adding latency and not scaling to multiple app servers.",
+    explanation: "Browsers can read authorized objects via HTTP without routing every photo through a particular app server. Store the key in the catalog and check access before issuing private links.",
   },
   {
     id: "cstor-q3",
-    question: "You have two EC2 app servers behind a load balancer. User file uploads are currently stored on an EBS volume attached to one server. What breaks when the second server is added?",
+    question: "Each app server stores uploads on its own single-attach gp3 EBS volume under /uploads. What breaks when a second server joins behind the load balancer?",
     options: [
       "Nothing breaks. EBS volumes can be mounted to multiple instances simultaneously",
       "The second server cannot mount the EBS volume, so uploads going to it are inaccessible from the first server",
@@ -284,11 +278,11 @@ export const quiz = [
       "EBS performance degrades when two servers share the same volume",
     ],
     correctIndex: 1,
-    explanation: "EBS volumes attach to one EC2 instance at a time. When the load balancer routes an upload request to the second server, that server writes the file to its own local disk or a different volume. The first server has no copy of the new file. Subsequent requests routed to the first server will find the file missing. Migrating uploads to S3 solves this: all servers make HTTP calls to the same S3 bucket, and every uploaded file is immediately available to every instance.",
+    explanation: "The two paths belong to different filesystems. Use a common object bucket or, when shared paths are necessary, a network filesystem.",
   },
   {
     id: "cstor-q4",
-    question: "What is the defining characteristic of object storage that has no equivalent in Docker or local filesystems?",
+    question: "Which interface distinguishes native S3 object access from opening files in a Docker volume?",
     options: [
       "It provides higher IOPS than block storage",
       "Files are accessed via HTTP URL rather than a mounted filesystem path",
@@ -296,7 +290,7 @@ export const quiz = [
       "Objects are automatically compressed to reduce storage costs",
     ],
     correctIndex: 1,
-    explanation: "Object storage stores files as key-value pairs accessible via HTTP URLs. There are no mount points, no directories, no ls command, no chmod. Any client with credentials can retrieve an object from its URL over the internet without SSHing into a machine or mounting a drive. This HTTP-native access model is what enables object storage to serve files directly to browsers, CDNs, and Lambda functions simultaneously. Local filesystems and Docker volumes have no equivalent capability.",
+    explanation: "S3 identifies an object by bucket and key and serves authorized operations over HTTP. A Docker volume provides a mounted path to a process instead.",
   },
   {
     id: "cstor-q5",
@@ -312,7 +306,7 @@ export const quiz = [
   },
   {
     id: "cstor-q6",
-    question: "Multiple application servers need to read the same configuration files simultaneously, and the files must update in real time across all servers. Which storage type is designed for this pattern?",
+    question: "Several legacy applications must mount the same directory tree on different VMs and open shared configuration files by path. Which service fits?",
     options: [
       "Block storage (EBS), because each server gets its own attached volume",
       "Object storage (S3), because HTTP access works from any server",
@@ -320,11 +314,11 @@ export const quiz = [
       "Block storage with snapshots synchronized between servers every minute",
     ],
     correctIndex: 2,
-    explanation: "File storage (EFS on AWS, Filestore on GCP, Azure Files on Azure) is a managed NFS server that multiple instances can mount simultaneously. All servers see the same filesystem and see changes in real time, just like mounting an NFS share with sudo mount -t nfs. Object storage works for static assets but does not provide real-time filesystem semantics. Block storage only attaches to one instance at a time.",
+    explanation: "A managed file share provides common paths across machines. Client caches and application reload behavior still affect when edits become visible.",
   },
   {
     id: "cstor-q7",
-    question: "AWS S3 is described as providing 11 nines of durability. What does this mean in practice?",
+    question: "S3 Standard is designed for 11 nines of durability. What does this describe?",
     options: [
       "S3 guarantees 99.999999999% uptime (availability) per year",
       "S3 redundantly stores each object across multiple AZs, making data loss extraordinarily unlikely",
@@ -332,18 +326,18 @@ export const quiz = [
       "S3 retains deleted objects for 11 days in a recycle bin",
     ],
     correctIndex: 1,
-    explanation: "11 nines (99.999999999%) durability means S3 redundantly stores each object across multiple availability zones and is engineered so that data loss is extraordinarily unlikely. Durability is about the probability of losing stored data, distinct from availability (whether the service is accessible). AWS achieves this by automatically replicating objects across multiple AZs within a region without any configuration required.",
+    explanation: "Annual durability describes protection against loss of stored objects, not uptime. S3 Standard uses multiple zones, but replication alone is not protection against intentional deletion.",
   },
   {
     id: "cstor-q8",
-    question: "A colleague suggests using object storage for the container root disk because it is cheaper per GB. What is wrong with this approach?",
+    question: "Why can't an S3 bucket directly replace the EBS root disk of a conventional EBS-backed EC2 VM?",
     options: [
-      "Object storage does not support Linux file permissions required by the OS",
-      "Object storage cannot store files larger than 5TB",
-      "A container or VM root disk requires a block device with a filesystem; object storage has no filesystem and cannot be formatted or mounted as a disk",
+      "S3 cannot store Linux boot image bytes",
+      "S3 requires one bucket per kernel version",
+      "The guest expects a bootable block device, while S3 exposes object operations",
       "Object storage is not available in the same region as the compute instances",
     ],
     correctIndex: 2,
-    explanation: "A container or VM root disk needs a block device that can be formatted with a filesystem (ext4, xfs) and mounted. The OS boots by loading a kernel from the filesystem and requires POSIX file operations at every step. Object storage has no filesystem, cannot be formatted, and cannot be mounted as a block device. Cost savings are irrelevant when the fundamental access model is incompatible with the workload.",
+    explanation: "A backup image can be stored as an object, but it must be restored or presented through a suitable disk interface to boot this VM. A container instead shares a running kernel.",
   },
 ]

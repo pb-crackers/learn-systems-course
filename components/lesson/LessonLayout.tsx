@@ -15,10 +15,11 @@ interface LessonLayoutProps {
   frontmatter: LessonFrontmatter
   children: React.ReactNode
   quiz?: QuizQuestion[] | null
-  nextLessonHref?: string
+  prerequisites: { id: string; title: string }[]
+  nextLesson?: { id: string; title: string }
 }
 
-export function LessonLayout({ frontmatter, children, quiz, nextLessonHref }: LessonLayoutProps) {
+export function LessonLayout({ frontmatter, children, quiz, prerequisites, nextLesson }: LessonLayoutProps) {
   const lessonId = `${frontmatter.moduleSlug}/${frontmatter.lessonSlug}`
   const moduleHref = `/modules/${frontmatter.moduleSlug}`
 
@@ -42,7 +43,7 @@ export function LessonLayout({ frontmatter, children, quiz, nextLessonHref }: Le
             {frontmatter.difficulty === 'Challenge' && <DifficultyToggle />}
           </div>
         </header>
-        <PrerequisiteBanner prerequisites={frontmatter.prerequisites} />
+        <PrerequisiteBanner prerequisites={prerequisites} />
         <QuizSection key={lessonId} lessonId={lessonId} questions={quiz ?? []}>
           <div className="prose max-w-none text-[1.0625rem] leading-[1.75] text-foreground sm:text-lg dark:prose-invert prose-headings:scroll-mt-24 prose-headings:text-foreground prose-a:text-primary prose-strong:text-foreground prose-code:text-foreground prose-code:before:content-none prose-code:after:content-none [&_pre]:my-0 [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:overflow-x-auto [&_table]:[overflow-wrap:normal] [&_table]:text-sm [&_table_td]:min-w-32 [&_figure]:overflow-x-auto">
             {children}
@@ -52,8 +53,8 @@ export function LessonLayout({ frontmatter, children, quiz, nextLessonHref }: Le
         </QuizSection>
         <footer className="mt-9 flex flex-wrap items-center justify-between gap-x-6 border-t border-border py-5 text-base">
           <Link href="/practice" className="py-3 text-muted-foreground hover:underline">Practice</Link>
-          <Link href={nextLessonHref ?? moduleHref} className="inline-flex items-center gap-2 py-3 font-medium text-primary hover:underline">
-            {nextLessonHref && nextLessonHref !== moduleHref ? 'Next lesson' : 'Back to module'} <ArrowRight size={18} aria-hidden />
+          <Link href={nextLesson ? `/modules/${nextLesson.id}` : moduleHref} className="inline-flex items-center gap-2 py-3 font-medium text-primary hover:underline">
+            {nextLesson ? `Next: ${nextLesson.title}` : 'Back to module'} <ArrowRight className="shrink-0" size={18} aria-hidden />
           </Link>
         </footer>
       </article>

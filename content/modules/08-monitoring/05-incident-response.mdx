@@ -15,7 +15,7 @@ tags: ["incident-response", "alerting", "alertmanager", "runbook", "postmortem",
 
 An alert fires at 2 AM. P95 latency on `/api/orders` exceeded 500ms for two minutes. The on-call engineer wakes up, acknowledges the page, and opens a laptop. What happens next determines whether this is a 15-minute incident or a 4-hour outage.
 
-The difference between engineers who resolve incidents quickly and those who flail is almost never technical knowledge — it is process. Do you know which dashboard to open first? Do you have a runbook that tells you the diagnosis steps? Do you know when to escalate?
+The **on-call** engineer is responsible for responding during an agreed shift. A **page** is an urgent notification. **Acknowledging** it means taking ownership in the paging system, not fixing the service. First establish impact: can a customer still place an order? Record the time, affected routes and what you'll check next. Escalate immediately for severe impact; don't wait for a diagnosis.
 
 This lesson covers the operational side of monitoring: alert lifecycles, Alertmanager configuration, runbook patterns, postmortem formats, and on-call basics. These are the practices that turn Prometheus metrics and Grafana dashboards into an actionable incident response system.
 
@@ -23,34 +23,17 @@ This lesson covers the operational side of monitoring: alert lifecycles, Alertma
 
 ### The Alert Lifecycle
 
-Understanding the flow from metric threshold to notification is essential for debugging "why didn't I get paged?":
+Three clocks affect the time of a page: how often you collect samples, how often you evaluate the rule, and how long the notification service waits. Predict whether two minutes of a true condition guarantees a page at exactly two minutes.
 
-```
-1. Prometheus evaluates alert rule every evaluation_interval (default: 15s)
-   → expr: histogram_quantile(0.95, ...) > 0.5
+<Walkthrough title="A P95 alert on a 15-second evaluation schedule" steps={[
+  {label: 'Evaluate', value: '14:15:00 · 0.61 s > 0.5 s', detail: 'Prometheus evaluates the five-minute P95 query. This is the first matching evaluation for /orders. Start its two-minute timer now, not at the first slow request.'},
+  {label: 'Pending', value: '14:16:45 · 105 seconds', detail: 'No page yet. If this evaluation falls below the threshold, the pending timer resets. A different route would have its own timer.'},
+  {label: 'Firing', value: '14:17:00 · 120 seconds', detail: 'Assume every evaluation still matches. Prometheus marks the alert firing and attempts to send it to Alertmanager. That is not a delivery receipt.'},
+  {label: 'Group', value: 'About 14:17:10 · first attempt', detail: 'For a new group the lab waits another ten seconds for related alerts, then attempts delivery to a receiver. Routing, silences or delivery failures can affect what reaches you.'},
+  {label: 'Recover', value: '14:21:00 · 0.28 s', detail: 'When the query no longer matches, Prometheus reports resolution. Confirm fresh samples and successful orders independently; missing series can also make a rule stop matching.'}
+]} />
 
-2. Expression evaluates to true
-   → Alert enters PENDING state
-
-3. Alert remains PENDING for the 'for' duration (e.g., for: 2m)
-   → Prevents noise from short-lived spikes
-
-4. After 'for' duration: alert becomes FIRING
-   → Prometheus sends alert to Alertmanager endpoint
-
-5. Alertmanager receives the firing alert
-   → Groups alerts by 'group_by' labels
-   → Waits 'group_wait' for additional alerts in the same group
-   → Routes to matching receiver
-
-6. Receiver sends notification (Slack, PagerDuty, OpsGenie, email, webhook)
-
-7. Condition resolves: metric drops below threshold
-   → Prometheus sends RESOLVED notification to Alertmanager
-   → Alertmanager sends resolved notification if 'send_resolved: true'
-```
-
-The PENDING → FIRING distinction is important: an alert in PENDING state is "this condition is true right now but hasn't been sustained long enough to page someone." A spike that lasts 90 seconds will go PENDING and then resolve before it ever FIRES — the on-call engineer is not notified.
+`[5m]` controls which observations contribute to each P95 estimate. `for: 2m` controls how long **that estimate** must stay above the threshold. A brief burst of slow requests can affect several evaluations after the burst ends.
 
 <InlineCheck id="ir-q1" />
 
@@ -83,7 +66,7 @@ Route configuration:
 - `group_interval: 10s` — after the initial notification, how long to wait before sending another notification for new alerts in the same group.
 - `repeat_interval: 1h` — if an alert is still firing, re-notify after 1 hour. Prevents silent alerts that stay FIRING for hours without reminding the on-call engineer.
 
-For the learning lab, the webhook receiver points to the monitored app itself (`http://app:3000/alert-webhook`). When an alert fires, Alertmanager POSTs the alert JSON to the app, and the app logs it. This creates a visible notification path without requiring Slack credentials or a PagerDuty account. In production, you would configure `slack_configs` or `pagerduty_configs` receivers instead.
+A **webhook** is an HTTP callback. Here Alertmanager sends a POST containing alert JSON to the very app being monitored. That works while the app can answer. Stop the app and you lose the notification receiver too. Check Alertmanager's own logs for delivery errors; route production notifications to an independent service.
 
 <InlineCheck id="ir-q2" />
 
@@ -110,22 +93,23 @@ A runbook is a structured procedure for diagnosing and resolving a specific aler
    - Are there lock waits or connection pool exhaustion?
 
 3. Check container resource usage
-   - Is CPU saturated? (PromQL: rate(container_cpu_usage_seconds_total[5m]))
-   - Is memory near the limit? (PromQL: process_resident_memory_bytes)
+   - Compare CPU seconds per second (cores used) with the CPU quota.
+   - Compare container memory with its limit, not process RSS alone.
 
 4. Check recent deployments
    - When did latency start? Correlate with the deployment timeline in Grafana.
    - Did a code change 10 minutes ago coincide with the latency spike?
 
 ## Resolution Actions
-- **Database query issue:** Check the slow query log, add an index, or optimize the query
-- **Resource saturation:** Scale horizontally (add more instances) or increase container limits
-- **Code regression:** Rollback to the previous version using the deployment tool
+- Database bottleneck: reduce expensive work via a tested feature flag; review
+  the query plan with the database owner before changing an index.
+- Saturation: scale only if the downstream system can handle more concurrency.
+- Regression: if schema-compatible, roll back to the known-good version.
+- Verify: repeat an order safely and check fresh P95, errors and traffic.
 
 ## Escalation
-- If not resolved in 30 minutes: escalate to senior on-call engineer
-- If database issue: escalate to database administrator
-- Escalation contact: [on-call schedule link]
+- Checkout unavailable: involve the incident lead and orders owner immediately.
+- Unresolved after 30 minutes: page senior on-call and confirm handoff.
 ```
 
 The key structural elements of a runbook:
@@ -140,14 +124,16 @@ The key structural elements of a runbook:
 
 A postmortem (also called a post-incident review or incident retrospective) is a structured analysis written after an incident resolves. Its purpose is to prevent the same incident from recurring — not to assign blame.
 
+For this example, an **ORM** is a library that turns application objects into database queries. With **lazy loading**, reading each order's items can issue another query. One list query plus one query per order is called **N+1**. Fetching related rows in a batch can cut 101 queries to two.
+
 **Blameless postmortem template:**
 
 ```markdown
 # Postmortem: API Latency Spike — 2026-03-15
 
 ## Summary
-API P95 latency exceeded 2s for 45 minutes, affecting approximately 1,200 users
-who experienced slow or failed checkout requests.
+Checkout was slow between the 14:00 deployment and 14:45 recovery.
+P95 reached 2.1s; approximately 1,200 users were affected.
 
 ## Timeline
 - 14:00 — Deploy v2.3.1 with new ORM query for the /api/orders endpoint
@@ -163,18 +149,21 @@ The new /api/orders endpoint used ORM lazy loading. For a request to /api/orders
 that returned 100 orders, the ORM executed 1 SQL query to fetch orders + 100
 additional queries to fetch each order's items — 101 queries instead of 1.
 
-Under normal load, 100 queries complete in 200ms. Under the load spike at 14:15,
-the database connection pool was exhausted, and queries queued. P95 latency
-climbed from 100ms to 2.1s.
+Query counts rose on the deployed version. Under load, database connections
+stayed busy and new requests queued. Pool wait time rose with P95 and fell
+after the hotfix. Staging tests used a single order, hiding the scaling effect.
 
 ## Action Items
-- [ ] Add query count metric to all API endpoints to detect N+1 queries in staging
-- [ ] Add load test step to CI pipeline that fails if P95 latency regresses > 20%
-- [ ] Update code review checklist: always review ORM query behavior for collection endpoints
-- [ ] Write runbook for HighRequestLatency alert (this incident is the template)
+- [ ] API owner, March 17: assert a maximum of two reads for 100 orders in CI.
+- [ ] Platform owner, March 20: fail the staging load test on P95 regression
+  over 20% at the same concurrency and dataset size.
+- [ ] On-call lead, March 21: rehearse the latency runbook and record time
+  to identify the affected route and check pool waits.
 ```
 
-The postmortem's action items are the most valuable output. They are the system changes that prevent recurrence. Action items must be concrete and assignable — "be more careful" is not an action item.
+A useful action item has an owner, a deadline and an observable result. “Be more careful” has none.
+
+<InlineCheck id="ir-q8" />
 
 <Callout type="deep-dive" title="Blameless Postmortems">
 The most common mistake in incident retrospectives is assigning blame to individuals. "Engineer X deployed bad code" is not a root cause analysis — it is a symptom that the system failed to catch the bad code before it reached production.
@@ -202,20 +191,18 @@ On-call rotations ensure that one engineer is always responsible for responding 
 4. **Tools:** PagerDuty and OpsGenie manage on-call rotations, escalation policies, and schedule overrides. Both can be configured as Alertmanager receivers.
 </Callout>
 
-<Callout type="tip" title="What's Next: The Advanced Capstone">
-You now have the full observability toolkit: metrics (Prometheus), dashboards (Grafana), logs (Loki), and incident response. Each lesson has covered one pillar of a production monitoring system.
-
-In the advanced capstone, you will put it all together. You will deploy a full application with a CI/CD pipeline, provision the monitoring stack with OpenTofu, and then diagnose an intentional failure — a memory leak that manifests as steadily rising `nodejs_heap_used_bytes` in Prometheus. The capstone requires applying everything you have learned across the entire course: Docker, CI/CD, IaC, and observability.
-</Callout>
-
-<InlineCheck id="ir-q8" />
+<InlineCheck id="ir-q4" />
 
 ## Hands-On Exercise
+
+Use only your private local monitoring lab from Lesson 2, with dependencies prepared there. Start in a fresh terminal at the repository root. On non-Mac systems visit the URLs manually. Arrange Prometheus Alerts and Alertmanager side by side and keep `docker compose start app` handy. This exercise deliberately interrupts the test app, not a shared service.
+
+Record a timestamp for each transition and note which evidence you used. There is no external paging service here; simulate acknowledgment by writing your name, observed impact and next update time. An Alertmanager **silence** suppresses notifications; it is not acknowledgment.
 
 <ExerciseCard
   title="Walk Through an Incident Response Workflow"
   difficulty="Intermediate"
-  scenario="An alert fired for your monitored application. Walk through the full incident response process: acknowledge the alert in Alertmanager, diagnose the issue using Prometheus and Grafana, and draft a runbook entry and postmortem template."
+  scenario="Interrupt the local app. Separate detection, delivery, user impact and confirmed recovery, then use the timeline to improve your response."
   objective="By the end of this exercise, you will understand the PENDING vs FIRING alert transition, the Alertmanager routing workflow, and the runbook/postmortem structure that turns metrics into operational knowledge."
   steps={[
     {
@@ -235,34 +222,44 @@ In the advanced capstone, you will put it all together. You will deploy a full a
     },
     {
       step: 4,
-      description: "Observe the alert state machine: the AppDown alert is INACTIVE (up{job='monitored-app'} == 1 is false — meaning the app IS up, so the alert condition is not true). HighRequestLatency and HighErrorRate are also INACTIVE because the app has no traffic.",
-      command: `curl -s 'http://localhost:9090/api/v1/alerts' | python3 -c "import sys,json; d=json.load(sys.stdin); alerts=d['data']['alerts']; print('Active alerts:', len(alerts)); [print(' -', a['labels']['alertname'], a['state']) for a in alerts]"`
+      description: "Confirm baseline: AppDown is inactive because up equals 1, so the rule comparing up to zero does not match. Check user reachability independently.",
+      command: "date -u; curl -fsS http://localhost:3000/health"
     },
     {
       step: 5,
-      description: "Check the app logs for any incoming webhook notifications from Alertmanager. The webhook receiver sends alert JSON to http://app:3000/alert-webhook.",
-      command: "docker compose logs app 2>/dev/null | grep -i 'alert-webhook' | tail -5 || echo 'No webhook alerts received yet (expected in a healthy system)'"
+      description: "Stop only the local app. Observe the failed user request. Refresh Prometheus Alerts after each evaluation and record when AppDown first becomes PENDING.",
+      command: "docker compose stop app && date -u; curl -fsS --max-time 3 http://localhost:3000/health"
     },
     {
       step: 6,
-      description: "Write a runbook entry for the HighRequestLatency alert. A runbook should have symptoms, diagnosis steps, resolution, and escalation sections.",
-      command: "echo 'Write a runbook for HighRequestLatency covering: (1) symptoms (P95 > 500ms for 2m), (2) diagnosis steps (all routes vs one route? DB metrics? recent deploy?), (3) resolution (rollback? index? scale?), (4) escalation (30 min threshold, who to call)'"
+      description: "Watch for FIRING one minute after the first matching evaluation. Inspect active alerts in Prometheus and compare with Alertmanager. If absent there, check the configured Alertmanager target and Prometheus logs.",
+      command: "curl -fsS http://localhost:9090/api/v1/alerts | python3 -m json.tool"
     },
     {
       step: 7,
-      description: "Draft a postmortem template for a hypothetical HighRequestLatency incident. Include: summary, timeline (with 5-minute intervals), root cause, and at least 2 action items.",
-      command: "echo 'Postmortem sections: Summary (what failed, impact), Timeline (alert → acknowledge → diagnose → resolve), Root Cause (system failure, not person failure), Action Items (concrete, assignable preventive measures)'"
+      description: "Allow the ten-second grouping delay. Compare delivery logs with the app state. Why might the group exist without an app log? Record the evidence, not an assumed page.",
+      command: "docker compose ps -a app; docker compose logs --since 3m alertmanager"
     },
     {
       step: 8,
-      description: "Verify you understand PENDING vs FIRING. The AppDown alert fires 1 minute after the app becomes unreachable (for: 1m). Stop the app to see PENDING state.",
-      command: "echo 'To see PENDING: docker compose stop app → wait 30s → check Prometheus /alerts → see AppDown in PENDING → wait 60s → see AppDown in FIRING → docker compose start app'"
+      description: "Restore the app now. Check that HTTP works again, then confirm a successful scrape and AppDown returning to inactive. Compare those times.",
+      command: "docker compose start app && curl -fsS --retry 5 --retry-connrefused --retry-delay 2 http://localhost:3000/health; date -u"
+    },
+    {
+      step: 9,
+      description: "Inspect any retried or resolved webhooks; delivery is not guaranteed. Draft an AppDown runbook: branch on user route working versus failing, include safe restore and escalation. Adapt it to HighRequestLatency by branching on one route versus all routes.",
+      command: "docker compose logs --since 5m app"
+    },
+    {
+      step: 10,
+      description: "Use your timestamps to write a four-section postmortem. Separate the deliberate stop from the notification design flaw. Give an owner and date to two changes, including a drill that proves an independent receiver stays reachable.",
+      command: "docker compose ps"
     }
   ]}
 >
   <ScenarioQuestion
     question="Your HighRequestLatency alert has for: 2m configured. At 14:15 a latency spike pushes P95 above 500ms, and at 14:16:45 (1 minute 45 seconds later) the spike clears and latency drops back below 500ms. The on-call engineer received no page. Was this a monitoring failure, and what is the purpose of the for duration in this situation?"
-    answer="This is not a monitoring failure — it is the for duration working exactly as designed. The 1 minute 45 second spike entered PENDING at 14:15 but never crossed the 2-minute threshold required to become FIRING. The alert remained PENDING and then returned to INACTIVE when the condition resolved at 14:16:45. The for duration exists precisely to prevent alert noise from transient spikes that resolve on their own without human intervention. A spike that lasts less than the for duration is statistically likely to be a brief anomaly, not a sustained incident. If your team consistently misses real incidents because spikes resolve before the 2-minute window, the correct response is to tune the for duration downward or lower the latency threshold — not to remove the for duration entirely."
+    answer="If those are the evaluated condition times, only 105 seconds elapsed, short of 120. No page is expected. Review real user impact when tuning alert thresholds and timing; brief incidents can still matter."
   />
   <ScenarioQuestion
     question="Your postmortem identifies the root cause as 'the engineer who deployed v2.3.1 did not catch the N+1 query pattern in code review.' A senior engineer says this root cause is incorrect and asks you to rewrite it. What is wrong with the original root cause statement, and how should it be reframed using the blameless postmortem approach?"
@@ -279,7 +276,7 @@ In the advanced capstone, you will put it all together. You will deploy a full a
       {
         id: "alert-states",
         label: "You can see alert rules in INACTIVE, PENDING, and FIRING states in the Prometheus Alerts UI",
-        hint: "Navigate to localhost:9090/alerts. INACTIVE = condition is false. PENDING = condition is true but 'for' duration not elapsed. FIRING = condition true for full duration, notifications sent."
+        hint: "INACTIVE: no matching series. PENDING: matching but waiting. FIRING: matched for the required duration; check delivery separately."
       },
       {
         id: "pending-vs-firing",
@@ -289,7 +286,7 @@ In the advanced capstone, you will put it all together. You will deploy a full a
       {
         id: "runbook-structure",
         label: "Your runbook draft includes symptoms, diagnosis steps with a decision tree, resolution actions, and escalation criteria",
-        hint: "The diagnosis section should be a decision tree: 'if X, then check Y; if Y is elevated, the root cause is Z.' A runbook without a decision tree is a checklist — useful, but less effective than a guided diagnosis flow."
+        hint: "If the user route works while the scrape fails, check the target and metrics path. If both fail, check process state and connectivity."
       },
       {
         id: "postmortem-blameless",
@@ -309,8 +306,8 @@ In the advanced capstone, you will put it all together. You will deploy a full a
       items: [
         { command: "INACTIVE", description: "Alert expression is false — condition is not met, no alert activity", example: "up{job='app'} == 0 is INACTIVE when the app is up" },
         { command: "PENDING", description: "Expression is true, but 'for' duration has not elapsed — no notification yet", example: "Condition true for 90s when for: 2m → stays PENDING" },
-        { command: "FIRING", description: "Expression has been true for the full 'for' duration — Alertmanager notified", example: "Condition true for 2+ minutes → FIRING → notification sent" },
-        { command: "RESOLVED", description: "Previously FIRING alert condition is now false — resolved notification sent", example: "Latency drops below 500ms → RESOLVED notification" },
+        { command: "FIRING", description: "The condition persisted; inspect Alertmanager for delivery", example: "Two minutes of matching evaluations" },
+        { command: "RESOLVED", description: "Previously firing condition no longer matches; verify actual recovery", example: "Fresh latency samples and a successful order" },
       ]
     },
     {
@@ -326,7 +323,7 @@ In the advanced capstone, you will put it all together. You will deploy a full a
       title: "Runbook Structure",
       items: [
         { command: "Symptoms", description: "What alert fired, what the user experience looks like, approximate scope", example: "HighRequestLatency firing, P95 > 500ms, users reporting slow checkout" },
-        { command: "Diagnosis", description: "Decision tree: check metric X → if elevated → root cause is Y", example: "All routes slow? → saturation. One route? → specific query or dependency." },
+        { command: "Diagnosis", description: "Branch on evidence, then test the hypothesis", example: "One route slow? Compare its database waits and recent code changes." },
         { command: "Resolution", description: "Concrete actions for each root cause — rollback, scale, fix query, restart service", example: "N+1 query: add eager loading. Resource saturation: scale horizontally." },
         { command: "Escalation", description: "Time threshold and escalation contact — prevents one engineer holding an incident alone", example: "If not resolved in 30 minutes, escalate to senior on-call" },
       ]
@@ -356,7 +353,7 @@ export const quiz = [
     question: "What does Alertmanager's group_by configuration accomplish?",
     options: ["It sorts alerts alphabetically before sending notifications", "Alerts with the same values for the specified labels are batched into a single notification, preventing hundreds of individual alert messages from a single bad deployment", "It routes different alert severities to different receivers", "It delays all notifications by the group_wait duration regardless of alert type"],
     correctIndex: 1,
-    explanation: "group_by batches alerts sharing the same label values into a single grouped notification. Without it, a deployment causing 50 services to alert simultaneously would generate 50 individual pages. Grouping by alertname and severity produces at most one notification per alert type.",
+    explanation: "Grouping by alertname and severity batches matching instances. A later change to a group or a repeat can still generate another notification.",
   },
   {
     id: "ir-q3",
@@ -377,12 +374,12 @@ export const quiz = [
     question: "What is the purpose of repeat_interval in Alertmanager configuration?",
     options: ["It defines how often Prometheus evaluates the alert expression", "It specifies how long to wait before re-sending a notification for an alert that is still FIRING, preventing silent long-running incidents", "It sets the cooldown period before the same alert can fire again", "It controls how often Alertmanager checks for new routes in its configuration"],
     correctIndex: 1,
-    explanation: "Without repeat_interval, an alert that stays FIRING for hours after the initial notification would never generate another page. The repeat_interval (e.g., 1h) ensures the on-call engineer is reminded every hour that an active incident has not been resolved, preventing incidents from being silently forgotten.",
+    explanation: "repeat_interval controls reminders for unchanged firing groups after successful notification. Alertmanager has a default if this setting is omitted.",
   },
   {
     id: "ir-q6",
     question: "A good runbook diagnosis section differs from a simple checklist in that it",
-    options: ["Lists more steps than a checklist", "Uses a decision tree structure — if check X shows Y, then root cause is Z — guiding the engineer through branching paths based on what they observe", "Includes shell commands to run automatically", "Is written by the on-call engineer during the incident rather than in advance"],
+    options: ["Lists more steps than a checklist", "Branches to different checks based on observed evidence", "Includes shell commands to run automatically", "Is written by the on-call engineer during the incident rather than in advance"],
     correctIndex: 1,
     explanation: "A decision tree in the diagnosis section eliminates cognitive load during an incident by providing conditional paths: \"Is latency high on all routes or just one? If all routes, check saturation. If one route, check that route's specific query and dependencies.\" A flat checklist requires the engineer to evaluate all items regardless of what they find.",
   },
@@ -395,7 +392,7 @@ export const quiz = [
   },
   {
     id: "ir-q8",
-    question: "What are the required four sections of a blameless postmortem?",
+    question: "Which four sections capture impact, sequence, failure mechanism and prevention in a blameless postmortem?",
     options: ["Alert rule, PromQL query, fix commit, and deployment timestamp", "Summary, timeline, root cause, and action items", "Symptoms, diagnosis, resolution, and escalation", "Incident ID, severity, duration, and assigned engineer"],
     correctIndex: 1,
     explanation: "A blameless postmortem contains a Summary (what failed and user impact), Timeline (chronological events from symptom to resolution), Root Cause (the system failure that allowed the incident), and Action Items (concrete, assignable tasks that prevent recurrence). The action items section is the highest-value output.",

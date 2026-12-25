@@ -1,0 +1,83 @@
+---
+title: "What makes something a language?"
+description: "Give a report writer a way to enter formulas. Decide what counts as a program, what it means and which mistakes to report."
+module: "Origins"
+moduleSlug: "00-origins"
+lessonSlug: "05-design-a-language"
+order: 5
+difficulty: "Foundation"
+estimatedMinutes: 5
+prerequisites: ["00-origins/04-languages-and-hosts"]
+tags: ["language design", "syntax", "semantics", "library", "grammar", "Blood"]
+---
+
+You build a reporting tool. A customer wants to type `price * count + shipping` into a box. They want tomorrow's report to reuse the formula with tomorrow's prices. They don't want to write or deploy JavaScript.
+
+You could offer a library function, `total(price, count, shipping)`. That solves one calculation. But tomorrow they may ask for `price * (count + 1)`. Who decides how to put the operations together?
+
+## Give the user a way to say something new
+
+A **library** supplies operations you call using the surrounding language's rules. A **framework** might also decide when those calls happen. Neither requires you to invent a new way of writing expressions.
+
+If you accept a string, define which strings are valid formulas and specify what those formulas mean, you've begun defining a language. You can ship its implementation as a library. These aren't competing packaging choices.
+
+Start small. Our language has only numbers, names, addition, multiplication and parentheses. No file commands, function calls or assignments. This is a **domain-specific language**: it expresses a narrow class of problems on purpose.
+
+## Write down the rules before the code
+
+Two different questions matter:
+
+- **Syntax:** is this a well-formed expression? A number or name can stand alone. An operator needs an expression on either side. Parentheses enclose an expression. Multiplication groups more tightly than addition unless parentheses say otherwise.
+- **Semantics:** what should a valid expression do? A number gives its numeric value. A name gets its value from a supplied table. An absent name is an error. Evaluate the left input before the right, then combine the values. Use JavaScript number arithmetic in this prototype.
+
+For example, with `price = 4`, `count = 3`, `shipping = 2`, the expression `price * count + shipping` gives 14. With `shipping = 0`, it gives 12. With no entry for `shipping`, **there is no answer**. Treating a missing field as zero could quietly make shipping free.
+
+<InlineCheck id="design-missing" />
+
+## Find the first place a mistake is knowable
+
+We'll build the implementation in small pieces. Imagine a cursor under the current character. First group the text into meaningful pieces, then decide how they fit together, then compute. Try to predict when you could reject `price + * 3`: is `*` itself forbidden, or is it in the wrong place?
+
+<Walkthrough title="One formula, three jobs" steps={[
+  {label:'Scan',value:'price + * 3 → name, plus, times, number',detail:'A scanner identifies the pieces, called tokens. Each of these spellings is legal in isolation. The scanner does not decide whether times belongs here.'},
+  {label:'Parse',value:'price + [a value belongs here]',detail:'A parser checks how the pieces fit together. It expected the right input of plus but found times. Stop here, before fetching any prices.'},
+  {label:'Repair and evaluate',value:'price + 3   with price = 4   →   7',detail:'After removing the stray star, the parser can group price and 3 as the inputs of addition. An evaluator uses that grouping and the supplied table to compute a number.'}
+]} />
+
+A scanner could reject `price @ 3` because we never gave `@` a meaning. An evaluator could reject `tax + 3` if the table contains only `price`. Returning the same “invalid formula” error for all three cases would discard information that helps the author fix the problem.
+
+<InlineCheck id="design-stage" />
+
+## How large does a language have to be?
+
+The [Blood project](https://blood-lang.org/) describes a much broader language. Its [README at revision 0e9bfe3](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/README.md#L12-L22) says it targets native code and WebAssembly and lists services a function can require. Those are the authors' claims about their design.
+
+For something you can verify directly, look at the last check in [the compiler's parse_data_expr function](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/compiler/syntax/parse.blood#L570-L580). After parsing a value it checks for `Tok.End`. That means extra material is an error on this path. It doesn't demonstrate compiler speed or prove every parser uses the same check.
+
+Here is the design lesson I take from that check: if a user enters `12 34`, returning `12` is worse than rejecting the formula. A useful tool must notice the ignored `34`. We'll make that decision in our parser too.
+
+## Let examples become your specification
+
+<ExerciseCard title="Design the contract before writing the calculator" difficulty="Foundation"
+  scenario="Use a text editor. This experiment needs no compiler. Keep your examples to test the implementation in the next four labs."
+  objective="Build a set of cases that exposes the difference between invalid text, invalid structure and missing data."
+  steps={[
+    {step:1,description:'Make columns for source, name table, predicted result and first failing stage. Start with price + 3, price @ 3, price + * 3 and tax + 3, with price set to 4 and no tax.'},
+    {step:2,description:'Add tax = 0. Predict exactly which rows change. Rewrite price + 3 as price + 3 * 2 and then (price + 3) * 2. Calculate both answers.'},
+    {step:3,description:'Invent a rule for two adjacent numbers, such as 12 34. Write down how the user would notice if the calculator ignored the second number.'}
+  ]}>
+  <VerificationChecklist items={[
+    {id:'design-stages',label:'I identified 7, a scanner error, a parser error and a missing name, in that order.'},
+    {id:'design-contract',label:'Only the missing name became valid when tax was supplied. Grouping changed 10 to 14 without changing any numbers.'}
+  ]} />
+</ExerciseCard>
+
+Now we can write the first part without guessing what it is supposed to do. [Turn a string into tokens](/modules/00-origins/01-from-source-to-silicon).
+
+export const quiz = [
+  {id:'design-missing',question:'A report uses cost + tax. The language treats a missing name as an error. Why distinguish no tax entry from tax = 0?',options:['Zero is a syntax error','Missing data might mean the charge was never supplied','All unknown names should become one','A table cannot store zero'],correctIndex:1,explanation:'A real zero is a known amount. Substituting zero for absent input can silently corrupt the result.'},
+  {id:'design-stage',question:'The symbols + and * are both allowed, but 4 + * 3 is not. Which job finds this mistake in our three-stage calculator?',options:['Scanning individual spellings','Looking up a value','Parsing how the pieces fit','Formatting the result'],correctIndex:2,explanation:'The star is a known token but cannot start the right input of the plus.'},
+  {id:'design-library',question:'A TypeScript package accepts a formula string and defines rules for valid formulas and their meaning. Can this be a language implementation?',options:['Yes, a library can implement a language','No, a language must have its own CPU','Only if the package runs a web server','Only if every expression is native code'],correctIndex:0,explanation:'Packaging the implementation as a library does not erase the rules of the input language.'},
+  {id:'design-rules',question:'Two calculators accept exactly the same expressions. One reports missing names; the other substitutes zero. What changed?',options:['The character encoding','The accepted punctuation','Only the editor','The meaning of a name lookup'],correctIndex:3,explanation:'They agree on syntax but give different behavior to the same valid expression.'},
+  {id:'design-delayed',question:'A filter builder accepts status = paid trailing-junk but silently ignores the final text. What test would expose this?',options:['Call it twice with valid input','Assert that a valid prefix followed by invalid extra input is rejected','Measure the length of paid','Replace every field with a constant'],correctIndex:1,explanation:'Success has to account for the entire input rather than just its valid prefix.'}
+]

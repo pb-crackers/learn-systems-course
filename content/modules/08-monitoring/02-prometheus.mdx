@@ -13,26 +13,24 @@ tags: ["prometheus", "promql", "metrics", "counter", "gauge", "histogram", "aler
 
 ## Overview
 
-Most monitoring systems work by having your application push metrics to a central collector. You instrument your code to call `metrics.send("requests_total", 1)` and hope the data arrives. If your app crashes mid-send, metrics are lost. If your collector is overloaded, it backpressures your app.
+A request finishes in Express. In `docker/monitoring/app/app.js`, a callback on the response's `finish` event increments a counter and stops a timer. The `prom-client` library holds those numbers in the Node process. It doesn't send a message to a database on every request.
 
-Prometheus flips this model: Prometheus pulls metrics from your application. Your app exposes a `/metrics` endpoint. Prometheus periodically fetches it. If Prometheus is down, your app is unaffected. If your app is down, Prometheus knows immediately — because fetching `/metrics` failed.
-
-This pull-based architecture is Prometheus's defining design decision. Understanding it is the key to understanding everything else about how Prometheus works.
+**Prometheus** is a second process. It fetches a snapshot of those numbers over HTTP (**pull**), stores a history and evaluates questions written in **PromQL**, its query language. Contrast **push**, where the app or an agent initiates delivery. With pull, a short-lived process could start and disappear between visits.
 
 ## How It Works
 
 ### The Scrape Model
 
-Prometheus operates on a scrape cycle:
+A **target** is an address Prometheus polls. A **job** groups related targets. A **scrape** is one attempt to read metrics. In this stack, the `monitored-app` job has one target, `app:3000`. Predict what Prometheus can tell if three requests happen between visits.
 
-```
-Every scrape_interval (default: 15s):
-  1. Prometheus reads its config to find targets (your apps, services, exporters)
-  2. For each target, Prometheus sends an HTTP GET to http://target:port/metrics
-  3. The target responds with metrics in the Prometheus text format
-  4. Prometheus parses the response and writes the data to its time-series database (TSDB)
-  5. Prometheus records up{job="your-app"} = 1 (scrape succeeded) or 0 (scrape failed)
-```
+<Walkthrough title="Two visits to the same counter" steps={[
+  {label: 'Read', value: '12:00:00 · /health total = 40', detail: 'Prometheus sends GET /metrics. The app reports 40 completed health checks so far. Prometheus stores the time and value, plus up = 1 for this successful scrape.'},
+  {label: 'Handle', value: '40 → 41 → 42 → 43', detail: 'Three health checks finish. Only the in-process counter changes. No new Prometheus sample exists yet.'},
+  {label: 'Read again', value: '12:00:15 · /health total = 43', detail: 'The lab schedules a scrape every 15 seconds. The same counter now has a second stored sample.'},
+  {label: 'Compare', value: '(43 − 40) / 15 = 0.2 req/s', detail: 'Assuming no reset, the average is one request per five seconds. The three could all have arrived in the first second.'}
+]} />
+
+If the second visit times out, Prometheus records `up = 0`, **not** a request count of zero. Check the target error before interpreting missing measurements. An app that exports no metrics of its own can sometimes be monitored through an **exporter**, a program that translates another system's measurements into this format.
 
 The `/metrics` endpoint response looks like this:
 
@@ -62,7 +60,7 @@ metric_name{label1="val1",label2="val2"} → [(t1, v1), (t2, v2), (t3, v3), ...]
 
 A metric like `http_requests_total{method="GET",route="/api/users",status_code="200"}` is a single time-series. `http_requests_total{method="POST",route="/api/orders",status_code="201"}` is a different time-series — same metric name, different label set.
 
-Labels are the key to Prometheus power. You can aggregate, filter, and split metrics by labels. "Show me error rate broken down by route" is a label aggregation query.
+Prometheus adds labels such as `job` and `instance` (the target address). Every distinct combination costs storage and query work. The number of combinations is **cardinality**. Three methods × ten route templates × four status codes can make 120 series per instance. The lab uses raw paths for a few fixed endpoints; on a real app, label `/orders/:id`, not every order number. Keep request IDs in logs.
 
 ### Metric Types
 
@@ -74,13 +72,13 @@ A counter only ever increases (or resets to zero when the process restarts). Cou
 http_requests_total{method="GET",status_code="200"} → 12847
 ```
 
-The raw counter value is rarely useful — it always goes up. What matters is the rate of increase. Always use `rate()` with counters:
+For a cumulative total, read the counter. For traffic per second, select samples from the last five minutes with `[5m]`, then pass them to `rate()`. Read the expression from the inside out:
 
 ```promql
 rate(http_requests_total[5m])
 ```
 
-This returns the per-second rate of increase, averaged over the last 5 minutes. If the counter goes from 12000 to 12847 in 5 minutes (300 seconds), the rate is 847/300 ≈ 2.82 requests per second.
+For a steady increase of 847 over 300 seconds, expect about 2.82 requests/second. Prometheus uses at least two samples per series, accounts for visible counter resets and estimates change out to the window boundaries. With fewer samples the series is absent, not zero. `increase()` gives the estimated count over the window instead of dividing by seconds.
 
 **Gauge**
 
@@ -113,7 +111,9 @@ http_request_duration_seconds_count 12847
 
 The `le` label means "less than or equal to." A bucket with `le="0.1"` contains the count of all requests that completed in 100ms or less. `+Inf` contains all requests. The `_sum` is the sum of all observed values. The `_count` is the total number of observations.
 
-The canonical histogram query is the P95 latency:
+Here, 12,700 finished within 500 ms and 12,100 within 250 ms. How many took over 250 and at most 500? Subtract: **600**. Never add cumulative buckets. The 95% rank is about 12,205, so the lifetime P95 lies between those limits; exact durations were discarded.
+
+To estimate **recent** P95 instead, turn each bucket counter into a rate, add matching limits across instances with the same bucket layout, then estimate the 95% cutoff. This query assumes a `route` label like the lab's, omitted above for clarity:
 
 ```promql
 histogram_quantile(0.95,
@@ -121,7 +121,9 @@ histogram_quantile(0.95,
 )
 ```
 
-This returns: "95% of requests complete in X seconds or less, broken down by route."
+Keep `le` or you lose the bucket boundaries. Keep `route` for a separate estimate per route. Classic histograms interpolate within a bucket, so a coarse bucket can obscure a change. A result of `0.32` means an estimated 320 ms, not 32%.
+
+<InlineCheck id="prom-q3" />
 
 **Summary**
 
@@ -131,7 +133,9 @@ Summaries are similar to histograms but calculate quantiles client-side. They ar
 
 ### Essential PromQL Patterns
 
-PromQL (Prometheus Query Language) is a functional query language for time-series data. Every PromQL expression returns either an instant vector (one value per time-series, right now) or a range vector (multiple values per time-series over a time window).
+In Prometheus's query screen, use **Table** to evaluate one expression at one time. An **instant vector** is a set of labeled rows, one value per series. A **range vector** gives a window of samples per series to a function such as `rate`. A plain number like `0.95` is a scalar. Graphing repeats the calculation at successive times; `[5m]` is the lookback at **each** point, not the width of the chart.
+
+Suppose `/orders` has two status rows after `rate`: 9 successes/s and 1 failure/s. `/search` has 4 successes/s. Predict `sum(...) by (route)`: the status labels disappear, leaving `/orders` at 10 and `/search` at 4. Without grouping, the sum is 14. Try these expressions **one at a time**:
 
 ```promql
 # 1. Select all time-series for a metric (instant vector)
@@ -157,13 +161,13 @@ up{job="monitored-app"}
 # 7. Current memory usage in bytes
 process_resident_memory_bytes{job="monitored-app"}
 
-# 8. Heap growth rate (key query for memory leak detection)
-increase(nodejs_heap_used_bytes[5m])
+# 8. Net change of a gauge, in bytes, not bytes per second
+delta(process_resident_memory_bytes{job="monitored-app"}[5m])
 ```
 
 Key PromQL rules:
-- Use `rate()` with counters. Never graph raw counter values — they just go up.
-- Use raw gauge values. Never use `rate()` with gauges — a rate of memory usage change is rarely what you want.
+- Apply `rate()` **before** summing counters so a reset on one instance isn't hidden by growth on another.
+- For gauges, a decrease is real, not a reset. Use `delta()` for estimated net change. A rising memory reading alone does not prove a leak.
 - `rate()` requires a range vector (the `[5m]` suffix). `sum()`, `avg()`, and aggregations work on instant vectors.
 - The `by (label)` clause preserves labels in aggregations. Without it, all labels are dropped.
 
@@ -171,7 +175,9 @@ Key PromQL rules:
 
 ### Alert Rules
 
-Prometheus evaluates alert rules on the `evaluation_interval` (default: 15s). An alert rule defines a PromQL expression that, when true, moves the alert into PENDING state. After the `for` duration elapses, the alert becomes FIRING and is sent to Alertmanager.
+A rule is a saved query Prometheus runs on a schedule. Here `evaluation_interval` is 15 seconds, distinct from the scrape schedule (both upstream defaults are one minute). A comparison filters out nonmatching rows. Each remaining label set starts its own PENDING timer. Once it persists for `for`, it becomes FIRING and is sent to **Alertmanager**, the service that routes notifications.
+
+**Watch the denominator.** PromQL divides rows with matching labels. Dividing a 500 row by ungrouped traffic matches only that same 500 row: 1/1 instead of 1/10. See how `HighErrorRate` avoids this: `=~"5.."` matches three-character statuses starting with 5; both sums drop the status label. A missing failure series gives no ratio, not proof of health.
 
 ```yaml
 groups:
@@ -200,9 +206,9 @@ groups:
 
       - alert: HighErrorRate
         expr: >
-          rate(http_requests_total{status_code=~"5.."}[5m])
+          sum(rate(http_requests_total{job="monitored-app",status_code=~"5.."}[5m]))
           /
-          rate(http_requests_total[5m])
+          sum(rate(http_requests_total{job="monitored-app"}[5m]))
           > 0.05
         for: 2m
         labels:
@@ -221,14 +227,12 @@ The alert lifecycle:
 4. After `for` elapses → alert becomes FIRING
 5. Prometheus sends firing alert to Alertmanager
 6. Alertmanager routes, groups, and sends notifications (Slack, PagerDuty, email, webhook)
-7. When the condition resolves → Prometheus sends a RESOLVED notification
+7. Prometheus reports recovery to Alertmanager; delivery of a resolution depends on receiver configuration.
 
-<Callout type="warning" title="node-exporter Does Not Work on macOS">
-`prom/node-exporter` does NOT work on macOS — node-exporter does NOT work on macOS because it reads Linux `/proc` and `/sys` filesystems — `/proc/stat`, `/proc/meminfo`, `/sys/block/` — that do not exist on macOS.
+<InlineCheck id="prom-q7" />
 
-For container-level metrics in local development, use `gcr.io/cadvisor/cadvisor` instead. cAdvisor uses the Docker socket API to collect container CPU, memory, and network metrics — it works cross-platform because it talks to Docker, not the OS filesystem.
-
-The Docker Compose monitoring stack in `docker/monitoring/` uses cAdvisor for exactly this reason.
+<Callout type="warning" title="Which machine are you measuring?">
+Linux node-exporter collectors use kernel files such as `/proc/stat`. A native macOS build has a different set of collectors. Under Docker Desktop, Linux containers run in a VM. The lab uses cAdvisor to inspect container resource use via Linux interfaces and mounted paths. Availability depends on Docker permissions and platform; those numbers are not measurements of the entire Mac.
 </Callout>
 
 <Callout type="tip" title="Reloading Prometheus Config Without Restarting">
@@ -240,7 +244,7 @@ curl -X POST http://localhost:9090/-/reload
 
 This requires the `--web.enable-lifecycle` flag in the Prometheus container command. The monitoring stack already includes this flag.
 
-Without this flag, config changes require a full container restart, which resets any in-progress alert PENDING timers.
+A `SIGHUP` signal also requests a reload. Check the Prometheus logs for parsing errors before assuming new rules are active. Keep lifecycle endpoints private.
 </Callout>
 
 <Callout type="deep-dive" title="What up{job='monitored-app'} == 1 Actually Means">
@@ -248,27 +252,20 @@ The `up` metric is set to 1 when Prometheus successfully makes an HTTP GET to yo
 
 What `up == 1` does NOT guarantee: that your app is correctly serving real user traffic. Your `/metrics` endpoint could return 200 while every other route returns 500. The app could be out of memory and failing all requests, but if `/metrics` still responds, `up` is 1.
 
-Always combine the `up` check with application-level metrics:
-
-```promql
-# Both must be true for confidence the app is healthy
-up{job="monitored-app"} == 1
-AND
-rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m]) < 0.01
-```
-
-The `up` metric tells you Prometheus can reach the app. Your error rate metric tells you the app is actually working.
+Compare `up` with the rate of successful user requests and probe a representative route directly. The app even counts visits to `/metrics` itself. Traffic on that route alone is evidence of scraping, not customer activity.
 </Callout>
 
-<InlineCheck id="prom-q7" />
+<InlineCheck id="prom-q4" />
 
 ## Hands-On Exercise
+
+Use a private development machine with Docker Compose, `curl` and Python 3. Start from the repository root. The stack publishes ports and gives anonymous visitors Grafana admin access; don't expose it on an untrusted network. `open` is for macOS; elsewhere visit the URL manually. Paste PromQL into the Prometheus query box, not your shell. Leave the stack up for Grafana, or run `docker compose down` from `docker/monitoring` when done.
 
 <ExerciseCard
   title="Write PromQL Queries Against a Running Application"
   difficulty="Foundation"
   scenario="Your team deployed a Node.js API instrumented with prom-client. The Docker Compose monitoring stack exposes Prometheus at localhost:9090. Use the Prometheus UI to write PromQL queries that answer real questions about the application's health."
-  objective="By the end of this exercise, you will be able to write and interpret the 8 essential PromQL patterns, distinguishing counter vs gauge queries and understanding what each returns."
+  objective="Follow a real request from the app through two scrapes and distinguish counts, rates, percentile estimates and memory usage."
   annotated={true}
   steps={[
     {
@@ -287,7 +284,7 @@ The `up` metric tells you Prometheus can reach the app. Your error rate metric t
     },
     {
       step: 2,
-      description: "Wait for the stack to start and open the Prometheus UI. It takes 5-10 seconds for all services to register as scrape targets.",
+      description: "Open Prometheus. If it is still starting, check docker compose ps and retry when ready. Target discovery and the first scrape can take longer than ten seconds.",
       command: "sleep 10 && open http://localhost:9090",
       annotations: [
         { token: "sleep", description: "Pauses execution for the specified number of seconds before running the next command." },
@@ -313,24 +310,21 @@ The `up` metric tells you Prometheus can reach the app. Your error rate metric t
     },
     {
       step: 4,
-      description: "Query 1: Is the app up? Run this in the Prometheus UI expression browser.",
-      command: `echo 'PromQL: up{job="monitored-app"}  → Should return 1 (scrape succeeded)'`,
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the PromQL query to enter in the browser." },
-        { token: `'PromQL: up{job="monitored-app"} ...'`, description: "Specifies the text to print, containing the PromQL expression that checks whether Prometheus successfully scraped the monitored-app target." }
-      ]
+      description: "In Prometheus, execute this PromQL in Table view. Expect 1 after a successful scrape. If empty, check the job name and Targets page.",
+      command: `up{job="monitored-app"}`,
+      annotations: [{ token: "up", description: "Prometheus generates this series itself." }]
     },
     {
       step: 5,
-      description: "Generate some traffic to the app so metrics have values to query.",
-      command: "for i in $(seq 1 50); do curl -s http://localhost:3000/ > /dev/null; curl -s http://localhost:3000/health > /dev/null; done",
+      description: "In the shell, create both route series, allow a baseline scrape, then generate traffic and allow another scrape. Inspect the app's raw totals before querying Prometheus.",
+      command: "curl -fsS http://localhost:3000/ && curl -fsS http://localhost:3000/health && sleep 20 && for i in $(seq 1 50); do curl -fsS http://localhost:3000/ > /dev/null; curl -fsS http://localhost:3000/health > /dev/null; done; curl -fsS http://localhost:3000/metrics | grep '^http_requests_total'; sleep 20",
       annotations: [
         { token: "for", description: "Starts a shell loop that iterates over a list of values, executing the loop body for each value." },
         { token: "i", description: "Names the loop variable that takes each value from the sequence on each iteration." },
         { token: "$(seq 1 50)", description: "Runs the seq command as a subshell, generating the integers 1 through 50 as the list of values to iterate over." },
         { token: "do", description: "Marks the beginning of the loop body — the commands between do and done run once for each iteration." },
         { token: "curl", description: "Makes an HTTP request to the specified URL, sending a GET request to the app." },
-        { token: "-s", description: "Runs curl in silent mode, suppressing progress and error output so the loop runs cleanly without terminal noise." },
+        { token: "-fsS", description: "Hide the progress meter but show transfer and HTTP errors." },
         { token: "http://localhost:3000/", description: "Specifies the root route of the monitored app to generate HTTP request metrics on that route." },
         { token: "> /dev/null", description: "Redirects the response body to the null device, discarding the output since only the metric increment matters." },
         { token: "http://localhost:3000/health", description: "Specifies the health check route of the monitored app to generate metrics on a second route." },
@@ -340,38 +334,26 @@ The `up` metric tells you Prometheus can reach the app. Your error rate metric t
     {
       step: 6,
       description: "Query 2: Total HTTP requests (counter — shows cumulative count since startup).",
-      command: `echo 'PromQL: http_requests_total{job="monitored-app"}  → Shows cumulative requests per route/method/status'`,
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the PromQL query for the counter metric." },
-        { token: `'PromQL: http_requests_total...'`, description: "Specifies the text to print, containing the PromQL expression that selects the cumulative HTTP request counter for the monitored-app job." }
-      ]
+      command: `http_requests_total{job="monitored-app"}`,
+      annotations: [{ token: "http_requests_total", description: "Compare the route totals with the raw output. The /metrics route can increase between readings." }]
     },
     {
       step: 7,
       description: "Query 3: Request rate over 5 minutes (counter with rate() — per-second rate of requests).",
-      command: "echo 'PromQL: rate(http_requests_total[5m])  → Shows ~requests per second for each time series'",
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the PromQL rate query." },
-        { token: "'PromQL: rate(http_requests_total[5m])...'", description: "Specifies the text to print, containing the PromQL expression that computes the per-second rate of the counter averaged over a 5-minute window." }
-      ]
+      command: `rate(http_requests_total{job="monitored-app"}[5m])`,
+      annotations: [{ token: "rate", description: "Look for positive values for / and /health, not just /metrics." }]
     },
     {
       step: 8,
       description: "Query 4: P95 request latency (histogram_quantile — 95th percentile latency).",
-      command: "echo 'PromQL: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))  → Returns P95 latency in seconds'",
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the PromQL histogram quantile query." },
-        { token: "'PromQL: histogram_quantile(0.95, ...)...'", description: "Specifies the text to print, containing the canonical P95 latency expression that combines histogram_quantile with rate and sum aggregation." }
-      ]
+      command: `histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{job="monitored-app"}[5m])))`,
+      annotations: [{ token: "le", description: "Preserve each upper limit for interpolation." }]
     },
     {
       step: 9,
-      description: "Query 5: Current heap memory usage (gauge — read raw value directly).",
-      command: `echo 'PromQL: process_resident_memory_bytes{job="monitored-app"}  → Memory in bytes (gauge, read raw)'`,
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the PromQL gauge query." },
-        { token: `'PromQL: process_resident_memory_bytes...'`, description: "Specifies the text to print, containing the PromQL expression that reads the resident memory gauge directly without rate() since gauge values are meaningful raw." }
-      ]
+      description: "Query 5: Read process resident memory in bytes. This includes more than the JavaScript heap.",
+      command: `process_resident_memory_bytes{job="monitored-app"}`,
+      annotations: [{ token: "process_resident_memory_bytes", description: "A gauge: divide by 1,048,576 for MiB." }]
     },
     {
       step: 10,
@@ -394,8 +376,8 @@ The `up` metric tells you Prometheus can reach the app. Your error rate metric t
     answer="The up metric tests whether Prometheus can successfully make an HTTP GET to the /metrics endpoint and receive a valid response. A container showing running in docker compose ps only means the process started — it does not mean the application inside is ready to serve requests. Investigate by checking the app logs with docker compose logs app to see if the application crashed or failed to bind to its port. Also verify the prometheus.yml target configuration has the correct host and port, since Prometheus resolves app:3000 by Docker service name and a misconfigured target would cause DOWN even if the container is healthy."
   />
   <ScenarioQuestion
-    question="You run rate(http_requests_total[5m]) immediately after starting the stack and get 0 for all time series. You then run http_requests_total and see cumulative counts of 0 as well. A teammate says rate() is broken and you should graph the raw counter instead. Are they right? What do these results actually tell you, and what should you do next?"
-    answer="Your teammate is wrong about rate() being broken, but they are identifying the right symptom for the wrong reason. A raw counter of 0 means no HTTP requests have reached the app yet since startup — rate() of zero-value counters will also be zero, which is mathematically correct. The fix is to generate traffic first, then query. After running the curl traffic loop from step 5, wait one full Prometheus scrape interval (15 seconds) for the new metric values to be ingested, then re-run rate(). Graphing raw counter values instead of rate() would be incorrect — the counter only increases and would give you total requests since startup, not requests per second, making it useless for understanding current load."
+    question="Why might a newly created route counter show 51 while its five-minute rate is empty or zero?"
+    answer="One scrape is insufficient for a rate. Two identical readings give zero even if 51 requests arrived before the first scrape. Send more requests between successful scrapes and check that the same route and status labels increase."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -424,7 +406,7 @@ The `up` metric tells you Prometheus can reach the app. Your error rate metric t
   />
 </ExerciseCard>
 
-<InlineCheck id="prom-q4" />
+<InlineCheck id="prom-q8" />
 
 ## Quick Reference
 
@@ -445,7 +427,7 @@ The `up` metric tells you Prometheus can reach the app. Your error rate metric t
         { command: "rate(metric[5m])", description: "Per-second rate of increase for a counter over 5-minute window", example: "rate(http_requests_total[5m])" },
         { command: "sum(expr) by (label)", description: "Aggregate a metric across dimensions, preserving one label", example: "sum(rate(http_requests_total[5m])) by (route)" },
         { command: "histogram_quantile(0.95, sum(rate(bucket[5m])) by (le))", description: "P95 latency from histogram data", example: "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))" },
-        { command: "increase(metric[5m])", description: "Total increase of a counter over 5 minutes (not per-second rate)", example: "increase(nodejs_heap_used_bytes[5m])" },
+        { command: "increase(metric[5m])", description: "Estimated increase of a counter over five minutes", example: "increase(http_requests_total[5m])" },
       ]
     },
     {
@@ -467,11 +449,11 @@ export const quiz = [
     question: "Prometheus uses a pull-based scrape model. What does this mean in practice?",
     options: ["Your application pushes metrics to Prometheus on every request", "Prometheus periodically fetches the /metrics endpoint from each target", "Metrics are stored in your application and Prometheus reads the database", "Prometheus receives metrics over a message queue"],
     correctIndex: 1,
-    explanation: "In the pull model, Prometheus sends an HTTP GET to each target's /metrics endpoint on every scrape interval (default 15s). This means if your app is down, Prometheus detects it immediately because the scrape fails — rather than waiting for the app to stop pushing.",
+    explanation: "Prometheus initiates HTTP requests on a configured schedule. A failure is visible at a failed scrape, not necessarily at the instant the service stops.",
   },
   {
     id: "prom-q2",
-    question: "Why should you always use rate() when graphing a counter metric?",
+    question: "Why use rate() rather than a raw request counter to graph requests per second?",
     options: ["rate() compresses the data to save storage space", "A raw counter only ever increases, making it useless for understanding current load; rate() converts it to a per-second rate of change", "rate() is required by Prometheus syntax for all metric types", "Counters cannot be queried without rate() — the query will error"],
     correctIndex: 1,
     explanation: "A counter's raw value just goes up and tells you the total since process start, not current activity. rate() computes the per-second rate of increase over a time window (e.g., [5m]), giving a meaningful measure of current throughput or error frequency.",
@@ -525,14 +507,14 @@ export const quiz = [
   },
   {
     id: "prom-q9",
-    question: "Why does node-exporter NOT work on macOS?",
+    question: "Why can’t a Linux node-exporter container read native Mac CPU statistics from the Mac’s /proc/stat?",
     options: ["macOS uses a different Prometheus text format", "node-exporter reads Linux-specific /proc and /sys filesystems that do not exist on macOS", "Prometheus only supports scraping on Linux systems", "macOS containers cannot expose port 9090"],
     correctIndex: 1,
-    explanation: "node-exporter collects host-level metrics by reading Linux kernel filesystems like /proc/stat and /proc/meminfo. These do not exist on macOS. For local development on macOS, cAdvisor is used instead because it collects metrics via the Docker socket API, which is cross-platform.",
+    explanation: "Docker Desktop runs Linux containers inside a VM. Linux kernel files describe that environment, not the native Mac. Native exporters can use other OS interfaces.",
   },
   {
     id: "prom-q10",
-    question: "How do you reload Prometheus configuration without restarting the container?",
+    question: "With --web.enable-lifecycle enabled, which HTTP request reloads Prometheus configuration without restarting?",
     options: [
       "docker compose restart prometheus",
       "curl -X POST http://localhost:9090/-/reload",

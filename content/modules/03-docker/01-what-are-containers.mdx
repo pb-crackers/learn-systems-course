@@ -13,17 +13,26 @@ tags: ["containers", "namespaces", "cgroups", "overlay-fs", "docker", "kernel", 
 
 ## Overview
 
-Your team lead says "just Docker it" — but what IS a container? The answer matters more than it seems. Teams that treat containers as magic black boxes hit confusing problems: processes that can't find their files, ports that appear open but aren't reachable, memory limits that kill processes without warning. Teams that understand what containers are debug these problems in minutes.
+Suppose you start two copies of a Python server. Both report process ID (PID) 1. Did you boot two computers? A **virtual machine (VM)** boots a guest kernel on virtual hardware. A **Linux container** runs processes on an existing Linux kernel. An Ubuntu **image** supplies files like Python and its libraries, not another running kernel. When Python asks to open a file, that shared kernel handles the request.
 
-Here is the key fact: **a container is not a lightweight VM**. There is no guest OS, no hypervisor, no hardware emulation. A container is an isolated Linux process — or group of processes — using three kernel features you already learned about: namespaces (for isolation), cgroups (for resource limits), and overlay filesystems (for the image layer system). This lesson traces each feature to its Linux foundation.
+Here **host** means the Linux system running Docker Engine. On native Linux that can be your laptop. With Docker Desktop on macOS or Windows, Linux containers run inside a Linux VM. They share *that* kernel, not your Mac or Windows kernel. The `docker` command is a client talking to a background service (the daemon); it can even control a remote host.
+
+Predict how many Python processes exist if you see four PID readings. Track the **observer** each time:
+
+<Walkthrough title="Two servers, one Linux kernel" steps={[
+  {label: 'Host', value: 'A: 12345 · B: 12346', detail: 'Linux schedules two server processes. The host can list both.'},
+  {label: 'Inside A', value: 'A: 1', detail: 'A private PID namespace is a separate numbering and visibility scope. A sees its first process as 1 and cannot list B through its own process table.'},
+  {label: 'Inside B', value: 'B: 1', detail: 'B has a different numbering scope. The kernel still tracks this process as 12346 in the host scope.'},
+  {label: 'Stop A', value: 'Host: 12346 · B: 1', detail: 'When A exits, both readings of A disappear. Nothing rebooted and B keeps serving.'}
+]} />
+
+There were two processes. A **namespace** changes what a process can see; it does not give it a separate CPU or memory budget. For that, look for **control groups**.
 
 ## How It Works
 
 ### Linux Namespaces: Process-Level Isolation
 
-A **namespace** wraps a global Linux resource so that processes inside the namespace see their own isolated instance of that resource. When Docker creates a container, it calls the `clone()` system call with namespace flags — the new process starts in fresh namespaces, isolated from everything outside.
-
-Linux provides six namespaces Docker uses for containers:
+Docker delegates process setup to a **runtime**, the software that launches the program. Linux offers system calls such as `clone()` with flags requesting new namespaces. These are separate choices: a process can share the host network while keeping private PID numbering. Six relevant types follow; user ID remapping in particular is **not** automatic with ordinary rootful Docker.
 
 | Namespace | Flag | What It Isolates |
 |-----------|------|-----------------|
@@ -34,11 +43,9 @@ Linux provides six namespaces Docker uses for containers:
 | IPC | `CLONE_NEWIPC` | System V IPC, POSIX message queues |
 | USER | `CLONE_NEWUSER` | User and group IDs — map container root to non-root on host |
 
-<Callout type="deep-dive" title="Remember PID Namespaces from Lesson 5?">
-In Linux Fundamentals Lesson 5 (Processes), you learned that each process has a PID visible in `/proc`. When Docker creates a container, it calls `clone()` with the `CLONE_NEWPID` flag — the container gets its own PID namespace. The first process inside the container is assigned PID 1. From the host's perspective, the same process has a completely different PID (whatever the kernel assigned in the host's PID namespace).
+<InlineCheck id="container-q3" />
 
-This is why `docker inspect mybox --format "{{.State.Pid}}"` returns something like `12345` — that is the PID you will find in `/proc/12345/ns/` on the HOST. Inside the container, that same process believes it is PID 1.
-</Callout>
+The following transcript assumes native Linux with permission to inspect another user's processes. Use the PID you actually get. On Desktop use `docker top mybox` for the VM-side process list and `docker exec mybox cat /proc/1/status` for the inside view. Don't look up the VM's PID on macOS.
 
 You can see namespace links directly in `/proc`. Every namespace is represented as a symbolic link in `/proc/<PID>/ns/`:
 
@@ -52,7 +59,7 @@ You can see namespace links directly in `/proc`. Every namespace is represented 
     { type: 'command', content: 'docker inspect mybox --format "{{.State.Pid}}"' },
     { type: 'output', content: '12345' },
     { type: 'comment', content: 'View its namespace links — notice the inode numbers (e.g. 4026532345)' },
-    { type: 'command', content: 'ls -la /proc/12345/ns/' },
+    { type: 'command', content: 'sudo ls -la /proc/12345/ns/' },
     { type: 'output', content: 'lrwxrwxrwx 1 root root 0 ... cgroup -> cgroup:[4026531835]' },
     { type: 'output', content: 'lrwxrwxrwx 1 root root 0 ... ipc -> ipc:[4026532345]' },
     { type: 'output', content: 'lrwxrwxrwx 1 root root 0 ... net -> net:[4026532346]' },
@@ -62,16 +69,15 @@ You can see namespace links directly in `/proc`. Every namespace is represented 
     { type: 'command', content: 'ls -la /proc/$$/ns/' },
     { type: 'output', content: 'lrwxrwxrwx 1 user user 0 ... net -> net:[4026531992]' },
     { type: 'output', content: 'lrwxrwxrwx 1 user user 0 ... pid -> pid:[4026531836]' },
+    { type: 'command', content: 'docker rm -f mybox' },
   ]}
 />
 
-The different inode numbers (e.g., `net:[4026532346]` vs `net:[4026531992]`) prove the container is using a different namespace instance. The container has its own network — its own interfaces, routing table, and iptables rules — completely separate from the host.
+Compare links of the **same type** on the same kernel. Different net IDs mean distinct interface and routing views, not a promise that packets cannot cross between them. A virtual link can connect the two.
 
 <Callout type="tip" title="Networking Module Bridge to Docker">
-In the Networking module you learned about network interfaces — each device has its own interfaces and routing table. Each container gets its own NET namespace with its own virtual ethernet interface (typically named `eth0` inside the container). Docker creates a `veth` pair — one end inside the container namespace, one end attached to the `docker0` bridge on the host. When you run `ip link show` on the host after starting a container, you will see `docker0` and a `veth...` interface. That IS the container's network plumbing.
+In the default bridge setup on native, rootful Linux, a virtual Ethernet pair (veth) acts like a cable. One end is typically eth0 inside the container; the other joins the host's docker0 software switch. Use `ip link show` on that Linux host while the container is running. Host networking and rootless setups differ.
 </Callout>
-
-<InlineCheck id="container-q3" />
 
 ### Control Groups (cgroups): Resource Limits
 
@@ -79,21 +85,11 @@ Namespaces provide isolation — but an isolated process could still consume all
 
 Docker uses cgroups to enforce resource limits set by `--memory` and `--cpus` flags. Internally, Docker writes values to files in the cgroup filesystem at `/sys/fs/cgroup/`.
 
-**cgroup v2 hierarchy** (modern Linux — the default since kernel 5.x):
+On **cgroup v2**, a common modern configuration, each group has a directory. Its path varies with the host's service manager. Read the files from inside a container with a private cgroup namespace to avoid guessing the host path.
 
-```
-/sys/fs/cgroup/
-├── system.slice/                    ← systemd services
-├── user.slice/                      ← user sessions
-└── docker/                          ← all Docker containers
-    └── a1b2c3d4e5f6.../             ← per-container cgroup
-        ├── memory.max               ← max memory in bytes
-        ├── cpu.max                  ← CPU quota and period
-        ├── io.max                   ← I/O limits per device
-        └── pids.max                 ← max number of processes
-```
-
-Each file is a text file you can read (and, as root, write). Docker writes to these files when you use `--memory` or `--cpus` flags. When the container process exceeds `memory.max`, the kernel OOM killer terminates it — that is why containers can be killed without warning when they exceed their memory limit.
+- `cpu.max` of `50000 100000` allows the group 50,000 microseconds of CPU time per 100,000 microseconds. A busy thread can run at full speed, exhaust that budget and then wait. This isn't a reserved half-core.
+- `memory.max` of `134217728` allows 128 MiB of charged memory. Linux tries to reclaim space, for instance by dropping cached file pages. If reclaim and available swap cannot help, the kernel may invoke the **out-of-memory (OOM) killer**. It can kill a process in the group; losing the main process stops the container.
+- `io.max` limits device throughput and `pids.max` limits tasks, including threads.
 
 <TerminalBlock
   title="Inspect Docker's cgroup limits on a running container"
@@ -101,11 +97,7 @@ Each file is a text file you can read (and, as root, write). Docker writes to th
     { type: 'comment', content: 'Run a container with resource limits' },
     { type: 'command', content: 'docker run -d --name limited --memory=128m --cpus=0.5 ubuntu:22.04 sleep infinity' },
     { type: 'output', content: 'b2c3d4e5f6a7...' },
-    { type: 'comment', content: 'Find the cgroup path for this container (cgroup v2)' },
-    { type: 'command', content: 'docker inspect limited --format "{{.Id}}"' },
-    { type: 'output', content: 'b2c3d4e5f6a7b2c3d4e5f6a7b2c3d4e5f6a7...' },
-    { type: 'comment', content: 'Read the memory limit Docker wrote to the cgroup file' },
-    { type: 'command', content: 'cat /sys/fs/cgroup/system.slice/docker-b2c3d4e5f6a7*.scope/memory.max' },
+    { type: 'command', content: 'docker exec limited cat /sys/fs/cgroup/memory.max' },
     { type: 'output', content: '134217728' },
     { type: 'comment', content: '134217728 bytes = 128 MiB — exactly what --memory=128m set' },
     { type: 'command', content: 'docker rm -f limited' },
@@ -120,35 +112,22 @@ Older systems use cgroup v1, which has a different hierarchy (separate directori
 
 ### Union/Overlay Filesystem: Image Layers
 
-The third kernel feature containers rely on is the **overlay filesystem** (overlayfs). This is what makes Docker image layers possible.
+A common way to present image files and private changes together is **OverlayFS**. Other storage backends can implement the same behavior differently.
 
 <Callout type="deep-dive" title="Remember Filesystems from Lesson 3?">
 In Linux Fundamentals Lesson 3 (Linux Filesystem), you learned about mount points — how a filesystem is attached at a directory, and how `/proc` and `/sys` are special virtual filesystems. The overlay filesystem is another special filesystem, but its purpose is to merge multiple directory trees into a single unified view.
 </Callout>
 
-The overlay filesystem has three components:
+Suppose both servers read `/app/color` from the same read-only image (the **lower** layer). No separate storage is mounted there. Predict what B reads after A writes `blue`.
 
-```
-Overlay FS Structure
-─────────────────────────────────────────────────────────────────────
+<Walkthrough title="Look up one path in two containers" steps={[
+  {label: 'Read', value: 'Lower: red', detail: 'Each process sees a merged tree. Neither private writable layer (upper) contains this file, so both reads fall through to the image.'},
+  {label: 'Write in A', value: 'Upper A: blue', detail: 'Copy-on-write brings the file into A’s upper layer for modification. The kernel uses a work directory for internal bookkeeping.'},
+  {label: 'Read again', value: 'A: blue · B: red', detail: 'A finds the upper copy first. B still reads the shared lower file.'},
+  {label: 'Delete in A', value: 'A: missing · B: red', detail: 'A deletion marker called a whiteout hides the lower file in A. Without it the original red file would reappear.'}
+]} />
 
-  upper (writable layer)       ← container-specific changes
-  ┌──────────────────────────────────────────────────────────────┐
-  │  /app/new-file.txt   (created inside container)              │
-  │  /etc/hosts          (modified — whiteout of lower layer)    │
-  └──────────────────────────────────────────────────────────────┘
-           ↕  merged view (what the container sees)
-  lower (read-only layers)     ← image layers, stacked
-  ┌──────────────────────────────────────────────────────────────┐
-  │  Layer 3: /app/app.js, /app/package.json (COPY instruction)  │
-  │  Layer 2: /app/node_modules/ (RUN npm install instruction)   │
-  │  Layer 1: /usr, /bin, /etc ... (FROM node:20 base image)     │
-  └──────────────────────────────────────────────────────────────┘
-           ↕  workdir (internal — tracks changes to upper)
-  work directory (internal)    ← kernel bookkeeping
-```
-
-**Copy-on-write**: When a container modifies a file that exists in a lower layer, the overlay filesystem copies that file to the upper layer first, then modifies the copy. The lower layers are never changed. This is why multiple containers can share the same image layers without interfering with each other.
+Stopping and starting A preserves its private changes. A new container from this image starts with `red` again.
 
 When a container is deleted, its upper (writable) layer is discarded. The lower layers remain — they are the image, and they are shared by every container based on that image.
 
@@ -156,39 +135,19 @@ When a container is deleted, its upper (writable) layer is discarded. The lower 
 
 ### Putting It Together: What `docker run` Actually Does
 
-When you run `docker run -d ubuntu:22.04 sleep infinity`, here is the sequence:
+Read `docker run -d ubuntu:22.04 sleep infinity` as a request to create and start a new container in the background. Conceptually:
 
-```
-docker run sequence
-────────────────────────────────────────────────────────────────────
+1. The daemon locates the Ubuntu image, downloading it if needed, and prepares a private writable layer over its files.
+2. Docker and its runtime set up the process's views: a root directory with mounts like `/proc`, a hostname, PID numbering and a network interface. They arrange cgroup membership, any requested limits and security restrictions.
+3. The runtime executes `sleep infinity` as the main process, PID 1 here. There's no Ubuntu boot sequence. The process just waits, so you can inspect it.
 
-  1. Docker daemon prepares the overlay filesystem
-     - Stacks image layers as lower (read-only) directories
-     - Creates a new empty upper (writable) directory for this container
-
-  2. Docker daemon calls clone() with namespace flags:
-     CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS |
-     CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER
-
-  3. Inside the new namespaces, Docker:
-     - Mounts the overlay filesystem as / (the container's root)
-     - Sets up /proc, /sys, /dev virtual filesystems
-     - Configures the network namespace (veth pair, IP address)
-     - Sets hostname in the UTS namespace
-
-  4. Docker writes resource limits to /sys/fs/cgroup/docker/<id>/:
-     - memory.max, cpu.max (if --memory or --cpus were specified)
-
-  5. Docker exec()'s the container command (sleep infinity)
-     - This process becomes PID 1 in the container's PID namespace
-     - From the host's view, it has a normal PID (e.g., 12345)
-```
-
-The container process is a regular Linux process. It has a PID on the host. It is visible in `ps` output from the host. The only difference from a non-containerized process is: it sees isolated namespaces, it is subject to cgroup limits, and its root filesystem is an overlay mount.
+The next lesson separates what's baked into the image from what Docker chooses at launch.
 
 <InlineCheck id="container-q1" />
 
 ## Hands-On Exercise
+
+Use a local Linux Docker Engine for host `/proc` access. On Desktop, substitute `docker exec mybox ls -l /proc/1/ns/` in step 3 to inspect namespace IDs from inside. Before cleanup, `docker exec mybox cat /sys/fs/cgroup/memory.max` on cgroup v2 often prints `max`: no explicit limit at this level, not infinite physical RAM.
 
 <ExerciseCard
   title="Inspect Container Internals from the Host"
@@ -226,30 +185,30 @@ The container process is a regular Linux process. It has a PID on the host. It i
     },
     {
       step: 3,
-      description: "View the namespace links for that PID. Replace HOST_PID with the number from step 2. Note the inode numbers in brackets — these identify each namespace instance.",
-      command: "ls -la /proc/<HOST_PID>/ns/",
+      description: "On native Linux, the shell inserts the PID from inspect. Note the namespace IDs in brackets.",
+      command: `sudo ls -la /proc/$(docker inspect -f '{{.State.Pid}}' mybox)/ns/`,
       annotations: [
         { token: "ls", description: "Lists directory contents." },
         { token: "-l", description: "Shows entries in long format, displaying permissions, owner, size, and modification date for each file." },
         { token: "-a", description: "Includes hidden entries (those starting with a dot) in the listing." },
-        { token: "/proc/<HOST_PID>/ns/", description: "Specifies the namespace directory for the given PID, containing symbolic links that identify each namespace instance by inode number." }
+        { token: "/proc/", description: "Linux exposes a directory for each visible process, including namespace links under ns/." }
       ]
     },
     {
       step: 4,
       description: "Compare: what PID does the process see inside the container? exec runs a command in the container's namespaces. The container sees PID 1 — its own PID namespace starts at 1.",
-      command: "docker exec mybox ps aux",
+      command: "docker exec mybox cat /proc/1/status",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon." },
         { token: "exec", description: "Runs a new process inside an already-running container, sharing its namespaces and filesystem." },
         { token: "mybox", description: "Specifies which running container to execute the command inside." },
-        { token: "ps", description: "Reports a snapshot of the current processes visible inside the container's PID namespace." },
-        { token: "aux", description: "Shows all processes for all users in a detailed format including CPU, memory, and full command line." }
+        { token: "cat", description: "Prints a file without requiring the optional ps utility." },
+        { token: "/proc/1/status", description: "Look for Name: sleep and Pid: 1." }
       ]
     },
     {
       step: 5,
-      description: "Inspect the overlay filesystem mount for this container. The overlay mount shows the lowerdir (image layers), upperdir (writable layer), and merged mount point.",
+      description: "Classic overlay2 exposes layer paths here. If your image store omits GraphDriver data, use docker exec mybox cat /proc/1/mountinfo and find the row for / to identify the root filesystem type.",
       command: `docker inspect mybox --format "{{.GraphDriver.Data}}"`,
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon." },
@@ -274,11 +233,11 @@ The container process is a regular Linux process. It has a PID on the host. It i
 >
   <ScenarioQuestion
     question="Your colleague says the container is 'isolated' but you can see its process in the host's ps output. Is the container truly isolated, or is your colleague wrong? What does namespace isolation actually prevent?"
-    answer="Your colleague is correct, and the apparent contradiction is the key insight. Namespace isolation does not make the process invisible to the host — the host kernel runs all processes, container or not. What namespaces isolate is the container process's VIEW of the system. Inside the container, it sees PID 1 and only its own processes. From the host, you see the real PID (e.g. 12345). Isolation prevents the container from seeing or interfering with other processes, filesystems, and network interfaces — not from being visible to the host kernel."
+    answer="Both observations fit. The host's parent PID namespace can see processes in child namespaces, but the child cannot list the host's processes through its own process table. File and network access are separate questions: a mounted directory or network link can deliberately connect the two environments."
   />
   <ScenarioQuestion
     question="You run docker run --memory=128m and the container process later dies unexpectedly with no application error. What kernel mechanism caused this, and where would you look to confirm your suspicion?"
-    answer="The container exceeded its cgroup memory limit. Docker writes 134217728 bytes to the memory.max file in the container's cgroup directory under /sys/fs/cgroup/. When the process exceeded that limit, the Linux OOM killer fired and sent SIGKILL to the process — exit code 137. To confirm, run docker inspect on the stopped container and check .State.ExitCode (should be 137) and .State.OOMKilled (should be true)."
+    answer="Suspect an OOM kill, but don't diagnose from silence. Check .State.OOMKilled in docker inspect and correlate with host kernel logs for the cgroup. Exit 137 is consistent with SIGKILL, which an operator can also send."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -290,17 +249,17 @@ The container process is a regular Linux process. It has a PID on the host. It i
       },
       {
         id: "namespace-links",
-        label: "You can see namespace symbolic links in /proc/<HOST_PID>/ns/",
+        label: "You identified a PID namespace link from the Linux host or inside the container",
         hint: "Run: ls -la /proc/<HOST_PID>/ns/ — you should see links like 'pid -> pid:[4026532347]'. The inode number in brackets identifies the specific namespace instance."
       },
       {
         id: "pid-differs",
         label: "The process has PID 1 inside the container but a different PID on the host",
-        hint: "Run docker exec mybox ps aux — you should see PID 1 next to 'sleep infinity'. The docker inspect PID from step 2 will be a different, larger number."
+        hint: "Compare Name and Pid in docker exec mybox cat /proc/1/status with docker inspect from step 2."
       },
       {
         id: "overlay-data",
-        label: "You can see the overlay filesystem paths (LowerDir, UpperDir, MergedDir)",
+        label: "You identified overlay paths or the filesystem backing / in mountinfo",
         hint: "Run: docker inspect mybox --format '{{.GraphDriver.Data}}' — you should see map[LowerDir:/var/lib/docker/overlay2/... MergedDir:... UpperDir:... WorkDir:...]"
       }
     ]}
@@ -327,7 +286,7 @@ The container process is a regular Linux process. It has a PID on the host. It i
     {
       title: "cgroup Resource Controllers",
       items: [
-        { command: "memory.max", description: "Maximum memory the container can use in bytes. OOM killer fires when exceeded.", example: "cat /sys/fs/cgroup/docker/<id>/memory.max" },
+        { command: "memory.max", description: "Hard memory limit. Failed reclaim can lead to an OOM kill.", example: "docker exec limited cat /sys/fs/cgroup/memory.max" },
         { command: "cpu.max", description: "CPU quota and period — e.g., '50000 100000' means 50% of one CPU core", example: "cat /sys/fs/cgroup/docker/<id>/cpu.max" },
         { command: "pids.max", description: "Maximum number of processes inside the container — prevents fork bombs", example: "cat /sys/fs/cgroup/docker/<id>/pids.max" },
         { command: "io.max", description: "I/O throttling per block device (bytes per second and operations per second)", example: "cat /sys/fs/cgroup/docker/<id>/io.max" },
@@ -367,11 +326,11 @@ export const quiz = [
       "A separate kernel instance running alongside the host kernel"
     ],
     correctIndex: 1,
-    explanation: "A container is an isolated Linux process, not a VM. It uses namespaces for isolation, cgroups for resource limits, and overlay filesystems for image layers — all Linux kernel features. There is no guest OS, no hypervisor, and no hardware emulation.",
+    explanation: "Linux containers share a kernel. Even when Docker Desktop runs that kernel in a VM, it does not boot a separate kernel per container.",
   },
   {
     id: "container-q2",
-    question: "Which system call does Docker invoke to create a new container process with its own namespaces?",
+    question: "Which Linux system call can a runtime use with CLONE_NEWPID to create a child in a new PID namespace?",
     options: [
       "fork()",
       "execve()",
@@ -379,7 +338,7 @@ export const quiz = [
       "pivot_root()"
     ],
     correctIndex: 2,
-    explanation: "Docker calls clone() with namespace flags such as CLONE_NEWPID and CLONE_NEWNET to create a new process that starts in fresh, isolated namespaces. fork() creates a process in the same namespace, while execve() replaces the current process image.",
+    explanation: "A runtime can use clone() with namespace flags. Ordinary fork() inherits the parent's namespaces, while execve() replaces the program the process runs.",
   },
   {
     id: "container-q3",
@@ -407,7 +366,7 @@ export const quiz = [
   },
   {
     id: "container-q5",
-    question: "A container is started with --memory=128m. The container process grows to use 200MB. What happens next?",
+    question: "A single-process container hits its 128 MiB hard memory limit. Reclaim fails, swap is disabled, and Linux invokes the cgroup OOM killer. What happens?",
     options: [
       "Docker pauses the container until memory is freed",
       "The container is migrated to a host with more memory",
@@ -415,7 +374,7 @@ export const quiz = [
       "The container transparently uses swap space up to 128m more"
     ],
     correctIndex: 2,
-    explanation: "When a container process exceeds the cgroup memory.max value, the Linux OOM killer fires and sends SIGKILL to the process, stopping the container with exit code 137. This happens without any application-level warning because it is a kernel-level enforcement mechanism.",
+    explanation: "The only process is killed. SIGKILL gives it no opportunity to run cleanup. Check OOMKilled, since exit 137 alone doesn't identify the sender.",
   },
   {
     id: "container-q6",
@@ -423,11 +382,11 @@ export const quiz = [
     options: [
       "The base image layers shared by all containers",
       "The kernel's bookkeeping directory for copy-on-write tracking",
-      "The container-specific writable layer that holds all changes made at runtime",
+      "The container-specific writable layer for changes to the overlay tree outside separate mounts",
       "A compressed archive of all image layers merged into one file"
     ],
     correctIndex: 2,
-    explanation: "The upper layer is the container's writable scratchpad. Any file created or modified inside the container lands in the upper layer. The lower layers are the read-only image layers. When the container is removed, only the upper layer is discarded; the image layers remain untouched.",
+    explanation: "The upper layer holds private changes to the overlay tree. Writes to separately mounted volumes go to those volumes instead.",
   },
   {
     id: "container-q7",

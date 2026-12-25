@@ -13,32 +13,23 @@ tags: ["logging", "journald", "syslog", "logrotate", "journalctl", "rsyslog"]
 
 ## Overview
 
-An application has been failing silently for three hours. No alerts fired. When you finally check the server, the process is down and the disk is 98% full — rotated over by uncontrolled log growth. Understanding the Linux logging stack is not just about reading logs — it is about knowing where logs go, how they are stored, and how to prevent them from becoming an operational hazard.
+A deployment fails. Your API printed `ERROR request=42`, but `journalctl -p err` shows nothing. Did the program fail to log? Start by separating **where bytes went** from **what the collector recorded about them**.
 
-Modern Linux uses a layered logging architecture: journald captures structured logs from systemd services, rsyslog optionally forwards those logs to `/var/log/` text files, and logrotate manages retention. This lesson traces each layer.
+### Follow one line
 
-## How It Works
+A file descriptor is a process-local number for an open connection or file. Standard output (stdout) is descriptor 1; standard error (stderr) is 2. The program that launches your app can connect these to a terminal, file, or socket (a communication endpoint). Assume a systemd unit named `api.service` with `StandardOutput=journal`. Predict whether the word ERROR alone changes a record's priority.
 
-### The Logging Pipeline
+<Walkthrough title="From Python to a searchable record" steps={[
+  {label: 'Emit', value: 'print("ERROR request=42", flush=True)', detail: 'Python flushes the line to stdout now instead of holding it in a buffer.'},
+  {label: 'Transport', value: 'descriptor 1 → journal socket', detail: 'The kernel carries bytes to the socket systemd connected at launch. It does not decide where to archive them.'},
+  {label: 'Collect', value: 'MESSAGE=ERROR request=42', detail: 'systemd-journald is a separate user-space process. It builds a record with metadata such as unit, time and priority.'},
+  {label: 'Filter', value: 'PRIORITY=6 (info)', detail: 'With ordinary defaults, unmarked text gets informational priority. Filtering for errors excludes this line even though the message says ERROR.'},
+  {label: 'Optional copy', value: '/var/log/syslog', detail: 'If configured, rsyslog can receive the event and write text. A scheduled utility called logrotate can retire old text files. The journal has separate retention.'}
+]} />
 
-When a service writes to stdout or stderr, and its unit file has `StandardOutput=journal`, the logging pipeline looks like this:
+Start with `journalctl -u api.service --since '10 minutes ago' -o verbose` to see the fields, then narrow the query. In a normal Docker container stdout goes to the runtime instead; try `docker logs` from the host if the logging driver supports it. CI runner output usually belongs to the job log. Don't expect any of these to collect a file the app opens privately.
 
-```
-Application stdout/stderr
-         ↓
-    journald (PID 1 subsystem)
-    /run/log/journal/ or /var/log/journal/
-    Binary structured storage, indexed
-         ↓
-    rsyslog (optional consumer)
-    reads from journald, writes to /var/log/
-    Plain text files: auth.log, kern.log, syslog
-         ↓
-    logrotate (scheduled by cron or systemd timer)
-    Rotates, compresses, and purges old log files
-```
-
-Applications can also write directly to the **syslog socket** (`/dev/log`) — this is how older applications log without being started by systemd. When an application opens `/dev/log` and writes a syslog-format message, journald (or rsyslog, depending on configuration) picks it up.
+Programs can also submit messages through a local syslog socket (`/dev/log`) without being launched by systemd. Which collector listens depends on the host.
 
 <InlineCheck id="log-q1" />
 
@@ -75,27 +66,24 @@ journalctl's `-p` flag filters by severity: `journalctl -p err` shows errors and
 
 journald is the systemd logging daemon. It captures log output from:
 - Services with `StandardOutput=journal` in their unit file
-- The kernel (via `/proc/kmsg`)
-- Applications writing to the syslog socket (`/dev/log` and `/run/systemd/journal/syslog`)
+- Kernel records, normally via `/dev/kmsg`
+- Applications writing to `/dev/log` when connected to journald
 - Applications writing to the journal API directly
 
 journald stores logs as **structured binary data** — not text files. Each log entry is a set of key=value fields: timestamp, hostname, unit name (`_SYSTEMD_UNIT`), PID (`_PID`), the message text (`MESSAGE`), and many more. Because these fields are indexed, filtering is fast — no grep required.
 
-**Log persistence**: By default, journald stores logs in `/run/log/journal/` which is a tmpfs (volatile — cleared on reboot). To enable persistent logging across reboots, create the persistent directory:
+**Log persistence**: With `Storage=auto`, a missing `/var/log/journal/` means runtime storage under `/run/log/journal/` on tmpfs, a temporary filesystem lost at reboot. A distribution may already provision persistent storage. `journalctl --list-boots` shows retained history, not necessarily every boot. On a lab VM using automatic storage, an administrator can enable persistence and flush runtime entries:
 
 ```bash
-mkdir -p /var/log/journal
-systemd-tmpfiles --create --prefix /var/log/journal
-systemctl restart systemd-journald
+sudo mkdir -p /var/log/journal
+sudo systemd-tmpfiles --create --prefix /var/log/journal
+sudo journalctl --flush
+journalctl --disk-usage
 ```
 
-After this, logs accumulate in `/var/log/journal/<machine-id>/`. journald auto-rotates this directory when it reaches 10% of the filesystem or exceeds configured `SystemMaxUse`.
+Persistent journals live under `/var/log/journal/<machine-id>/`. Limits such as `SystemMaxUse` and `SystemKeepFree` govern archived data; active files can keep total usage above a target. `Storage=volatile` overrides directory presence.
 
-<Callout type="deep-dive" title="journald and /var/log/syslog">
-On modern Ubuntu, `/var/log/syslog` is populated by rsyslog reading FROM journald — journald is the primary store. rsyslog connects to journald's socket and re-logs entries to the traditional text files in `/var/log/`. This is why `journalctl` gives you richer filtering than `grep` on `/var/log/syslog` — journalctl queries the structured binary data directly, while syslog is a plain-text re-export that has lost the structured fields.
-
-You can verify this by checking rsyslog's configuration: `grep -r 'imjournal\|journal' /etc/rsyslog.conf /etc/rsyslog.d/` — on Ubuntu 22.04 you will find the `imjournal` module loading journald entries.
-</Callout>
+If rsyslog is installed, check its inputs (`imjournal` reads journal records; `imuxsock` can receive forwarded messages) and output rules before relying on `/var/log/syslog`. The text template may omit fields like unit name even when the journal has them.
 
 <InlineCheck id="log-q3" />
 
@@ -121,22 +109,27 @@ logrotate configuration files live in:
 - `/etc/logrotate.conf` — global defaults
 - `/etc/logrotate.d/` — per-application overrides (e.g., `/etc/logrotate.d/nginx`)
 
-A typical logrotate configuration:
+Suppose nginx has `access.log` open as descriptor 8. Rotation renames that file to `access.log.1` and creates a fresh `access.log`. **Where does the next write to 8 land?** In `.1`: renaming changes a directory entry, not the open file. The application must reopen the original path. This illustrative nginx policy does that after rotation (don't duplicate a packaged rule):
 
-```
-/var/log/myapp/*.log {
-    daily           # rotate every day
-    rotate 14       # keep 14 rotated files (2 weeks of history)
-    compress        # gzip old log files
-    delaycompress   # do not compress the most recent rotated file (still being written to)
-    missingok       # do not error if log file is missing
-    notifempty      # do not rotate if file is empty
-    create 0640 www-data adm   # create new empty log with these permissions and ownership
+```text
+/var/log/nginx/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 www-data adm
+    sharedscripts
     postrotate
-        nginx -s reopen         # tell nginx to open the new log file
+        /usr/sbin/nginx -s reopen
     endscript
 }
 ```
+
+`sharedscripts` runs the command once for the matching set. `delaycompress` buys one cycle, not proof the writer switched. `copytruncate` keeps the original file open but can lose writes between copying and truncating.
+
+<InlineCheck id="log-q7" />
 
 **Key directives:**
 
@@ -151,10 +144,9 @@ A typical logrotate configuration:
 | `postrotate ... endscript` | Script to run after rotation (typically signal the app to reopen logs) |
 | `copytruncate` | Copy the log file then truncate it (for apps that cannot reopen files) |
 
-logrotate runs daily via a cron job at `/etc/cron.daily/logrotate`. You can force rotation manually:
+A timer or cron job normally invokes logrotate daily. A policy is not a running process: an hourly growth spike can still fill the disk before the next check. Preview without changing logs:
 
 ```bash
-logrotate --force /etc/logrotate.d/nginx   # force-rotate one config
 logrotate --debug /etc/logrotate.conf      # dry-run to see what would happen
 ```
 
@@ -168,24 +160,25 @@ When you operate a single server, SSH and `journalctl` work fine. When you have 
 2. **Lost logs**: If a server dies, its logs may die with it (unless stored persistently off-machine).
 3. **No aggregation**: "How many 500 errors per minute across all API servers?" requires log data from all servers in one place.
 
-The solution is **log shipping** — forwarding logs from each host to a central store:
+With **log shipping**, an agent on each machine reads records and forwards them to a central store. Have the deployment job record a non-secret release ID. Propagate a request ID between services and log both values:
 
+```text
+api    release=74 request=42 status=502
+worker release=74 request=42 db_timeout
 ```
-Server A → [Filebeat/Fluentd agent] → Central Store ← Server B
-                                       (ELK, Loki)    [Filebeat/Fluentd agent]
-                                           ↑
-                                       Server C
-                                       [agent]
-```
+
+Query `request=42` to link the symptoms, then compare timeouts across releases. That suggests where to investigate, not proof release 74 caused the failure. Never ship authorization headers or tokens; restrict access and retention centrally too.
 
 **Common patterns:**
 - **rsyslog forwarding**: Configure rsyslog to forward to a central syslog server over TCP/UDP. Simple but limited filtering.
 - **Log agents (Filebeat, Fluentd)**: Lightweight agents that tail log files or read from journald and ship to Elasticsearch (ELK stack) or Loki (Grafana stack). More flexible — can parse, filter, and enrich log data before shipping.
 - **Centralized stores**: Elasticsearch stores logs as JSON documents for full-text search. Loki stores log streams indexed by labels (more efficient for large volumes). Both expose query APIs consumed by Grafana dashboards.
 
-This architecture is the foundation for Phase 7's monitoring and observability module — where you will build a Prometheus + Grafana + Loki stack to collect metrics and logs from a multi-service application.
+Later, monitoring combines aggregate measurements (how often did requests fail?) with these individual events (what happened in request 42?).
 
 ## Hands-On Exercise
+
+Run the rotation steps **only inside** the fresh Ubuntu container from step 1. Stop if Docker or installation fails. No host directory should be mounted. Journal practice uses a separate disposable systemd VM after the container exercise.
 
 <ExerciseCard
   title="Configure Log Rotation and Master journalctl Filtering"
@@ -289,46 +282,29 @@ This architecture is the foundation for Phase 7's monitoring and observability m
     },
     {
       step: 8,
-      description: "Now practice journalctl. On this minimal container journald may not be running, but you can still explore the syntax. Check if journald is available.",
-      command: "which journalctl && journalctl --no-pager -n 5 2>/dev/null || echo 'journald not running in this container — see systemd lesson for journalctl practice'",
+      description: "Check the actual lines in each generation. Expect 50, 20 and 0, in that order.",
+      command: "cd /var/log/myapp && gzip -dc access.log.2.gz | wc -l && wc -l access.log.1 access.log",
       annotations: [
-        { token: "which", description: "Searches the PATH for an executable with the given name and prints its full path if found." },
-        { token: "journalctl", description: "The binary to locate — confirms whether the journalctl command is available in this container." },
-        { token: "&&", description: "Runs the next command only if which found the binary, so journalctl only runs if it exists." },
-        { token: "journalctl", description: "Queries and displays entries from the systemd journal log store." },
-        { token: "--no-pager", description: "Disables the default pager so output is printed directly to the terminal without requiring keyboard navigation." },
-        { token: "-n", description: "Limits output to the most recent N journal entries." },
-        { token: "5", description: "Shows only the last 5 entries, giving a quick sample of recent journal output." },
-        { token: "2>/dev/null", description: "Redirects stderr to /dev/null, suppressing error messages if journald is not running in this container." },
-        { token: "||", description: "Runs the next command only if the previous command failed, so the echo only appears if journald is unavailable." },
-        { token: "echo", description: "Prints the fallback message to stdout explaining why journalctl output is not available in this container." }
+        { token: "gzip -dc", description: "Reads compressed content without replacing the archive." }
       ]
     },
     {
       step: 9,
-      description: "Review the logrotate status file to see when each log was last rotated.",
-      command: "cat /var/lib/logrotate/status 2>/dev/null || cat /var/lib/logrotate.status 2>/dev/null || echo 'Status file location may differ by distribution'",
+      description: "Inspect rotation history. Finish container checks before exiting. Practice the journal query separately on a systemd VM as shown below.",
+      command: "cat /var/lib/logrotate/status",
       annotations: [
-        { token: "cat", description: "Reads the specified file and writes its contents to standard output." },
-        { token: "/var/lib/logrotate/status", description: "The logrotate status file path on modern systems — records the last rotation timestamp for each configured log file." },
-        { token: "2>/dev/null", description: "Redirects stderr to /dev/null, suppressing the error message if this path does not exist on this system." },
-        { token: "||", description: "Runs the next command only if the previous command failed, trying the alternate status file location." },
-        { token: "cat", description: "Reads the alternate status file path used by older logrotate versions." },
-        { token: "/var/lib/logrotate.status", description: "The legacy logrotate status file path found on some older distributions." },
-        { token: "2>/dev/null", description: "Redirects stderr to /dev/null so no error appears if this path also does not exist." },
-        { token: "||", description: "Runs the next command only if both previous cat attempts failed." },
-        { token: "echo", description: "Prints an informational message if neither status file path was found on this system." }
+        { token: "cat", description: "Look for the last rotation timestamp for access.log." }
       ]
     }
   ]}
 >
   <ScenarioQuestion
     question="After the second forced rotation you see access.log, access.log.1, and access.log.2.gz in /var/log/myapp/. Why is access.log.1 uncompressed while access.log.2.gz is compressed? When will access.log.1 get compressed?"
-    answer="The delaycompress directive in the logrotate config prevents compressing the most recently rotated file. access.log.1 is the most recent rotation, so it is left uncompressed for now. The reason is practical: some applications keep the previous log file open for a brief period after rotation — compressing it immediately could corrupt the data being written. On the next rotation, access.log.1 becomes access.log.2 and gets compressed to access.log.2.gz, while the new access.log.1 (the just-rotated file) is again left uncompressed. This one-rotation delay ensures no application is still writing to a file when it is compressed."
+    answer="delaycompress leaves .1 alone until the next rotation, when it becomes .2.gz. A busy writer has more time to reopen the new path, but you still need to verify that it did."
   />
   <ScenarioQuestion
     question="Your nginx server is getting 400 errors. You want to see all error-level journal entries from nginx.service in the last two hours. What single journalctl command shows only those entries, and what does each flag contribute?"
-    answer="Run: journalctl -u nginx.service --since '2 hours ago' -p err. The -u nginx.service flag filters to only journal entries tagged with that systemd unit name, excluding all other system messages. The --since '2 hours ago' flag limits output to entries timestamped within the last two hours, removing historical noise. The -p err flag further filters to error priority and above (err, crit, alert, emerg), dropping the info and warning entries that fill the log during normal operation. Combining all three flags gives you a targeted view of exactly the events relevant to diagnosing the 400 error."
+    answer="journalctl -u nginx.service --since '2 hours ago' -p err filters by unit, time and priority 0–3. An HTTP 400 is a response code, not a journal priority. Look in the configured access log for the request itself."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -357,6 +333,16 @@ This architecture is the foundation for Phase 7's monitoring and observability m
   />
 </ExerciseCard>
 
+`exit` discards the lab container. For the journal portion use a disposable systemd VM, **not** that container. Create one short-lived service with two explicitly tagged lines. Predict which line survives the second query:
+
+```bash
+sudo systemd-run --unit=course-log-demo --collect --wait /bin/sh -c 'echo "<6>started"; echo "<3>retry failed"'
+sudo journalctl -u course-log-demo.service --since '5 minutes ago' --no-pager
+sudo journalctl -u course-log-demo.service --since '5 minutes ago' -p err --no-pager
+```
+
+With standard journal output and level-prefix parsing, only `retry failed` of the two lines has priority 3. The unit can disappear while its journal records remain. Next, consider what happens to disk usage if a writer never closes an old file.
+
 ## Quick Reference
 
 <QuickReference
@@ -372,7 +358,7 @@ This architecture is the foundation for Phase 7's monitoring and observability m
         { command: "journalctl --since '1 hour ago'", description: "Logs from the last hour", example: "journalctl --since '2026-01-01 09:00' --until '2026-01-01 10:00'" },
         { command: "journalctl -n 100", description: "Show last 100 log entries", example: "journalctl -n 50 -u nginx" },
         { command: "journalctl --disk-usage", description: "Show how much disk journald logs are using", example: "journalctl --disk-usage" },
-        { command: "journalctl --vacuum-size=500M", description: "Remove old journal files to stay under 500MB", example: "journalctl --vacuum-size=200M" },
+        { command: "journalctl --vacuum-size=500M", description: "Deletes old archived journals, not active files. Check retention policy first.", example: "journalctl --disk-usage" },
       ]
     },
     {
@@ -380,7 +366,7 @@ This architecture is the foundation for Phase 7's monitoring and observability m
       items: [
         { command: "logrotate --debug <config>", description: "Dry-run: show what would happen without rotating", example: "logrotate --debug /etc/logrotate.d/nginx" },
         { command: "logrotate --force <config>", description: "Force rotation even if rotation criteria not yet met", example: "logrotate --force /etc/logrotate.d/myapp" },
-        { command: "rotate N", description: "Keep N old log files before deleting (in config file)", example: "rotate 14  # 2 weeks of daily logs" },
+        { command: "rotate N", description: "Keep N old log files before deleting (in config file)", example: "rotate 14" },
         { command: "compress + delaycompress", description: "Gzip old files but delay compressing the newest rotation", example: "compress\\ndelaycompress" },
         { command: "postrotate / endscript", description: "Run a command after rotation (signal app to reopen log file)", example: "postrotate\\n  nginx -s reopen\\nendscript" },
       ]
@@ -403,7 +389,7 @@ This architecture is the foundation for Phase 7's monitoring and observability m
 export const quiz = [
   {
     id: "log-q1",
-    question: "What is the correct order of the Linux logging pipeline when a systemd service writes to stdout?",
+    question: "A unit uses StandardOutput=journal and rsyslog exports journal entries as text. Which sequence includes the scheduled rotation of those text files?",
     options: [
       "Service stdout → /var/log/syslog → journald → logrotate",
       "Service stdout → journald → rsyslog → /var/log/ → logrotate",
@@ -427,7 +413,7 @@ export const quiz = [
   },
   {
     id: "log-q3",
-    question: "Where does journald store logs by default, and what is the consequence for log availability after a reboot?",
+    question: "With Storage=auto and no /var/log/journal directory, where does journald store logs and what happens on reboot?",
     options: [
       "Logs are stored in /var/log/journal/ by default and survive reboots",
       "Logs are stored in /run/log/journal/ (volatile tmpfs) by default and are cleared on reboot",
@@ -435,7 +421,7 @@ export const quiz = [
       "Logs are stored in memory only and are never written to disk"
     ],
     correctIndex: 1,
-    explanation: "By default journald writes to /run/log/journal/, which is a tmpfs (in-memory temporary filesystem). This directory is cleared on every reboot. To retain logs across reboots, you must create the /var/log/journal/ directory and restart systemd-journald. Once /var/log/journal/ exists, journald uses it for persistent storage.",
+    explanation: "Runtime storage disappears on reboot. In auto mode, provision /var/log/journal with suitable permissions and flush runtime entries to make persistent storage available.",
   },
   {
     id: "log-q4",
@@ -447,7 +433,7 @@ export const quiz = [
       "It delays starting the rotation until the log file reaches maximum size"
     ],
     correctIndex: 1,
-    explanation: "delaycompress prevents logrotate from compressing the most recently rotated file (access.log.1) immediately after rotation. Some applications keep the previous log file open briefly after rotation, and compressing it while it is still being written would corrupt the data. On the next rotation cycle, access.log.1 becomes access.log.2 and is then compressed safely.",
+    explanation: "With compression enabled, .1 gets a one-cycle grace period. Check that applications have actually reopened the current log before relying on it.",
   },
   {
     id: "log-q5",
@@ -487,7 +473,7 @@ export const quiz = [
   },
   {
     id: "log-q8",
-    question: "What syslog facility value range do applications typically use for their own log messages?",
+    question: "Which syslog facility numbers are reserved for site-defined local0 through local7 messages?",
     options: [
       "Facilities 0-3 (kern, user, mail, daemon)",
       "Facilities 16-23 (local0 through local7)",

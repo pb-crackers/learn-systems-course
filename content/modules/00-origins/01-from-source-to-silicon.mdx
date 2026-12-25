@@ -1,82 +1,77 @@
 ---
-title: "How does code run?"
-description: "Follow a line of TypeScript from source to silicon, then build the scanner for a small language."
+title: "How does a scanner find the pieces?"
+description: "Group characters into tokens and give every error an exact position. Build the first working part of your language."
 module: "Origins"
 moduleSlug: "00-origins"
 lessonSlug: "01-from-source-to-silicon"
-order: 1
+order: 6
 difficulty: "Foundation"
-estimatedMinutes: 6
-prerequisites: []
-tags: ["TypeScript", "CPU", "runtime", "interpreter", "scanner", "tokens"]
+estimatedMinutes: 5
+prerequisites: ["00-origins/05-design-a-language"]
+tags: ["TypeScript", "scanner", "tokens", "source spans", "lexer"]
 ---
 
-import { ExecutionTrace } from '@/components/figures/Origins'
 import { LabSource } from '@/components/figures/LabSource'
 
-You type `const total: number = n + 1`. A moment later, a processor has done enough work to give you `7`. **Which part of the computer understood the colon?**
+Suppose a user types `12 @ n2` into your formula box. You could say “invalid character.” A better tool underlines **just the @**. To do that you need more than a list of numbers. You need to remember where each piece came from.
 
-Follow the line down the plate. The first two rows show TypeScript and the JavaScript left after erasing the annotation. For the rest, we'll take just the expression on the right and give it to a tiny interpreter you can build yourself.
-
-<ExecutionTrace />
-
-## Three jobs hiding in one command
-
-A **language** is a set of rules. Some tell you which arrangements of characters are legal; others tell you what a legal program means. In JavaScript, adding two numbers gives a number. Adding a string and a number can join text instead. These rules matter even if you have no idea which processor will run the program.
-
-An **implementation** is software that puts rules to work. The TypeScript checker can flag a mismatch between a declared type and the value you assign. A tool can separately erase `: number`. A JavaScript engine such as V8 can then execute the remaining program. The colon belongs to the tools that read TypeScript. It never needs its own CPU instruction.
-
-A **host** gives that engine a place to run and supplies facilities beyond the language. A web page can ask its browser for `document.title`. An ordinary Node.js script has no page and no built-in `document`. Both can use the same JavaScript engine. The term *runtime* often bundles engine and host services together; when debugging, it helps to name the particular service you need.
-
-Try a missing step. A tool erases `: number` from `const total: number = "six"`. What would stop the resulting JavaScript from storing a string? Nothing in that line. A separate checker can object before release. [Node's TypeScript documentation](https://nodejs.org/api/typescript.html#type-stripping) explicitly separates stripping from checking.
-
-<InlineCheck id="origins-trace-host" />
-
-## Run the evaluator by hand
-
-Imagine a calculator whose only values are numbers. It knows how to read a literal like `1`, look up a name like `n`, and add two values. It receives a **tree**: an operation with a branch for each input. Here's the entire strategy in pseudocode:
-
-```text
-value(Number(d))    = d
-value(Name(k))      = look up k, or report an unknown name
-value(Add(a, b))    = value(a) + value(b)
-```
-
-Start with a table containing `n → 6`. To answer `value(Add(Name(n), Number(1)))`, put the addition on hold. Follow the left branch to the table and bring back `6`. Follow the right branch and bring back `1`. Now the waiting addition has both inputs. Return `7`.
-
-Change the table to `n → 0`. Predict the new result. Then cross out the whole row. Did those two edits mean the same thing?
-
-The first edit returns `1`. The second leaves the left branch without a value. A lookup that mistakes zero for missing data would reject a perfectly good program. Our interpreter will check specifically for `undefined`.
-
-<InlineCheck id="origins-trace-lookup" />
-
-## Where the metal enters
-
-The calculator is itself a program. Suppose we write it in TypeScript and run it in Node. Even while it is waiting for the right branch, the CPU is executing machine instructions: moving data, testing the kind of node, choosing the next piece of code to run. The interpreter's tree is **data** to those instructions.
-
-A production engine need not walk our tree. It might translate a program into compact instructions for a software machine called **bytecode**, interpret those instructions, and later compile frequently used code to native instructions. [V8's Ignition overview](https://v8.dev/docs/ignition) describes one real bytecode interpreter. Even counting plus signs is a poor way to count CPU additions: a compiler could replace `6 + 1` with `7` before execution.
+If you're starting the course here, [begin with the bytes in a saved program](/modules/00-origins/01-what-is-a-program). This lesson starts the four-part interpreter lab. The language accepts whole numbers, names, `+`, `*` and parentheses. It ignores whitespace between pieces.
 
 ## Find the pieces before the answer
 
-Our toy evaluator starts with a tree. A person starts with text. To bridge the gap, first run a **scanner**: move a cursor along the text and group characters into tokens. A token carries a category, its spelling, and a source span. Number the positions from zero:
+A **scanner**, also called a lexer, groups characters into pieces called **tokens**. Each token records three things: its kind, its exact spelling and a pair of positions called its *span*. A cursor is just the index of the next character to inspect.
 
-```text
-position   0 1 2 3 4 5 6 7
-source     1 2   +   n 2 │
-tokens     └─┘   +   └─┘ end
+Use the valid input `12 + n2` first. Count from zero. `12` starts at position 0. The space is at 2, so we stop just before 2. We write that as `[0,2)`. The bracket includes the start; the parenthesis excludes the end. JavaScript's `source.slice(0, 2)` uses the same convention.
+
+Follow the cursor. Pay attention to the two spaces: do they change the positions, the token list, or both?
+
+<Walkthrough title="Scanning 12 + n2" steps={[
+  {label:'Number',value:'0:1   1:2   2:space',detail:'Read digits until the first non-digit. Emit one number token, spelling 12, span [0,2). The next character to inspect is the space.'},
+  {label:'Operator',value:'2:space   3:+   4:space',detail:'Skip position 2. Emit plus at [3,4). Skip position 4. There are no space tokens, but the cursor moved twice for whitespace.'},
+  {label:'Name',value:'5:n   6:2',detail:'A letter can start a name. Digits can continue one. Emit one name token n2 spanning [5,7), not a name followed by a number.'},
+  {label:'End',value:'7: end of input',detail:'Emit an end marker at [7,7). Its length is zero. If the user forgot a closing parenthesis, we can point to this position.'}
+]} />
+
+The rule is to keep going **while the next character belongs to this token**. A name starts with an ASCII letter or underscore; after that it may contain digits. A number starts with a digit and consumes digits only. So `n2` is one name, but `2n` is two tokens. Whether two adjacent tokens form a valid expression is a different question.
+
+<InlineCheck id="origins-scan-split" />
+
+## The smallest useful scanner loop
+
+Save the cursor **before** consuming a character. Otherwise you lose the beginning of the token. Here's the number case when `i` points at a digit:
+
+```ts
+const start = i
+while (i < source.length && /[0-9]/.test(source[i])) i++
+const text = source.slice(start, i)
+tokens.push({ kind: 'number', text, start, end: i })
 ```
 
-The first two digits form **one** number, `12`. Its span `[0,2)` includes position 0 but stops *before* 2. That makes the length `2 − 0` and gives us the original spelling with `source.slice(0, 2)`. The space still counts toward positions even though it produces no token. Our scanner uses JavaScript string offsets and accepts ASCII letters, digits and underscores in names.
+For `12 + n2`, `i` moves from 0 to 1 to 2. The space fails the digit test and stays available to the outer loop. That loop must consume something, return or throw on every iteration. Otherwise one unexpected character can hang the tool.
 
-Cover the diagram. Where should the name end? A digit can continue a name, so `n2` occupies `[5,7)`. The end marker occupies `[7,7)`: a precise location with no characters. We'll use it to point to a missing closing parenthesis.
+Our positions are JavaScript string offsets (UTF-16 code units), not file byte offsets. For these ASCII examples the counts agree. An editor handling arbitrary Unicode needs to decide which coordinate system its diagnostics use.
+
+<InlineCheck id="origins-scan-error" />
+
+## What the scanner cannot tell you
+
+A scanner can identify the name `n`. It cannot tell whether `n` has a value. In a calculator with only `n = 4`, the spelling `k + 8` is legal. Looking up `k` fails later. In the shorthand `Add(Name(k), Number(8))`, the first input asks for `k` and the second supplies 8.
+
+<InlineCheck id="origins-trace-lookup" />
+
+The same distinction explains a familiar JavaScript failure. A scanner can recognize `document` in both Node and a browser. It is the **host**, not the spelling, that supplies a web page's document.
+
+<InlineCheck id="origins-trace-host" />
+
+Two more boundaries to keep in mind for review: erasing a TypeScript annotation changes the text but doesn't convert the initializer. And counting `+` tokens can't tell you how many native additions run: a compiler may precompute a constant.
 
 <ExerciseCard
   title="Build a scanner that can point to a mistake"
   difficulty="Foundation"
-  scenario="Part 1 of 3. On a computer with Node.js 24 and a text editor, start an empty file named origins.mts. No packages or browser console needed."
+  scenario="Calculator part 1 of 4. On a computer with Node.js 24 or newer and a text editor, start an empty file named origins.mts. No packages or browser console needed."
   objective="Predict the span of the @ in 12 @ n2. Write scan, then compare the actual error and token positions with your prediction."
   steps={[
-    { step: 1, description: "Check that your terminal uses Node 24. Work in the directory containing origins.mts. The .mts extension selects a TypeScript module.", command: "node --version" },
+    { step: 1, description: "Check for Node 24 or newer. Work in the directory containing origins.mts. The .mts extension selects a TypeScript module.", command: "node --version" },
     { step: 2, description: "Define Token with kind, text, start and end. Save the cursor before consuming each character. Skip whitespace, consume a whole run of digits, or start a name with a letter or underscore and continue through letters, underscores and digits." },
     { step: 3, description: "Emit +, *, ( and ) individually. Throw SyntaxError with the span for any other character. Append an empty end token. Print scan('12 + n2') and try the @ variant separately." },
     { step: 4, description: "Compare with the reference below. Add its assertions, remove the temporary prints and run the file. Keep this file for the parser.", command: "node origins.mts" }
@@ -95,6 +90,20 @@ Cover the diagram. Where should the name end? A digit can continue a name, so `n
 A scanner hands you `8`, `+`, `2`, `*`, `5`. None of the tokens says which operation waits for the other. What would you have to add to the language to choose between `18` and `50`? [Build the tree next](/modules/00-origins/02-why-fourteen).
 
 export const quiz = [
+  {
+    id: 'origins-scan-split',
+    question: 'Names must start with a letter or underscore and can continue with digits. Numbers consume only digits. How does this scanner split 2n2?',
+    options: ['One name 2n2', 'A number 2 and a name n2', 'A number 2, a name n and a number 2', 'One number 2n2'],
+    correctIndex: 1,
+    explanation: 'The first digit begins a number. The letter ends that number and starts a name which can include the last digit.'
+  },
+  {
+    id: 'origins-scan-error',
+    question: 'Source is a + @ with a single space on each side of +. What zero-based span covers only @ if the end is excluded?',
+    options: ['[3,4)', '[4,4)', '[4,5)', '[5,6)'],
+    correctIndex: 2,
+    explanation: 'a starts at 0, the spaces occupy 1 and 3, and plus is at 2. The unknown character starts at 4 and consumes one position.'
+  },
   {
     id: 'origins-trace-host',
     question: 'A calculation works in both Node and a browser. Reading document.title fails in a plain Node script. What changed?',

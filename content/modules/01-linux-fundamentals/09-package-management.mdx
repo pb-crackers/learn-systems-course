@@ -13,41 +13,48 @@ tags: ["apt", "dpkg", "packages", "repositories", "dependencies"]
 
 ## Overview
 
-A Docker build failed because `apt-get install` couldn't find a package. Was the package renamed? Is the repository missing? Is the index stale? Understanding how repositories, package versions, and dependency resolution work tells you whether to add a PPA, pin a version, run `apt-get update` first, or look for an alternative package. The difference between a 10-second fix and an hour of confusion is understanding the two-layer architecture of Linux package management.
+A teammate can run `curl`, yet a fresh Ubuntu container cannot even find the package. First separate three lookups: Bash finds executables using `PATH`, `dpkg` records installed packages, and APT searches a local catalog of packages available from configured sources. These examples use Ubuntu, not every Linux distribution.
 
 ## How It Works
 
 ### What is a Package
 
-A package is an archive containing:
+A package is a versioned archive. Its contents may include:
 - **Binaries**: the compiled executables (e.g., `/usr/bin/curl`)
 - **Libraries**: shared `.so` files the binaries depend on
 - **Configuration files**: defaults in `/etc/` or `/usr/share/`
 - **Metadata**: name, version, description, maintainer, and — critically — the **dependency list** (other packages this one requires)
 
-On Debian-based systems (Ubuntu, Debian, Kali), packages use the `.deb` format. Each `.deb` is essentially a tar archive with a standardized metadata structure.
+Debian and Ubuntu use `.deb` files. The outer archive uses the `ar` format, typically containing compressed tar archives for control information and the files to install. Control information may include scripts run with installer privileges. Trusting a package means trusting more than the program you intend to run.
 
 ### Two-Layer Architecture: dpkg and apt
 
 Debian-based Linux uses two layers of package management that solve different problems:
 
-**dpkg (low level):** Installs, removes, and queries individual `.deb` files on disk. It does NOT fetch packages from the internet and does NOT resolve dependencies. If you give it a `.deb` with unsatisfied dependencies, it will fail and tell you what's missing.
+**dpkg** unpacks files, runs package setup scripts and records local installation state. It checks dependencies (other packages required for operation) but does not download missing ones. A direct `dpkg -i` can leave a package unpacked but not configured.
 
-**apt (high level):** Knows about repositories (catalogs of packages on the internet), resolves dependencies automatically, and calls `dpkg` to do the actual installation. Think of `dpkg` as manually placing a file; `apt` is an app store that figures out everything you need first.
+**APT** selects versions, plans dependencies and downloads archives, then calls dpkg. Here is a fresh container where `tree` is not installed and the repository lists are empty. Predict when `tree` first becomes runnable.
 
-```
-You type: apt-get install nginx
-         ↓
-apt:     fetch package index → resolve dependencies → download .deb files
-         ↓
-dpkg:    install each .deb file onto the filesystem
+<Walkthrough title="Follow tree from catalog to executable" steps={[
+  {label: 'Refresh', value: 'apt-get update', detail: 'APT fetches and verifies repository metadata, then stores package lists locally. No tree executable has been installed.'},
+  {label: 'Choose', value: 'apt-cache policy tree', detail: 'Installed: (none) describes this machine. Candidate identifies the version APT would prefer under current policy.'},
+  {label: 'Preview', value: 'apt-get -s install tree', detail: 'Simulation compares dependencies with installed versions. Inst and Conf lines describe planned unpacking and configuration, not changes already made.'},
+  {label: 'Install', value: 'apt-get install -y tree', detail: 'APT obtains required archives, checks them against repository metadata and invokes dpkg. After successful setup expect the executable to be available.'},
+  {label: 'Locate', value: 'dpkg -S /usr/bin/tree', detail: 'The installed database should identify tree as the owner. Bash still needs /usr/bin in PATH to find it by name.'}
+]} />
+
+If `/usr/bin/tree` runs but `tree` does not, check `type -a tree` and `PATH` before reinstalling. If `Candidate: (none)` appears for an absent package, inspect sources, architecture and update errors first.
+
+```bash
+apt-cache policy tree
+apt-get -s install tree
 ```
 
 ### Repositories: Where Packages Come From
 
 `apt` fetches packages from **repositories** — servers that host curated collections of packages. The repository list lives at `/etc/apt/sources.list` and in files under `/etc/apt/sources.list.d/`.
 
-A single repository entry looks like:
+Newer systems may use structured `.sources` files with fields such as `URIs`, `Suites` and `Components`. Here is an Ubuntu 22.04 example using the older one-line form; inspect your own release instead of copying this into another distribution:
 
 ```
 deb http://archive.ubuntu.com/ubuntu jammy main restricted universe
@@ -85,13 +92,13 @@ RUN apt-get update
 RUN apt-get install -y curl
 ```
 
-Docker will cache the first layer and never re-run `apt-get update` in subsequent builds. Over time, the cached index becomes stale and packages "disappear" (because the index no longer matches the repository). The correct pattern is:
+If the install command changes, Docker can rerun it while reusing an unchanged update layer. That layer may name an archive since removed from the mirror, causing a download failure. Couple the two operations:
 
 ```dockerfile
 RUN apt-get update && apt-get install -y curl
 ```
 
-A single RUN layer means the index is always fresh when the install runs. This is the official Docker best practice.
+A cache hit can still skip the **whole** instruction. The guarantee is narrower: whenever this install instruction executes, it refreshes the catalog first. Check update output for failed sources.
 </Callout>
 
 <InlineCheck id="pkg-q1" />
@@ -119,7 +126,7 @@ By default, `apt-get install` also installs "recommended" packages — related s
 apt-get install -y --no-install-recommends nginx
 ```
 
-For minimal containers (alpine-based Dockerfiles, or slim variants like `ubuntu:22.04`), this flag is especially important.
+Use this with Debian or Ubuntu images after checking which optional features you need. Alpine uses a different package manager, `apk`.
 </Callout>
 
 ### Exploring Packages: apt-cache
@@ -169,19 +176,17 @@ dpkg -S /usr/bin/curl
 dpkg -i mypackage.deb
 ```
 
-`dpkg -L` is particularly useful when you need to know where a package put its binaries, config files, or library files.
+Look for `Status: install ok installed` in `dpkg -s` output. A package can remain in the database with residual configuration after removal. `dpkg -L` shows tracked paths, not everything a program later created. `dpkg -S` goes in reverse: path to package.
 
 <InlineCheck id="pkg-q3" />
 
 ### Version Pinning
 
-In production environments, reproducibility matters. Installing the latest version of a package every time can cause unexpected behavior changes. Version pinning ensures every deployment gets exactly the same package version:
+Request an exact version with `name=version`. This only works if the version and compatible dependencies remain available. It does not freeze later upgrades or every dependency. Check policy first; the historical version below illustrates syntax, not a recommendation.
 
 ```bash
-# Install a specific version
-apt-get install -y nginx=1.18.0-0ubuntu1.4
-
-# List available versions to find the exact version string
+# Inspect available versions; substitute an exact listed version in the example.
+# apt-get install nginx=1.18.0-0ubuntu1.4
 apt-cache policy nginx
 ```
 
@@ -198,17 +203,19 @@ apt-get remove nginx
 # Remove a package AND its config files (purge)
 apt-get purge nginx
 
-# Remove orphaned dependencies (packages nothing else depends on)
+# Review automatically installed packages no longer required
 apt-get autoremove
 
 # Combined: remove package + config + clean up orphans
 apt-get purge nginx && apt-get autoremove
 ```
 
-The difference between `remove` and `purge` matters when re-installing: `purge` gives you a completely clean slate; `remove` preserves your configuration so reinstallation picks up where you left off.
+`remove` normally removes packaged binaries, libraries and documentation but keeps tracked configuration files. `purge` also removes that package’s tracked configuration and runs purge cleanup. Neither promises to erase user data or files owned by another package. Check `dpkg -S` on the relevant path before deciding what to purge. Review `apt-get -s autoremove` before accepting a removal plan.
+
+<InlineCheck id="pkg-q4" />
 
 <Callout type="deep-dive" title="How the Dependency Resolver Works">
-When `apt-get install package` runs, apt uses a constraint-satisfaction algorithm (in the `apt` library, derived from the original "boolean satisfiability" approach) to find a consistent set of package versions that satisfies all dependencies simultaneously.
+Think of resolution as finding compatible versions, not just walking a list. The actual APT solver and its priorities vary by release.
 
 The algorithm:
 
@@ -218,10 +225,10 @@ The algorithm:
 4. Check for conflicts: two packages cannot both be installed if they conflict (e.g., `apache2` and `nginx` both want port 80 — but they don't actually conflict at the package level, only at runtime)
 5. Apply version constraints: if package A needs `libssl >= 1.1.1` and package B needs `libssl < 1.1.0`, there is no satisfying solution — apt reports a conflict
 
-When apt says "The following packages have unmet dependencies," it means the constraint solver found no valid assignment. Common causes: stale index (run `apt-get update`), conflicting requirements, or a package only available in a repository not in `sources.list`.
+An unmet dependency means APT did not produce an acceptable plan under its current rules. Check the named dependency with `apt-cache policy`, enabled sources, version preferences and held packages (`apt-mark showhold`). Distinguish a plan that cannot be made from a selected archive that fails to download.
 </Callout>
 
-**Forward reference:** In the Docker module (Module 3), you'll see why `apt-get update && apt-get install -y` must be in the same RUN command. Docker layer caching makes a separate `apt-get update` step permanently stale after the first build — the install layer sees the old (cached) index and fails to find new packages.
+A package dependency is not a runtime readiness check: a web server can be installed successfully yet fail to listen because another process already owns the port.
 
 <TerminalBlock
   title="bash — package management workflow"
@@ -245,7 +252,9 @@ When apt says "The following packages have unmet dependencies," it means the con
   ]}
 />
 
-<InlineCheck id="pkg-q4" />
+<InlineCheck id="pkg-q7" />
+
+**Exit:** If installation succeeds but a request fails, first verify the selected executable and its process. Then ask what address it listens on and how a client reaches it. That is the bridge from Linux to Networking.
 
 ## Hands-On Exercise
 
@@ -257,18 +266,18 @@ When apt says "The following packages have unmet dependencies," it means the con
   steps={[
     {
       step: 1,
-      description: "Start a fresh Ubuntu container to simulate a stale server environment.",
+      description: "Use a fresh Ubuntu image rather than the course image, which already includes tree. This exercise needs access to Ubuntu mirrors.",
       command: "docker run -it --rm ubuntu:22.04 /bin/bash"
     },
     {
       step: 2,
-      description: "First, try installing tree WITHOUT running apt-get update first. Observe the output.",
-      command: "apt-get install -y tree"
+      description: "Inspect the candidate, then try installing before updating. A missing index often means Unable to locate package. If lists already exist, use the reported state rather than expecting failure.",
+      command: "apt-cache policy tree; apt-get install -y tree"
     },
     {
       step: 3,
       description: "Now run apt-get update and then install tree. Note the difference.",
-      command: "apt-get update && apt-get install -y tree"
+      command: "apt-get update && apt-cache policy tree && apt-get -s install tree && apt-get install -y tree"
     },
     {
       step: 4,
@@ -293,22 +302,22 @@ When apt says "The following packages have unmet dependencies," it means the con
     {
       step: 8,
       description: "Show the sources.list file to understand which repositories are configured.",
-      command: "cat /etc/apt/sources.list"
+      command: "grep -hE '^(deb |URIs:|Suites:|Components:)' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null"
     },
     {
       step: 9,
       description: "Remove tree with apt-get remove, then check if the binary is still present.",
-      command: "apt-get remove -y tree && which tree"
+      command: "apt-get remove -y tree && { hash -r; command -v tree || echo tree-not-found; }"
     }
   ]}
 >
   <ScenarioQuestion
     question="You tried apt-get install tree without running apt-get update first and it failed. In a Dockerfile, why must apt-get update and apt-get install be in the same RUN instruction instead of separate RUN layers?"
-    answer="Docker caches each RUN layer as an image layer. If apt-get update and apt-get install are in separate RUN instructions, Docker caches the apt-get update result as its own layer. On subsequent builds, Docker sees that the apt-get update layer has not changed and skips re-running it — the local package index is never refreshed. Over time (days to weeks), the cached index becomes stale: packages get new versions, old versions are removed from repositories, and new package names appear. When apt-get install runs against the stale index, it either cannot find the package or installs an outdated version. Combining them in a single RUN instruction means the index is always fresh when the install runs, because both commands execute together or not at all — there is no cached intermediate layer to skip."
+    answer="With separate instructions, changing the install list can reuse an old update result. Combining them refreshes the index when the install instruction actually executes. Docker can still reuse the combined layer; it does not check the mirror for newer packages on every build."
   />
   <ScenarioQuestion
     question="After running dpkg -L tree, you see it installed files in /usr/bin/, /usr/share/doc/, and /usr/share/man/. You then ran apt-get remove tree and the binary disappeared. What files, if any, did apt-get remove leave behind, and when would you use apt-get purge instead?"
-    answer="apt-get remove uninstalls the binary and library files but deliberately preserves the package's configuration files (files in /etc/) and the documentation in /usr/share/doc/. For the tree package specifically, there are no configuration files in /etc/, so remove and purge produce the same result — but for packages like nginx or postgresql that install configuration in /etc/, remove keeps those files intact. Use apt-get purge when you want a completely clean slate, as if the package was never installed — useful when reinstalling a service that was previously misconfigured, or when you want to guarantee no stale configuration affects a fresh install. Note that purge only removes the package's own config files; it does not remove files the application created itself at runtime (like database data in /var/lib/postgresql/)."
+    answer="Ordinary package files, including documentation and manual pages, are removed. A package without tracked configuration such as tree may leave no relevant settings. Purge also removes tracked configuration for the named package, not necessarily user data or configuration owned by related packages."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -331,7 +340,7 @@ When apt says "The following packages have unmet dependencies," it means the con
       {
         id: "pkg-04",
         label: "You can explain the difference between apt-get remove and apt-get purge",
-        hint: "remove keeps config files; purge deletes everything including /etc/ config files"
+        hint: "Remove keeps tracked configuration; purge also removes that package’s tracked settings."
       },
       {
         id: "pkg-05",
@@ -354,7 +363,7 @@ When apt says "The following packages have unmet dependencies," it means the con
         { command: "apt-get install -y pkg=version", description: "Install specific version", example: "apt-get install -y nginx=1.18.0-0ubuntu1.4" },
         { command: "apt-get install -y --no-install-recommends pkg", description: "Install without recommended extras (keep images small)" },
         { command: "apt-get remove pkg", description: "Uninstall package (preserve config files)" },
-        { command: "apt-get purge pkg", description: "Uninstall package and delete all config files" },
+        { command: "apt-get purge pkg", description: "Remove the package and its tracked configuration" },
         { command: "apt-get autoremove", description: "Remove orphaned dependencies no longer needed" }
       ]
     },
@@ -394,7 +403,7 @@ When apt says "The following packages have unmet dependencies," it means the con
 export const quiz = [
   {
     id: 'pkg-q1',
-    question: 'A Dockerfile has two separate RUN layers: "RUN apt-get update" and "RUN apt-get install -y curl". The build works today but fails two weeks later with "Unable to locate package curl". What is the most likely cause?',
+    question: 'Docker reused an old RUN apt-get update layer but reran a changed RUN apt-get install. The mirror responds 404 for a selected archive that was recently replaced. Why?',
     options: [
       'curl was removed from Ubuntu\'s repositories permanently',
       'Docker cached the apt-get update layer; the install layer ran against a stale cached index that no longer matches the current repository',
@@ -402,7 +411,7 @@ export const quiz = [
       'The Ubuntu base image was updated and is incompatible with the existing RUN layers',
     ],
     correctIndex: 1,
-    explanation: 'Docker caches each RUN layer. Once apt-get update is cached, Docker never re-runs it in subsequent builds. Over weeks, the cached package index becomes stale while the actual repository changes. The fix is to combine them in a single RUN: "RUN apt-get update && apt-get install -y curl" so both execute together and the index is always fresh.',
+    explanation: 'The cached index names an obsolete archive. Combine update and install in one RUN so a changed installation plan also triggers a metadata refresh.'
   },
   {
     id: 'pkg-q2',
@@ -430,15 +439,15 @@ export const quiz = [
   },
   {
     id: 'pkg-q4',
-    question: 'You remove the nginx package with "apt-get remove nginx" and then reinstall it. Your old configuration in /etc/nginx/ is still present. Why, and when would you use "apt-get purge" instead?',
+    question: 'A package owns a configuration file that survives apt-get remove. Why, and what does purge change?',
     options: [
       'apt-get remove does not actually uninstall anything; only purge removes the package',
-      'apt-get remove uninstalls binaries but deliberately preserves config files in /etc/; use purge when you want a completely clean slate with no configuration artifacts',
+      'Remove normally keeps tracked configuration; purge also removes those settings for the named package',
       'The configuration was preserved because /etc/ is a read-only filesystem',
       'apt-get remove only works for packages in the "main" repository; use purge for all repositories',
     ],
     correctIndex: 1,
-    explanation: 'apt-get remove uninstalls a package\'s binaries and libraries but intentionally keeps configuration files in /etc/. This makes reinstallation pick up your previous settings automatically. apt-get purge additionally deletes all configuration files, giving you a fresh installation as if the package had never been installed. Use purge when you need to reset a misconfigured service to defaults.',
+    explanation: 'Tracked configuration is normally preserved for reinstallation. Purging the owning package also removes it, but does not guarantee removal of unrelated settings or application data.'
   },
   {
     id: 'pkg-q5',
@@ -466,15 +475,15 @@ export const quiz = [
   },
   {
     id: 'pkg-q7',
-    question: 'The apt dependency resolver reports "The following packages have unmet dependencies" and refuses to install a package. What are the two most common causes of this error?',
+    question: 'APT reports unmet dependencies before downloading archives. Which pair of issues can prevent a compatible plan?',
     options: [
       'The package file is corrupted, and the disk is full',
-      'The stale local package index (fix: run apt-get update), or conflicting version requirements between two packages that cannot be satisfied simultaneously',
+      'A required version is absent from enabled indexes, or two dependencies impose incompatible version constraints',
       'The package requires root privileges, and the user has insufficient permissions',
       'The package is already installed in a different version, and /etc/apt/sources.list is empty',
     ],
     correctIndex: 1,
-    explanation: 'The two most common causes are: (1) a stale index where the local catalog says a dependency exists but the repository has moved on — run apt-get update to refresh; (2) genuinely conflicting requirements where package A needs libssl >= 1.1.1 but package B needs libssl < 1.1.0, making no valid solution possible. The error message lists the specific missing or conflicting packages to help diagnose which case you have.',
+    explanation: 'Inspect candidates for the named dependency. If one package requires version 2 or newer and another requires less than 2 of the same single-version library, refreshing the index alone cannot reconcile them.'
   },
   {
     id: 'pkg-q8',

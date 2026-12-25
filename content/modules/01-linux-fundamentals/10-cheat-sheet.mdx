@@ -13,7 +13,12 @@ tags: ["cheat-sheet", "reference", "commands"]
 
 ## Overview
 
-This is your quick reference for all Linux commands and concepts covered in this module. Bookmark this page — you'll come back to it often.
+Start with the symptom. The examples assume Linux, Bash and, for packages, Debian or Ubuntu. `$$` means this Bash process’s PID. Replace example IDs with an identified target before acting.
+
+- **Slow request:** compare elapsed time with CPU time. One thread using 900 ms in a second can show 90% in `top` even on a four-CPU host. A load average of four does not prove saturation: it includes certain uninterruptible waits.
+- **Out of space:** run `findmnt -T /var/log`, `df -h /var/log` and `df -i /var/log` for the actual failing directory. Free bytes do not imply free inodes.
+- **Access denied:** compare the caller’s IDs with each directory and the file. Group read on the file cannot compensate for missing directory search.
+- **Command missing:** `type -a curl` checks Bash lookup, `dpkg -S /usr/bin/curl` checks ownership and `apt-cache policy curl` checks candidate versions.
 
 <QuickReference
   sections={[
@@ -30,6 +35,8 @@ This is your quick reference for all Linux commands and concepts covered in this
     }
   ]}
 />
+
+A low `free` count alone is normal when Linux caches files. `available` estimates capacity usable without swapping. Container limits may be lower.
 
 <InlineCheck id="linux-ref-q1" />
 
@@ -79,11 +86,13 @@ This is your quick reference for all Linux commands and concepts covered in this
         { command: "umask", description: "Display or set the default permission mask for new files", example: "umask 022" },
         { command: "id", description: "Display current user's UID, GID, and supplementary group memberships", example: "id" },
         { command: "whoami", description: "Print the current username", example: "whoami" },
-        { command: "chmod +t <dir>", description: "Set sticky bit on a directory: only file owner can delete files inside", example: "chmod +t /tmp/shared/" }
+        { command: "chmod +t <dir>", description: "Restrict removal and rename to entry owners, directory owners and privileged callers", example: "chmod +t /tmp/shared/" }
       ]
     }
   ]}
 />
+
+For ordinary mode checks, choose owner, matching group or other, then add read (4), write (2) and execute (1) **within** that class. A private file needs 6 for its owner and zero for the other two classes.
 
 <InlineCheck id="linux-ref-q5" />
 
@@ -95,10 +104,15 @@ This is your quick reference for all Linux commands and concepts covered in this
         { command: "ps aux", description: "List all running processes with user, PID, CPU%, MEM%, state, command", example: "ps aux | grep nginx" },
         { command: "top", description: "Real-time process monitor (press q to quit, M for memory sort, P for CPU sort)", example: "top" },
         { command: "kill <pid>", description: "Send SIGTERM (15) to process — request graceful shutdown", example: "kill 1234" },
-        { command: "kill -9 <pid>", description: "Send SIGKILL — immediate forced termination (last resort, no cleanup)", example: "kill -9 1234" },
-        { command: "kill -l", description: "List all signal names and their numbers", example: "kill -l" },
+        { command: "kill -9 <pid>", description: "Request forced termination without user cleanup; kernel waits may delay exit", example: "kill -9 1234" },
+        { command: "kill -0 <pid>", description: "Check existence and permission only; even a zombie can pass and PIDs can be reused", example: "kill -0 1234" },
+        { command: "kill -l", description: "List signal names and numbers", example: "kill -l" },
         { command: "jobs / fg / bg", description: "List background jobs, bring to foreground, or resume in background", example: "jobs && fg %1" },
-        { command: "/proc/[pid]/cmdline", description: "Read a process's command line arguments from the kernel interface", example: "cat /proc/1/cmdline | tr '\\0' ' '" }
+        { command: "/proc/[pid]/status", description: "Read state, credentials and thread count", example: "grep -E '^(State|Uid|Threads):' /proc/$$/status" },
+        { command: "/proc/[pid]/task", description: "One directory per thread, each scheduled separately", example: "ls /proc/$$/task" },
+        { command: "/proc/[pid]/maps", description: "Virtual ranges, permissions and backing files, not physical addresses", example: "head -3 /proc/$$/maps" },
+        { command: "/proc/[pid]/fd", description: "Inspect the current destination of stdout", example: "readlink /proc/$$/fd/1" },
+        { command: "/proc/[pid]/cmdline", description: "Read the argument list; it may contain secrets", example: "tr '\\0' ' ' < /proc/1/cmdline" }
       ]
     }
   ]}
@@ -122,6 +136,8 @@ This is your quick reference for all Linux commands and concepts covered in this
   ]}
 />
 
+If `cmd >out 2>&1` succeeds, both streams reach the file. In `cmd 2>&1 >out`, errors keep the original stdout destination. A redirect changes descriptors **before** the program runs.
+
 <InlineCheck id="linux-ref-q7" />
 
 <QuickReference
@@ -129,8 +145,8 @@ This is your quick reference for all Linux commands and concepts covered in this
     {
       title: "Shell Scripting (Lesson 7)",
       items: [
-        { command: "#!/usr/bin/env bash", description: "Portable shebang line — uses PATH to find bash, works on all systems" },
-        { command: "set -euo pipefail", description: "Strict error handling: exit on error, treat unset vars as errors, propagate pipe failures" },
+        { command: "#!/usr/bin/env bash", description: "Use /usr/bin/env to locate Bash via PATH" },
+        { command: "set -euo pipefail", description: "Exit on many unhandled failures, reject unset expansions, use rightmost pipeline failure" },
         { command: "if [[ cond ]]; then ... fi", description: "Conditional execution using double brackets (preferred over single [ ])" },
         { command: "for item in list; do ... done", description: "Loop over a list of items" },
         { command: "fname() { ... }", description: "Define a reusable function (use local for internal variables)" },
@@ -153,7 +169,7 @@ This is your quick reference for all Linux commands and concepts covered in this
         { command: "sort -rn", description: "Sort numerically in reverse (descending) — essential for frequency counts", example: "sort -rn counts.txt" },
         { command: "sort | uniq -c", description: "Count adjacent duplicates — always sort first to bring duplicates together", example: "sort log.txt | uniq -c | sort -rn" },
         { command: "cut -d: -f1", description: "Extract field 1 from colon-delimited input", example: "cut -d: -f1 /etc/passwd" },
-        { command: "cmd | xargs rm", description: "Convert stdin lines to command arguments — bridges pipe gap for non-stdin commands", example: "find . -name '*.tmp' | xargs rm" }
+        { command: "find . -type f -print0 | xargs -0 -r wc -l --", description: "Pass each filename intact as an argument, even with spaces or newlines" }
       ]
     }
   ]}
@@ -167,15 +183,19 @@ This is your quick reference for all Linux commands and concepts covered in this
         { command: "apt-get update", description: "Refresh the local package index from all configured repositories (always run first)" },
         { command: "apt-get install -y pkg", description: "Install a package non-interactively, resolving all dependencies", example: "apt-get install -y curl" },
         { command: "apt-get remove pkg", description: "Remove a package but preserve its configuration files in /etc/", example: "apt-get remove nginx" },
-        { command: "apt-get purge pkg", description: "Remove a package and delete all its configuration files", example: "apt-get purge nginx" },
+        { command: "apt-get purge pkg", description: "Remove the package and its tracked configuration", example: "apt-get purge nginx" },
         { command: "apt-cache search keyword", description: "Search available packages by name or description", example: "apt-cache search json" },
         { command: "apt-cache show pkg", description: "Display full metadata for a package: version, description, dependencies", example: "apt-cache show curl" },
-        { command: "dpkg -l | grep pkg", description: "Check if a specific package is currently installed", example: "dpkg -l | grep nginx" },
+        { command: "dpkg -s pkg", description: "Look for Status: install ok installed", example: "dpkg -s nginx" },
         { command: "dpkg -L pkg", description: "List all files installed by a package on this system", example: "dpkg -L curl" }
       ]
     }
   ]}
 />
+
+### Exit to Networking
+
+A log says `curl: (6) Could not resolve host`. Did the executable start? Yes: curl itself reported the error. Reinstalling the binary or changing its execute bits does not address the failed name lookup. Next, trace how Linux turns a host name into an address and connects to a port.
 
 export const quiz = [
   {
@@ -240,15 +260,15 @@ export const quiz = [
   },
   {
     id: 'linux-ref-q6',
-    question: 'You want to send a graceful termination request to PID 1234 and, if it is still alive after 5 seconds, force-kill it. Which sequence of commands implements this?',
+    question: 'You sent SIGTERM to PID 1234. Five seconds later kill -0 1234 succeeds. What do you know before considering escalation?',
     options: [
-      'kill -9 1234 && sleep 5 && kill 1234',
-      'kill 1234; sleep 5; kill -0 1234 && kill -9 1234',
-      'pkill 1234 && kill -STOP 1234',
-      'kill -CONT 1234; sleep 5; kill -9 1234',
+      'The original program definitely ignored SIGTERM',
+      'A task with that ID exists and is signalable; check its identity and state again',
+      'The process is healthy because it answered a probe',
+      'The original program is still consuming CPU',
     ],
     correctIndex: 1,
-    explanation: '"kill 1234" sends SIGTERM (signal 15) as a polite termination request. After waiting 5 seconds, "kill -0 1234" checks if the process still exists without sending a real signal (exit 0 = alive, exit 1 = dead). If alive, "kill -9 1234" sends SIGKILL. The semicolons let the sequence run regardless of intermediate exit codes.',
+    explanation: 'Signal zero checks existence and permission. A zombie can pass, and PIDs can be reused. Prefer supervision or wait for your own child rather than sending a delayed blind SIGKILL.'
   },
   {
     id: 'linux-ref-q7',
@@ -264,7 +284,7 @@ export const quiz = [
   },
   {
     id: 'linux-ref-q8',
-    question: 'Which combination of apt commands correctly installs a package in a Dockerfile while avoiding stale cache issues and keeping the image size minimal?',
+    question: 'Which Dockerfile instruction refreshes APT metadata whenever the install runs and omits recommended packages?',
     options: [
       'RUN apt-get install -y nginx',
       'RUN apt-get update\nRUN apt-get install -y nginx',
@@ -272,6 +292,6 @@ export const quiz = [
       'RUN dpkg -i nginx.deb',
     ],
     correctIndex: 2,
-    explanation: 'Combining update and install in a single RUN instruction prevents Docker from caching a stale index. --no-install-recommends skips non-essential recommended packages, keeping the image smaller. Running apt-get update in a separate RUN layer allows Docker to cache it indefinitely, eventually causing "package not found" failures as the index ages.',
+    explanation: 'A single RUN couples update and install. Docker can still reuse the whole layer. Omitting recommendations reduces optional dependencies.'
   },
 ]

@@ -13,31 +13,51 @@ tags: ["docker", "dockerfile", "multi-stage", "non-root", "HEALTHCHECK", "docker
 
 ## Overview
 
-Your Docker image is 1.1GB and runs as root — that is a production incident waiting to happen. A 1.1GB image takes minutes to pull in CI, costs money in registry storage, and the root user inside means a vulnerability in your app potentially gives an attacker root access to the host.
+Two images return identical JSON. One ships a compiler and runs as root; the other has only the runtime it needs and limited write permissions. Compare three independent properties: **what gets shipped**, **what the process can change**, and **how an operator knows it is working**. Neither a small image nor a green probe answers all three.
 
-This lesson teaches the practices that close the gap between "it works on my machine" and "production-ready". You will refactor the progressive app's `Dockerfile.basic` into `Dockerfile.optimized` — taking it from 1.1GB to ~150MB, adding a non-root user, a health check, and a proper `.dockerignore`. Every change is explained mechanically, not just prescribed.
+The repository uses Node 20 for these lab comparisons. Use a supported release when deploying real applications. Work from the repository root. The optimized build uses `npm ci`, which requires a **lockfile**, a record of exact dependency versions. If you don't have one yet, generate it before building (a POSIX shell with Docker):
+
+```bash
+test -f docker/app/package-lock.json || docker run --rm \
+  -u "$(id -u):$(id -g)" -e npm_config_cache=/tmp/npm \
+  -v "$PWD/docker/app:/app" -w /app node:20-alpine \
+  npm install --package-lock-only --ignore-scripts
+```
+
+Review and keep the lockfile with the project. If it disagrees with package.json, npm ci fails rather than silently updating it.
+
+<InlineCheck id="dfbp-q6" />
 
 ## How It Works
 
 ### Multi-Stage Builds
 
-A single-stage Dockerfile installs everything needed to **build** the app and keeps it all in the final image — compilers, dev dependencies, build cache, source code. For a compiled language this is especially wasteful: the C compiler needed to build a binary has no place in the image that runs that binary.
+A single-stage build often keeps build-only files. Deleting a compiler in a later layer hides it but does not remove its bytes from earlier layers. A second stage lets you choose a fresh base instead.
 
-Multi-stage builds introduce **named stages** with `AS <name>`. You can copy specific files from a stage into a later one. The intermediate stages are never in the final image.
+Name a stage with `AS builder`. Predict which crosses the stage boundary: `/root/.npm`, `/app/node_modules`, or `/app/verify-images.sh`? Watch the **source path** in COPY.
+
+<Walkthrough title="Trace what actually ships" steps={[
+  {label: 'Install', value: 'RUN npm ci --omit=dev', detail: 'The builder writes production packages in /app/node_modules and npm can cache downloads under /root/.npm.'},
+  {label: 'Copy project', value: 'COPY . .', detail: 'The current working directory is /app. A verification script in the context lands there too unless ignored.'},
+  {label: 'Start fresh', value: 'FROM node:20-alpine', detail: 'The runtime stage starts from the base, not from the builder’s modified filesystem. Neither project files nor its new cache are present yet.'},
+  {label: 'Select files', value: 'COPY --from=builder /app .', detail: 'This copies the contents of /app, including dependencies AND the script. The npm cache outside /app stays behind.'}
+]} />
+
+For this example, copying just app.js and node_modules separately would be narrower. Stage names do not filter files for you.
 
 ```dockerfile
-# Stage 1: Build — install and compile
+# Stage 1: install production dependencies for this JavaScript app
 FROM node:20-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY . .
-# (build step would go here for TypeScript, webpack, etc.)
+# A TypeScript build typically needs dev dependencies during compilation.
 
 # Stage 2: Runtime — only what's needed to run
 FROM node:20-alpine
 WORKDIR /app
-COPY --from=builder /app .  # pull just the output from builder
+COPY --from=builder /app .
 CMD ["node", "app.js"]
 ```
 
@@ -69,8 +89,8 @@ The final image starts from a clean `node:20-alpine` base. Only the files explic
   ]}
 />
 
-<Callout type="warning" title="Use --no-cache for Fair Size Comparisons">
-Docker aggressively reuses cached layers from previous builds. When comparing image sizes, always build with `docker build --no-cache`. Without it, Docker may reuse cached layers from earlier builds and you will not get accurate timings or size readings. Also run `docker image prune` to remove dangling images from previous test builds before comparing.
+<Callout type="tip" title="Compare like with like">
+The switch from full Debian to Alpine explains much of the size difference here. To isolate the stage effect, compare builds with the same runtime base. Compare the same size metric on one architecture. `--no-cache` forces instructions to run again for a cold instruction-cache timing; it is not necessary for measuring size and does not force a fresh base pull.
 </Callout>
 
 <InlineCheck id="dfbp-q1" />
@@ -83,16 +103,16 @@ Every `RUN`, `COPY`, and `ADD` instruction creates a new layer. Docker caches ea
 
 ```dockerfile
 # WRONG: cache-busting order
-COPY . .              # invalidated on every code change
-RUN npm install       # re-runs on every code change, even if no new packages
+COPY . .
+RUN npm install
 
-# RIGHT: cache-friendly order
-COPY package*.json ./ # only changes when you add/remove packages
-RUN npm ci --omit=dev # cached as long as package-lock.json hasn't changed
-COPY . .              # invalidated by code changes — but npm install is already cached
+# RIGHT: dependency inputs first; app edits skip the install
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
 ```
 
-With the correct order, changing `app.js` only invalidates the final `COPY . .` layer. The `npm ci` layer is reused from cache, saving 10-30 seconds per build.
+With a warm cache, unchanged base and unchanged manifests, editing app.js leaves npm ci reusable. The source copy and dependent final-stage operations can still run again.
 
 <TerminalBlock
   title="Layer caching in action — second build reuses cache"
@@ -100,11 +120,11 @@ With the correct order, changing `app.js` only invalidates the final `COPY . .` 
     { type: 'comment', content: 'First build — no cache, all layers run' },
     { type: 'command', content: 'docker build -t app:cached -f docker/app/Dockerfile.optimized docker/app/' },
     { type: 'output', content: '[+] Building 38.1s (12/12) FINISHED' },
-    { type: 'comment', content: 'Edit app.js on host, then rebuild — only last COPY invalidated' },
+    { type: 'comment', content: 'Edit app.js on host, then rebuild — install step can be reused' },
     { type: 'command', content: 'docker build -t app:cached -f docker/app/Dockerfile.optimized docker/app/' },
     { type: 'output', content: '[+] Building 1.4s (12/12) FINISHED' },
-    { type: 'output', content: ' => CACHED [builder 3/5] RUN npm ci --omit=dev         0.0s' },
-    { type: 'output', content: ' => [builder 4/5] COPY . .                              0.1s' },
+    { type: 'output', content: ' => CACHED [builder 4/5] RUN npm ci --omit=dev         0.0s' },
+    { type: 'output', content: ' => [builder 5/5] COPY . .                              0.1s' },
   ]}
 />
 
@@ -112,37 +132,28 @@ With the correct order, changing `app.js` only invalidates the final `COPY . .` 
 
 ### .dockerignore
 
-When you run `docker build`, Docker sends the entire **build context** (the directory you specify) to the Docker daemon. If that directory contains `node_modules`, `.git`, test files, and local secrets, they are all transferred — even if your Dockerfile never copies them.
+The **build context** is the set of files the builder can use. BuildKit can skip unused inputs, but COPY . . includes everything not filtered out. Exclude local dependencies so native packages from a laptop cannot overwrite Linux builds. Keep secrets out entirely; deleting a copied secret later still leaves it in an earlier layer.
 
-`.dockerignore` works exactly like `.gitignore`, but for the build context:
+Here is an expanded ignore file. Put comments on their own lines, not after a pattern:
 
 ```
 # docker/app/.dockerignore
-node_modules        # don't send local node_modules — npm ci installs fresh ones inside
-.git               # git history is not needed in the image
-.env               # never send secrets to the build context
-*.test.js          # test files don't belong in production images
-coverage/          # test coverage reports
+node_modules
+.git
+.env
+*.test.js
+coverage/
+verify-*.sh
 npm-debug.log
 ```
 
-<TerminalBlock
-  title="Build context size with and without .dockerignore"
-  lines={[
-    { type: 'comment', content: 'Without .dockerignore — node_modules included in context' },
-    { type: 'command', content: 'docker build -t app:nodockignore docker/app/' },
-    { type: 'output', content: '[+] Building ...' },
-    { type: 'output', content: 'Sending build context to Docker daemon  45.2MB' },
-    { type: 'comment', content: 'With .dockerignore — node_modules excluded from context' },
-    { type: 'command', content: 'docker build -t app:withignore docker/app/' },
-    { type: 'output', content: '[+] Building ...' },
-    { type: 'output', content: 'Sending build context to Docker daemon  12.3kB' },
-  ]}
-/>
+Use `docker build --progress=plain -f docker/app/Dockerfile.optimized docker/app/` and look for the context transfer line. A warm build can transfer only changed files; the transferred byte count is **not** the final image size.
+
+<InlineCheck id="dfbp-q9" />
 
 ### Security — Non-Root USER
 
-By default, Docker containers run as `root` (UID 0). This is convenient but dangerous. If an attacker exploits a vulnerability in your application and escapes the container namespace, they arrive on the host with root privileges.
+If neither image nor launch configuration selects a user, the process normally starts as UID 0. That gives it broader permissions inside the container, not automatic administrator access to the host. Linux still checks capabilities, namespace mappings and mount permissions.
 
 The fix is straightforward: create a system user and switch to it before running the application.
 
@@ -150,7 +161,7 @@ The fix is straightforward: create a system user and switch to it before running
 # Create a system group and user with no login shell
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 
-# Transfer ownership of the app directory to the new user
+# The lab gives appuser ownership of /app; narrow this for production.
 RUN chown -R appuser:appgroup /app
 
 # All subsequent instructions (including CMD) run as appuser
@@ -171,7 +182,7 @@ Verify your running container is not root:
 />
 
 <Callout type="warning" title="Never Run Production Containers as Root">
-Running containers as root is the single most common Docker security mistake. Many container breakout vulnerabilities have minimal impact when the container runs as a non-privileged user — the attacker's blast radius is limited to the container's assigned UID. For any production workload, always add a `USER` instruction.
+For example, a non-root process without special capabilities cannot overwrite a root-owned mode 0644 file. It can still overwrite files it owns. Prefer root-owned code and a separate writable data directory. Creating a user does not switch identity; USER does. Check that mounted storage is writable by the intended numeric UID.
 </Callout>
 
 <InlineCheck id="dfbp-q3" />
@@ -202,7 +213,7 @@ With a `HEALTHCHECK`, `docker ps` shows `(healthy)` or `(unhealthy)` in the STAT
   ]}
 />
 
-The `HEALTHCHECK` in `Dockerfile.optimized` uses `wget` instead of `curl` because Alpine includes `wget` by default. `curl` is not pre-installed on Alpine.
+Alpine includes BusyBox wget, so the check does not require installing curl. It runs **inside** the container. A successful response proves that endpoint answers locally, not that an external caller can connect or a database query succeeds. For failures inspect `docker inspect -f '{{json .State.Health}}' healthapp` before cleanup. Health status alone does not restart a container.
 
 <InlineCheck id="dfbp-q4" />
 
@@ -212,25 +223,23 @@ The base image you choose accounts for the majority of the final image size. Use
 
 | Image | Size | When to Use |
 |-------|------|-------------|
-| `node:20` | ~1.1GB | Never in production — full Debian with all build tools |
+| `node:20` | ~1.1GB | Full Debian baseline with build tools |
 | `node:20-slim` | ~250MB | Debian-based, stripped of build tools — a middle ground |
 | `node:20-alpine` | ~140MB | Alpine Linux — smallest option, suitable for most Node.js apps |
-| `scratch` | 0B | Starting from nothing — for statically compiled binaries only |
+| `scratch` | 0B | Starting from nothing — provide every required file yourself, often a static binary |
 
-Alpine uses the **musl libc** instead of glibc. Most Node.js apps work fine on Alpine. Some native npm packages that link against glibc may require debugging — if you encounter issues, `node:20-slim` is a safer alternative with minimal size increase.
+A **C library** supplies low-level routines used by many compiled programs. Alpine uses musl; Debian uses glibc. JavaScript-only packages often work on either, but precompiled native extensions may expect glibc. Keep builder and runtime compatible or use a slim Debian base for those dependencies.
 
 <Callout type="deep-dive" title="Counting Layers with docker image inspect">
-Multi-stage builds reduce both image size and layer count. Each `RUN`, `COPY`, and `ADD` instruction adds a layer. You can count them:
+A fresh runtime stage still inherits its own base layers. Count them to understand history, not as a size target:
 
 ```bash
 docker image inspect app:basic --format '{{len .RootFS.Layers}}'
-# 8
 
 docker image inspect app:optimized --format '{{len .RootFS.Layers}}'
-# 6
 ```
 
-Fewer layers means faster pulls and pushes. Fewer layers also means fewer cached intermediate states that an attacker could potentially inspect. The RESEARCH notes that multi-stage builds produce a cleaner layer graph — the builder stage layers never appear in the final image.
+One layer containing a 200 MB archive can outweigh ten small layers. Use `docker history app:optimized` to identify expensive instructions. Pulls depend on compressed bytes and which layers are already cached locally.
 </Callout>
 
 <InlineCheck id="dfbp-q7" />
@@ -245,7 +254,7 @@ Fewer layers means faster pulls and pushes. Fewer layers also means fewer cached
   steps={[
     {
       step: 1,
-      description: "Build the basic image from Dockerfile.basic using --no-cache for an accurate comparison. Note the size in the output.",
+      description: "After preparing the lockfile above, build the basic image without using instruction cache. Compare sizes after both builds.",
       command: "docker build --no-cache -t app:basic -f docker/app/Dockerfile.basic docker/app/"
     },
     {
@@ -256,7 +265,7 @@ Fewer layers means faster pulls and pushes. Fewer layers also means fewer cached
     {
       step: 3,
       description: "Compare the two image sizes side by side.",
-      command: "docker images | grep '^app'"
+      command: "docker image inspect app:basic app:optimized --format '{{.RepoTags}} {{.Size}} bytes'"
     },
     {
       step: 4,
@@ -281,30 +290,30 @@ Fewer layers means faster pulls and pushes. Fewer layers also means fewer cached
     {
       step: 8,
       description: "Clean up all test images and containers.",
-      command: "docker rm -f prodapp && docker image prune -f && docker rmi app:basic app:optimized"
+      command: "docker rm -f prodapp && docker rmi app:basic app:optimized"
     }
   ]}
 >
   <ScenarioQuestion
     question="You built app:basic from Dockerfile.basic (1.12GB) and app:optimized from Dockerfile.optimized (142MB). You then run docker run --rm app:optimized id and see uid=100(appuser). Your colleague says the non-root user is only a cosmetic change. Why are they wrong, and what specific attack scenario does the non-root user actually mitigate?"
-    answer="The non-root user is a meaningful security control, not cosmetic. Containers share the host's Linux kernel, and container breakout vulnerabilities — exploits that escape the container's namespace isolation — do occur. If the container runs as root (uid=0) and an attacker exploits a vulnerability in your application to execute arbitrary code, they arrive in the host kernel context as root. A non-root user (uid=100) limits the blast radius: the attacker's access on the host is constrained to what that unprivileged UID can do, which is typically nothing useful. Additionally, if your app is exploited but stays inside the container, running as non-root prevents the process from writing to system paths, installing backdoors in system directories, or reading sensitive files owned by root. Many container security scanners and Kubernetes admission controllers reject images that run as root, so it is also a practical deployment requirement."
+    answer="Without extra privileges, UID 100 cannot normally overwrite root-owned system files with mode 0644. A compromised application can still write app-owned files and use its credentials. Non-root narrows access; it does not guarantee protection against a kernel vulnerability."
   />
   <ScenarioQuestion
-    question="You are rebuilding app:optimized after changing a comment in app.js. The second build took 38 seconds — same as the first. You expected it to use the cached npm ci layer and rebuild in under 2 seconds. What went wrong in the Dockerfile instruction order?"
-    answer="The COPY instruction that copies app source files into the image appears before the RUN npm ci instruction. When Docker evaluates the build cache, it hashes the files being copied. Changing app.js changes the hash of the COPY . . instruction, which invalidates that layer and every subsequent layer — including the RUN npm ci layer below it. To fix this, the package files must be copied before the application source: COPY package*.json ./ should come first, then RUN npm ci --omit=dev, and only then COPY . . to copy the application code. With this order, changing app.js only invalidates the final COPY layer — the npm ci layer was cached by the package*.json hash, which did not change, so Docker reuses it. The rebuild should take 1-2 seconds instead of 38."
+    question="After editing only app.js, an optimized rebuild is slow. Which build output would tell you whether instruction order is really the problem?"
+    answer="Look for CACHED at RUN npm ci. If absent, check whether COPY . . preceded the install. Also check for --no-cache, a different builder, changed manifests or a changed base. A slow build alone does not identify a cache miss."
   />
   <VerificationChecklist
     title="Verify Your Work"
     items={[
       {
         id: "bp-01",
-        label: "The optimized image is under 200MB",
-        hint: "Run: docker images app:optimized — the SIZE column should show something like 142MB. If it is over 200MB, check that your Dockerfile.optimized uses FROM node:20-alpine (not node:20)."
+        label: "The optimized image is smaller and you can identify what it omits",
+        hint: "Compare Size in bytes for both images. Use docker history to see what the runtime stage contains."
       },
       {
         id: "bp-02",
-        label: "The basic image is over 1GB",
-        hint: "Run: docker images app:basic — the SIZE column should show ~1.12GB. This is the full node:20 Debian image with all build tools included."
+        label: "You recorded the full Debian image size as the baseline",
+        hint: "Base image versions, architecture and size metrics can change the exact numbers."
       },
       {
         id: "bp-03",
@@ -318,8 +327,8 @@ Fewer layers means faster pulls and pushes. Fewer layers also means fewer cached
       },
       {
         id: "bp-05",
-        label: "The optimized image has fewer or equal layers compared to the basic image",
-        hint: "Run: docker image inspect app:optimized --format '{{len .RootFS.Layers}}' and compare to docker image inspect app:basic --format '{{len .RootFS.Layers}}'. Multi-stage builds start fresh in the final stage, so layer count resets."
+        label: "You compared layer counts without treating them as byte counts",
+        hint: "Compare .RootFS.Layers lengths and docker history sizes. The optimized image can include extra layers for user creation and ownership changes."
       }
     ]}
   />
@@ -337,7 +346,7 @@ Fewer layers means faster pulls and pushes. Fewer layers also means fewer cached
         { command: "Copy package files first", description: "COPY package*.json before COPY . . — enables npm install caching", example: "COPY package*.json ./" },
         { command: "Use npm ci", description: "Reproducible installs from package-lock.json — prefer over npm install in builds", example: "RUN npm ci --omit=dev" },
         { command: "Add .dockerignore", description: "Exclude node_modules, .git, .env from build context", example: "node_modules\n.git\n.env" },
-        { command: "Non-root USER", description: "Create a system user and switch to it — never run production containers as root", example: "RUN adduser -S appuser && USER appuser" },
+        { command: "Non-root USER", description: "Create a system user and switch to it — never run production containers as root", example: "RUN adduser -S appuser\nUSER appuser" },
         { command: "Add HEALTHCHECK", description: "Define a health probe — docker ps shows (healthy)/(unhealthy)", example: "HEALTHCHECK CMD wget -qO- http://localhost:3000/health || exit 1" },
         { command: "Use CMD exec form", description: "CMD [\"node\", \"app.js\"] not CMD node app.js — node becomes PID 1 and receives signals", example: "CMD [\"node\", \"app.js\"]" }
       ]
@@ -374,7 +383,7 @@ export const quiz = [
     question: "A multi-stage Dockerfile has a 'builder' stage that installs compilers and dev dependencies, then a final stage that copies only the compiled output. What is the primary benefit?",
     options: [
       "The build runs faster because both stages execute in parallel",
-      "The final image only contains what the builder stage explicitly copied, excluding build tools, dev dependencies, and source code",
+      "The runtime image keeps its own base and compiled output but can omit builder-only tools and dependencies",
       "Layer caching improves because intermediate stages are cached separately",
       "The builder stage can use a different Docker daemon than the final stage"
     ],
@@ -395,15 +404,15 @@ export const quiz = [
   },
   {
     id: "dfbp-q3",
-    question: "Given that a container runs as root by default, what specific security risk does running a production container as root (uid=0) create?",
+    question: "What extra risk does running a Linux application container as UID 0 create?",
     options: [
       "Root containers cannot bind to ports below 1024 on some systems",
       "Root containers skip network namespace isolation, exposing the host network",
-      "If the container process is exploited and achieves a container breakout, the attacker arrives on the host with root privileges",
+      "A compromised process may modify root-owned files that an unprivileged account could not write",
       "Root containers automatically mount sensitive host directories like /etc into the container"
     ],
     correctIndex: 2,
-    explanation: "Container breakout vulnerabilities can escape namespace isolation. If the container runs as root (uid=0), escaping gives the attacker host-level root access, enabling full system compromise. Running as a non-privileged user limits blast radius: even if the container is escaped, the attacker's host access is constrained to what that unprivileged UID can do.",
+    explanation: "Root usually has more access to files in the container and possibly writable bind mounts. Host privileges depend on mappings, restrictions and the nature of any escape.",
   },
   {
     id: "dfbp-q4",
@@ -419,15 +428,15 @@ export const quiz = [
   },
   {
     id: "dfbp-q5",
-    question: "What does docker build --no-cache do, and when is it required?",
+    question: "What does docker build --no-cache do?",
     options: [
       "It disables the build daemon cache to reduce memory usage during builds",
-      "It forces all layers to rebuild from scratch, bypassing cached layers — required for accurate size and timing comparisons",
+      "Bypasses cached instruction results so build steps execute again",
       "It prevents the build output from being cached in the terminal buffer",
       "It stops Docker from caching the final image in the local image store after building"
     ],
     correctIndex: 1,
-    explanation: "--no-cache forces Docker to re-execute every instruction without consulting the layer cache. This is required when comparing image sizes or build times between two Dockerfile variations, because Docker might otherwise reuse layers from previous builds, making the comparison misleading.",
+    explanation: "Use --no-cache to observe a rebuild without instruction reuse. It is not needed to compare final image sizes. Use --pull to request a current base.",
   },
   {
     id: "dfbp-q6",
@@ -467,7 +476,7 @@ export const quiz = [
   },
   {
     id: "dfbp-q9",
-    question: "Which command should you add to .dockerignore to prevent local node_modules from being copied into the image by a COPY . . instruction?",
+    question: "Which pattern should you add to .dockerignore to prevent local node_modules from being copied into the image by a COPY . . instruction?",
     options: [
       "EXCLUDE node_modules",
       "!node_modules",
@@ -475,6 +484,6 @@ export const quiz = [
       "/node_modules/*"
     ],
     correctIndex: 2,
-    explanation: "The .dockerignore syntax mirrors .gitignore. Adding node_modules as a line in .dockerignore prevents Docker from including the local node_modules directory in the build context. This ensures that RUN npm ci installs a clean, platform-correct set of dependencies inside the image rather than accidentally copying potentially incompatible local binaries.",
+    explanation: "Put node_modules on its own line in .dockerignore at the build context root. Otherwise COPY . . can overwrite dependencies installed for Linux with ones from the developer machine.",
   },
 ]

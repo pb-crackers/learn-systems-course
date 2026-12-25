@@ -1,6 +1,7 @@
 import type { MDXComponents } from 'mdx/types'
 import type { ReactNode } from 'react'
 import { CodeBlock } from '@/components/content/CodeBlock'
+import { Walkthrough } from '@/components/figures/Walkthrough'
 import { InlineCheck } from '@/components/lesson/QuizSection'
 import { Callout } from '@/components/content/Callout'
 import { ExerciseCard } from '@/components/content/ExerciseCard'
@@ -55,6 +56,7 @@ export function useMDXComponents(components: MDXComponents): MDXComponents {
     h3: (props: any) => <Heading level={3} {...props} />,
     // Named components available in all .mdx files:
     InlineCheck,
+    Walkthrough,
     Callout,
     ExerciseCard,
     TerminalBlock,

@@ -13,80 +13,53 @@ tags: ["troubleshooting", "ping", "traceroute", "tcpdump", "ss", "netstat", "dia
 
 ## Overview
 
-It's 2 AM and the monitoring alert says "service unreachable." You have 5 minutes to figure out if it's a DNS problem, a routing issue, a firewall rule, or the service itself being down. This lesson gives you the systematic approach to find the answer fast. Random guessing wastes time and can make things worse. The right approach is methodical: work up through the network stack layer by layer, using a specific tool at each layer to confirm or rule out that layer as the source of the problem.
-
-This lesson covers the five essential diagnostic tools (ping, traceroute, ss, curl, tcpdump), explains what each one tells you and how to interpret its output, and provides a systematic checklist for reaching a diagnosis quickly.
+Your laptop can load a page but a scheduled job inside a container cannot. Which result matters? Start where the failing process runs. Collect its exact URL, error, timing and whether it uses a proxy. A green test from a different machine may use a different resolver, route or listener.
 
 ## How It Works
 
 ### The Troubleshooting Methodology
 
-Network problems manifest at a specific layer of the TCP/IP stack. The most efficient approach is to start at the bottom (physical/network) and work up — there's no point debugging DNS if you can't even ping the host.
+Start with a small reproduction, then investigate the first stage you cannot account for. Assume direct IPv4 HTTP from a local test client, no proxy, no cached response. Suppose `curl -v --max-time 5 http://webserver/health` reports a failure. Which observation would send you to the HTTP logs instead of the listening socket?
 
-```
-Layer 7: Application     Can the application respond?
-         Tool: curl      Does curl return the expected HTTP response?
-         ─────────────────────────────────────────────────────
-Layer 4: Transport       Is the port open and listening?
-         Tool: ss, nc    Is the service bound to the expected port?
-         ─────────────────────────────────────────────────────
-Layer 3: Network         Can I reach the host? Is routing correct?
-         Tool: ping,     Does ping get a reply? Does traceroute
-               traceroute show the expected path?
-         ─────────────────────────────────────────────────────
-Layer 2: Data Link       Is the interface up? Any link errors?
-         Tool: ip link   Is the network interface up? Is there
-                         a valid MAC in ARP table?
-         ─────────────────────────────────────────────────────
-Layer 1: Physical        Is there a cable? Is the interface driver loaded?
-         Tool: ip link   Interface shows UP with an IP address?
-```
+<Walkthrough title="How far did the request get?" steps={[
+  {label: 'Name', value: 'Trying 10.0.0.3:80…', detail: 'The client obtained a candidate IP. Compare it with the expected server. A wrong IP can still respond.'},
+  {label: 'TCP', value: 'Connected to webserver', detail: 'A peer accepted the TCP connection. A refusal before this point would suggest checking the listener and rejection rules instead.'},
+  {label: 'Request', value: '> GET /health HTTP/1.1', detail: 'curl sent the request. This line alone does not tell you whether the handler ran.'},
+  {label: 'Response', value: '< HTTP/1.1 404 Not Found', detail: 'An HTTP-speaking peer replied. Check which virtual host and path it served and correlate the timestamp with proxy or application logs.'}
+]} />
 
-**The systematic checklist (use this in order):**
-
-1. `ping <host>` — can I reach the host? (Layer 3)
-2. `traceroute <host>` if ping fails — where does the path break?
-3. `ss -tlnp` on the target — is the service actually listening on the expected port?
-4. `curl <service>` — does the application respond?
-5. `tcpdump -i <iface> port <N> -A -c 10` if everything looks right but it still doesn't work — what's actually on the wire?
+A 404 establishes more than a successful ping. For HTTPS, add TLS verification between TCP and the HTTP request. A certificate failure is not an HTTP status. The numbered layers below use the common OSI shorthand: link (2), IP (3), TCP (4) and application (7).
 
 ### ping: Testing Basic Connectivity
 
-`ping` sends ICMP echo request packets to a host and measures whether they come back and how long they take. It tests whether Layer 3 (IP routing) is working.
+`ping` sends Internet Control Message Protocol (ICMP) echo requests. A reply demonstrates a round trip for that probe at that moment. It uses neither a web port nor a web handler. If you use a hostname, name lookup must also succeed first. Examples here use disposable lab peers, not external hosts.
 
 ```bash
-# Basic ping — sends until you press Ctrl-C
-ping server.example.com
-
-# Send exactly 5 packets then stop
-ping -c 5 server.example.com
-
-# Flood ping — send as fast as possible (requires root; use for throughput testing)
-ping -f server.example.com
+ping -c 3 -W 2 app-server
 ```
 
 **Reading ping output:**
 
 ```
-PING webserver (10.0.0.3) 56(84) bytes of data.
+PING app-server (10.0.0.3) 56(84) bytes of data.
 64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.412 ms
 64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.387 ms
 64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.401 ms
 
---- webserver ping statistics ---
+--- app-server ping statistics ---
 3 packets transmitted, 3 received, 0% packet loss, time 2003ms
 rtt min/avg/max/mdev = 0.387/0.400/0.412/0.010 ms
 ```
 
-- **TTL (Time to Live)**: Decremented by each router. A TTL of 64 means you're probably one hop away. Very low TTL (< 10) suggests many hops or a distant host.
-- **RTT (Round-Trip Time)**: Latency in milliseconds. Local network: < 1ms. Same datacenter: 1-5ms. Cross-country: 30-80ms. Unusual spikes indicate congestion or routing problems.
-- **Packet loss %**: Any loss indicates a problem. 100% loss means completely unreachable.
+- **TTL** is the remaining hop budget. You can’t count routers without knowing its initial value. A reply that starts at 64 can arrive with 64 on the same link.
+- **RTT** is elapsed time from request to reply. Compare with a baseline from the same client. Here the mean is about 0.4 ms.
+- **Loss** describes just these probes. Even 100% loss can coexist with a working site when ICMP is filtered. Conversely, a TCP connection can time out while ping works. Check `ss -tlnp` on the server for a matching listener and inspect TCP filtering and routing.
 
 **What different failures mean:**
 
 | Ping Result | Likely Cause |
 |-------------|-------------|
-| `Destination Host Unreachable` | Router knows the network but can't reach the specific host — bad routing or host is down |
+| `Destination Host Unreachable` | Inspect the reporting address; even the local kernel may report a failed neighbor lookup |
 | `Network Unreachable` | No route to the destination network — missing route or wrong gateway |
 | `Request timeout` (no reply) | Host is down, firewall is DROP-ing (not REJECT-ing), or ICMP is blocked |
 | Replies with high packet loss | Network congestion, flaky link, or overloaded host |
@@ -96,38 +69,32 @@ rtt min/avg/max/mdev = 0.387/0.400/0.412/0.010 ms
 
 ### traceroute: Tracing the Path
 
-`traceroute` reveals the hop-by-hop path packets take to reach a destination. It works by sending packets with increasing TTL values — each router decrements TTL; when it reaches 0, the router sends back an ICMP "Time Exceeded" message, revealing its address.
+`traceroute` samples the path with increasing hop budgets. A router that decrements TTL to zero drops the probe and may send ICMP Time Exceeded. The first probe expires after one router, the next after two, and so on. Replies can be suppressed and different probes can take different paths.
 
 ```bash
-traceroute server.example.com
-
-# Use ICMP instead of UDP (more likely to pass through firewalls)
-traceroute -I server.example.com
-
-# Limit maximum hops
-traceroute -m 20 server.example.com
+# Numeric output; limit probes to the local lab path
+traceroute -n -m 4 -w 1 app-server
+# Different probe protocol, possibly different filtering
+traceroute -n -I -m 4 -w 1 app-server
 ```
 
-**Reading traceroute output:**
+**Reading traceroute output:** A same-bridge lab can show just the destination. This separate, illustrative routed path has several hops:
 
 ```
-traceroute to webserver (10.0.0.3), 30 hops max
+traceroute to webserver (192.0.2.10), 30 hops max
  1  gateway (10.0.0.1)    0.312 ms  0.287 ms  0.301 ms
  2  router.isp.net        5.412 ms  5.398 ms  5.407 ms
- 3  * * *                            ← router didn't respond (filtered)
- 4  10.0.0.3              8.201 ms  8.188 ms  8.195 ms
+ 3  * * *
+ 4  192.0.2.10              8.201 ms  8.188 ms  8.195 ms
 ```
 
-- Each line is one hop (one router)
-- Three RTT measurements are shown per hop
-- `* * *` means the router at that hop didn't respond — this is common and doesn't necessarily indicate a problem (many routers filter ICMP Time Exceeded). If the **final destination** is reachable (last line has an IP and RTT), intermediate `* * *` hops are irrelevant.
-- **Where to look for problems**: If traceroute stops at a specific hop with `* * *` and doesn't reach the destination, that hop is where routing breaks or a firewall is blocking traffic.
+Each row groups three probes with the same TTL. A star means no matching reply within the wait. Since the destination replied at 4, silence at 3 does not establish a broken link. Even a run of silent rows cannot pinpoint a drop: the probes or their replies may be filtered. Compare the actual service protocol before drawing conclusions.
 
 <InlineCheck id="netdbg-q4" />
 
 ### ss: Socket Statistics
 
-`ss` (Socket Statistics) replaces the older `netstat` command. It queries the kernel directly for socket state information — much faster than netstat for large numbers of connections.
+Run `ss` (socket statistics) where the server process runs. It queries **this network namespace**. An empty list on a client says nothing about the server.
 
 The most useful flag combination for diagnosing service problems:
 
@@ -148,19 +115,19 @@ tcp   LISTEN  0      128    127.0.0.1:5432      0.0.0.0:*          users:(("post
 ```
 
 - **Local Address:Port** is where the service is listening
-- `0.0.0.0:80` means listening on all interfaces (reachable from anywhere)
-- `127.0.0.1:5432` means listening only on loopback (not reachable from outside — intentional for databases)
-- **Process** column shows which process owns the socket
+- `0.0.0.0:80` matches all local IPv4 interfaces; reachability still depends on routing, policy and any port publishing
+- `127.0.0.1:5432` matches only loopback. To support authorized peers, bind the intended private interface and restrict access rather than exposing every interface by default.
+- **Process** identifies the socket owner if your permissions allow it
 
 **What ss tells you for troubleshooting:**
 
 ```bash
 # Is the service even running?
-ss -tlnp | grep 8080
+ss -tlnp 'sport = :8080'
 # If no output: the service isn't listening — it may have crashed or started on wrong port
 
 # What's actually listening on port 80?
-ss -tlnp | grep ':80 '
+ss -tlnp 'sport = :80'
 
 # Show all established connections to port 443
 ss -tnp state established '( dport = :443 )'
@@ -170,37 +137,17 @@ ss -tnp state established '( dport = :443 )'
 
 ### tcpdump: Packet Capture and Analysis
 
-`tcpdump` is your last resort when everything looks right at the application and OS level but it still doesn't work. It captures actual packets from a network interface so you can see exactly what's on the wire.
-
-**Always use filters.** Running bare `tcpdump` on a busy interface produces hundreds of lines per second — you won't be able to read them and it won't help you:
+A **capture** observes packets at one interface. Use only the disposable client, with synthetic traffic. Avoid displaying payloads or writing capture files; even metadata can be sensitive. Filter to the connection under study so unrelated traffic doesn’t overwhelm the output or expose other sessions.
 
 ```bash
-# Capture HTTP traffic (port 80) in ASCII, stop after 5 packets
-tcpdump -i eth0 port 80 -A -c 5
-
-# Capture all traffic to/from a specific host
-tcpdump -i eth0 host webserver -n
-
-# Capture TCP traffic on port 443 with verbose output
-tcpdump -i eth0 tcp port 443 -v
-
-# Capture and save to a file for later analysis (e.g., in Wireshark)
-tcpdump -i eth0 port 80 -w /tmp/capture.pcap
-
-# Common flags:
-# -i eth0   interface to capture on
-# -A        print packet payload as ASCII (readable for HTTP)
-# -n        no DNS lookup (faster, shows IPs not hostnames)
-# -v/-vv    verbose (more packet header detail)
-# -c N      stop after N packets
-# -w file   write to pcap file instead of stdout
+timeout 8 tcpdump -p -nn -i eth0 -c 4 'tcp port 80'
 ```
 
-<Callout type="warning" title="Always Filter tcpdump — Never Run It Bare">
-Never run `tcpdump` without a filter on a busy network interface. On a production system handling thousands of connections per second, unfiltered tcpdump floods your terminal faster than you can read it, and the output is useless. Always specify at least a port (`port 80`) or host filter (`host webserver`). The `-c N` flag to capture a fixed number of packets is also your friend — it ensures tcpdump exits automatically.
-</Callout>
+`-p` avoids requesting promiscuous mode, `-nn` keeps addresses and ports numeric, `-i` chooses the interface, `-c` limits packets and `timeout` bounds waiting even if none arrive. A timeout from the wrapper only means the capture window ended. Start it before the test. For loopback, `eth0` is the wrong observation point; use `lo`.
 
-**Reading tcpdump output:**
+If a SYN appears in a client capture but not a synchronized server capture, check addresses, interfaces, filters and any address translation first. Then examine routing or filtering **between those observation points**. If it arrives, look for a reply and follow that back. Neither side alone proves which rule acted.
+
+**Reading an illustrative capture** (names and absolute sequence numbers shown for clarity):
 
 ```
 10:00:01.123456 IP client.52341 > webserver.80: Flags [S], seq 12345, win 65535
@@ -223,78 +170,57 @@ Never run `tcpdump` without a filter on a busy network interface. On a productio
 | `[F.]` | FIN — connection close |
 | `[R]` | RST — connection reset/refused |
 | `[S]` then `[S.]` then `[.]` | Healthy three-way handshake |
-| `[S]` then `[R]` | Connection refused — port not listening |
-| `[S]` repeated, no response | Firewall DROP — SYN timeout |
+| `[S]` then `[R.]` | Active rejection: often no listener, sometimes a rejecting firewall |
+| `[S]` repeated, no response | No observed reply: investigate silent filtering, loss and return routing |
 
 <InlineCheck id="netdbg-q6" />
 
 ### curl for Application Debugging
 
-Once you've confirmed the service is listening (ss) and the network path is clear (ping), curl confirms whether the application is responding correctly:
+Read the last successful stage. Use the local lab client for these examples. The test server’s correct port is intentionally left for you to discover.
 
 ```bash
-# Full verbose — see headers, TLS, everything
-curl -v http://webserver/api/health
+# Compare connection diagnostics with any HTTP reply
+curl -v --max-time 5 http://app-server/
 
 # Just the HTTP status code
-curl -s -o /dev/null -w '%{http_code}\n' http://webserver/
+curl --max-time 5 -sS -o /dev/null -w '%{http_code}\n' http://app-server/
 
 # Short timeout — don't wait forever for a slow service
-curl --connect-timeout 5 --max-time 10 http://webserver/
+curl --connect-timeout 5 --max-time 10 http://app-server/
 
-# Test application is responding on a specific path
-curl -I http://webserver/api/health
+# HEAD: shows headers only; some APIs do not support it
+curl -I --max-time 5 http://app-server/
 ```
 
 **Interpreting curl failures:**
 
 | curl Error | Meaning |
 |------------|---------|
-| `Connection refused` | Nothing is listening on that port (check ss) |
-| `Could not resolve host` | DNS failure (check dig, check /etc/resolv.conf) |
-| `Connection timed out` | Firewall is DROP-ing packets (check iptables/ufw) |
-| `SSL certificate error` | TLS cert is invalid/expired (use -k to test without validation) |
-| HTTP 502 | Proxy reached backend but got bad response (backend is up but crashing) |
-| HTTP 504 | Proxy timed out waiting for backend (backend is slow or down) |
+| `Connection refused` | Active rejection. Check listener and reject rules. |
+| `Could not resolve host` | Check spelling and `getent ahostsv4 app-server` in the client. Compare DNS with `dig` and Linux resolver settings. |
+| `Connection timed out` | No timely connection. Check address, route, firewall counters and return path. |
+| `SSL certificate error` | Verify requested name, trust chain, dates and client clock. Keep validation enabled. |
+| HTTP 502 | A gateway could not obtain a valid upstream response. Check its logs. |
+| HTTP 504 | Gateway timed out on its upstream exchange. Check upstream timing. |
 
 <InlineCheck id="netdbg-q7" />
 
 ### Systematic Checklist
 
-When a service is unreachable, run these steps in order:
+Use this as a decision tree rather than running every tool:
 
-```
-1. Can I reach the host at all?
-   ping <host>
-   → If NO: routing problem. Run traceroute to find where it breaks.
-   → If YES: continue to step 2.
-
-2. Is the service listening on the expected port?
-   ss -tlnp | grep <port>  (run on the target host)
-   → If NO: the service isn't running or is on the wrong port.
-             Check: systemctl status <service>, journalctl -u <service>
-   → If YES: continue to step 3.
-
-3. Can I connect from outside?
-   nc -zv <host> <port>  (run from the client)
-   → If NO but service IS listening: firewall is blocking.
-             Check: iptables -L -n, ufw status
-   → If YES: continue to step 4.
-
-4. Does the application respond correctly?
-   curl -v http://<host>:<port>/health
-   → If HTTP error: application-level issue. Check app logs.
-   → If connection refused/timeout: inconsistency with step 3 — recheck.
-   → If OK: check DNS, check the actual URL the client is using.
-
-5. Still can't find it?
-   tcpdump -i eth0 port <N> -A -c 10  (run on the server)
-   Make a request from the client — does tcpdump see any packets?
-   → If NO packets on the server: routing/firewall drops before the server
-   → If packets arrive but app doesn't respond: application bug
-```
+1. **No address?** Compare the exact name in the failing process with system resolution. Check the Compose service name and shared network, not just public DNS.
+2. **Address but no connection?** Check `ip route get` for that address, `ip link show` for interface state and `ip neigh show` for the next hop. A route is a local decision, not a delivery receipt. ICMP can provide additional evidence.
+3. **Listener mismatch?** Compare the target’s `ss -tlnp` with the client’s requested IP family, address and port. Test that specific endpoint from the client with `nc -zv -w 3 app-server 80`. If a listener matches but TCP fails, check policy and packet direction.
+4. **Connected?** Verify TLS if used, then check HTTP host, path, status and body. A proxy has its own upstream connection. Correlate logs on the right side of that boundary.
+5. **Still uncertain?** Use a bounded capture on your own lab traffic. State what you saw, what it rules out and one change that would test the remaining hypothesis.
 
 ## Hands-On Exercise
+
+Use two terminals in the repository root. Terminal A enters the client. Terminal B stays on the host for `docker compose exec`. The Compose service is `app-server`, not `app`. Its minimal nginx image includes BusyBox `netstat` rather than `ss`. No port is published to your laptop.
+
+Before revealing the listener, predict how an unreachable machine, a refused TCP connection and a valid HTTP error differ. If you skip the lab, try this case: `http://app-server/` is refused, the server listens at `0.0.0.0:8080`, and `http://app-server:8080/` returns `200`. The omitted port meant 80. Changing only the URL’s port tests the mismatch without redeploying or changing a firewall.
 
 <ExerciseCard
   title="Diagnose a Broken Three-Service Application"
@@ -314,48 +240,53 @@ When a service is unreachable, run these steps in order:
     },
     {
       step: 3,
-      description: "Step 1 of the checklist: test basic connectivity. Can the client reach the app server?",
-      command: "ping -c 3 app-server"
+      description: "In A, check the candidate address and compare it with the ICMP target. Keep curl traffic on the Compose network.",
+      command: "export NO_PROXY='*' no_proxy='*'; getent ahostsv4 app-server; ping -c 3 -W 2 app-server"
     },
     {
       step: 4,
-      description: "Step 4 of the checklist: try a curl request to see what response (if any) comes back.",
-      command: "curl -v --connect-timeout 5 http://app-server/"
+      description: "In A reproduce the failing URL. Record the port on the Trying line and whether curl receives a status.",
+      command: "curl -v --connect-timeout 3 --max-time 5 http://app-server/"
     },
     {
       step: 5,
-      description: "If curl fails, determine why. Try different approaches to narrow down the layer.",
-      command: "nc -zv -w 3 app-server 80 && echo 'PORT OPEN' || echo 'PORT CLOSED OR BLOCKED'"
+      description: "In A test the same endpoint without HTTP. Distinguish refusal from timeout using the exact message.",
+      command: "nc -zv -w 3 app-server 80"
     },
     {
       step: 6,
-      description: "Use ss on the app-server to see what ports it is actually listening on. Run this from inside the app-server container.",
-      command: "docker compose -f docker/networking/07-troubleshooting/compose.yml exec app-server ss -tlnp"
+      description: "In B inspect listening TCP ports on the server. Compare the Local Address port with the failed request.",
+      command: "docker compose -f docker/networking/07-troubleshooting/compose.yml exec app-server netstat -lnt"
     },
     {
       step: 7,
-      description: "Capture live traffic to see what is actually on the wire. Run from the client container while making requests.",
-      command: "tcpdump -i eth0 host app-server -A -c 10 -n"
+      description: "In A start a filtered capture of the failed endpoint. Repeat the request automatically after a short startup delay. A refusal should produce SYN and reset.",
+      command: "timeout 8 tcpdump -p -nn -i eth0 -c 2 'tcp port 80 and host app-server' & capture=$!; sleep 1; curl -v --max-time 3 http://app-server/; wait \"$capture\""
     },
     {
       step: 8,
-      description: "Once you have identified the fault, write your diagnosis to /tmp/diagnosis.txt.",
-      command: "echo 'The fault is: [your diagnosis here]' > /tmp/diagnosis.txt && cat /tmp/diagnosis.txt"
+      description: "In A change only the destination port to the one found on the server. Compare the returned status and body.",
+      command: "curl -v --max-time 5 http://app-server:8080/"
     },
     {
       step: 9,
-      description: "Run the verification script. It checks that you used the diagnostic tools and wrote a diagnosis.",
+      description: "In A enter your diagnosis when prompted. Include both ports, the error and the successful comparison.",
+      command: "read -r -p 'Diagnosis: ' diagnosis; printf '%s\\n' \"$diagnosis\" > /tmp/diagnosis.txt && cat /tmp/diagnosis.txt"
+    },
+    {
+      step: 10,
+      description: "In A check both endpoint behaviors and file presence. The script cannot evaluate your reasoning.",
       command: "bash /verify/07-troubleshooting.sh"
     }
   ]}
 >
   <ScenarioQuestion
     question="ping -c 3 app-server succeeds with 0% packet loss, but nc -zv -w 3 app-server 80 times out. Your colleague says the service must be down. Walk through why ping success does not rule out a firewall problem, and which tool you would run next to determine whether the issue is at the transport layer or the firewall layer."
-    answer="Ping uses ICMP, not TCP — it tests only Layer 3 (IP routing) connectivity. A firewall can be configured to allow ICMP while blocking TCP port 80, which is exactly the scenario here: the network path is intact (ping works) but TCP connections to port 80 are being dropped before reaching the application. Your colleague is wrong — a responsive ping only rules out routing and Layer 3 failures. The next tool to run is ss -tlnp on the app-server to check whether anything is actually listening on port 80. If ss shows the service is listening on 0.0.0.0:80, the block is between you and the server — most likely a firewall rule. You would then check iptables -L INPUT -n on the app-server to see if a DROP rule is blocking incoming traffic on port 80. If ss shows nothing listening on port 80, the problem is the service itself rather than a firewall."
+    answer="ICMP and TCP may follow different policies. The timeout alone cannot separate loss, policy or a missing return route. Compare the listener and address with a limited TCP capture. A refusal instead would mean an active rejection."
   />
   <ScenarioQuestion
-    question="You run tcpdump -i eth0 host app-server -A -c 10 -n from the client container while making a curl request. tcpdump shows a SYN packet leaving the client but receives no response — no SYN-ACK, no RST, nothing. Then you run tcpdump on the app-server and it shows no packets arriving at all. What does this tell you about where in the network path the packets are being lost?"
-    answer="The combination of tcpdump evidence places the fault between the two containers in the network infrastructure, not in either host's software stack. If the client's tcpdump shows the SYN leaving eth0 but the server's tcpdump shows no packets arriving, the packet is being dropped somewhere in the forwarding path between the two interfaces — most likely in the Docker bridge network or by the Docker host's iptables rules. This is not an application issue (the service may or may not be listening), and it is not a client issue (the packet is clearly being sent). In Docker, this can happen when the Docker network's iptables NAT or filter rules are misconfigured, when containers are on different networks that are not connected, or when the container network itself was not started correctly. The diagnostic conclusion is a network-level infrastructure fault, not a service-level fault, and the fix requires inspecting Docker network configuration rather than application logs."
+    question="A SYN appears in the client capture but not at the intended server. Would restarting the web handler be the first step?"
+    answer="No. Verify the destination, capture filters, interfaces and timing. If these match, investigate the path between observations, including host routing and container firewall rules. There is no evidence the handler saw a request."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -363,17 +294,17 @@ When a service is unreachable, run these steps in order:
       {
         id: "used-tools",
         label: "Diagnostic tools (ping, ss, curl, or tcpdump) were used to investigate the broken lab",
-        hint: "The verify script checks for evidence that you used diagnostic tools. Try: ping app-server, ss -tlnp, curl app-server"
+        hint: "Compare the client curl Trying address with the server netstat listener. Keep the precise error."
       },
       {
         id: "diagnosis-written",
         label: "Diagnosis written to /tmp/diagnosis.txt with a non-empty description",
-        hint: "Run: echo 'The fault is: [what you found]' > /tmp/diagnosis.txt — describe the specific misconfiguration you found"
+        hint: "Read cat /tmp/diagnosis.txt inside the client. Include the expected and observed ports."
       },
       {
         id: "fault-identified",
         label: "You can describe which layer the fault was at and what specific misconfiguration caused it",
-        hint: "Think through: Is it Layer 3 (ping fails)? Layer 4 (port not listening)? Layer 7 (app responds wrong)? Firewall (port blocked)? DNS (name doesn't resolve)?"
+        hint: "Did changing only the port produce an HTTP response? What does that tell you about the original URL?"
       }
     ]}
   />
@@ -394,7 +325,7 @@ When a service is unreachable, run these steps in order:
 />
 
 <Callout type="tip" title="What's Next: Docker Networking">
-Everything you just learned — bridge networks, container DNS, IP routing, port mapping — is exactly what Docker networking builds on. When you run `docker network create mynet`, you're creating a Linux bridge interface. When containers resolve each other by service name, that's the same DNS mechanism you explored here. When Docker publishes a port (`-p 8080:80`), it adds an iptables NAT rule to redirect traffic. Phase 4 (Docker) will feel familiar because these networking fundamentals are the foundation everything else is built on.
+Docker adds another possible mismatch: a **published port** maps a host endpoint to a container endpoint. With `-p 127.0.0.1:9000:8080`, a host client uses `127.0.0.1:9000` while a Compose peer uses `app-server:8080`. The service still needs to listen on the container network interface. Publishing does not reconfigure nginx. Forwarding details vary across Linux and Docker Desktop.
 </Callout>
 
 ## Quick Reference
@@ -402,21 +333,22 @@ Everything you just learned — bridge networks, container DNS, IP routing, port
 <QuickReference
   sections={[
     {
-      title: "Troubleshooting Checklist (Bottom-Up)",
+      title: "Choose a test by the missing evidence",
       items: [
-        { command: "1. ping <host>", description: "Layer 3: can I reach the host? Confirms IP routing works.", example: "ping -c 3 app-server" },
-        { command: "2. traceroute <host>", description: "Layer 3: where does the path break? Which hop stops responding?", example: "traceroute -I app-server" },
-        { command: "3. ss -tlnp | grep <port>", description: "Layer 4: is the service listening on the expected port?", example: "ss -tlnp | grep ':8080 '" },
-        { command: "4. curl -v http://<host>:<port>/", description: "Layer 7: does the application respond correctly?", example: "curl -v --connect-timeout 5 http://app-server/health" },
-        { command: "5. tcpdump -i eth0 port <N> -A -c 10", description: "Packet level: is traffic actually arriving at the server?", example: "tcpdump -i eth0 port 80 -A -c 10 -n" },
+        { command: "curl -v", description: "Find the last completed stage of the actual request. Redact sensitive headers.", example: "curl -v --max-time 5 http://app-server/" },
+        { command: "getent ahostsv4 <host>", description: "Check Linux system address resolution in the failing client", example: "getent ahostsv4 app-server" },
+        { command: "ping -c 3 <host>", description: "Do ICMP replies return? This is not a TCP test.", example: "ping -c 3 app-server" },
+        { command: "traceroute -n <host>", description: "Sample replying hops, not a definitive point of failure", example: "traceroute -n -m 4 app-server" },
+        { command: "ss -tlnp", description: "Check the listener in the target namespace", example: "ss -tlnp 'sport = :8080'" },
+        { command: "tcpdump", description: "Inspect TCP flags only in the disposable client; bound time and packet count", example: "timeout 8 tcpdump -p -nn -i eth0 -c 4 'tcp port 80'" },
       ]
     },
     {
       title: "ping",
       items: [
-        { command: "ping -c <N> <host>", description: "Send N packets then stop", example: "ping -c 5 server.example.com" },
-        { command: "ping -i <sec> <host>", description: "Set interval between packets (default 1s)", example: "ping -i 0.2 server.example.com" },
-        { command: "Destination Host Unreachable", description: "Router can't reach the host — check routing, check host is up" },
+        { command: "ping -c <N> <host>", description: "Send N packets then stop", example: "ping -c 5 app-server" },
+        { command: "ping -i <sec> <host>", description: "Set interval between packets (default 1s)", example: "ping -c 3 -i 1 app-server" },
+        { command: "Destination Host Unreachable", description: "Local host or router reports failure — check routing, check host is up" },
         { command: "Request timeout (no reply)", description: "Firewall DROP, ICMP blocked, or host is down" },
         { command: "High packet loss %", description: "Network congestion, flaky link, or overloaded host" },
       ]
@@ -424,23 +356,21 @@ Everything you just learned — bridge networks, container DNS, IP routing, port
     {
       title: "ss (Socket Statistics)",
       items: [
-        { command: "ss -tlnp", description: "Show all listening TCP sockets with process info", example: "ss -tlnp | grep :80" },
+        { command: "ss -tlnp", description: "Show all listening TCP sockets with process info", example: "ss -tlnp 'sport = :80'" },
         { command: "ss -tlnp | grep <port>", description: "Check if a specific port has a listener", example: "ss -tlnp | grep ':8080 '" },
         { command: "ss -s", description: "Summary statistics: TCP connection counts by state" },
         { command: "ss -tnp state established", description: "Show all established TCP connections" },
-        { command: "0.0.0.0:<port>", description: "Service listening on all interfaces (externally reachable)" },
+        { command: "0.0.0.0:<port>", description: "Service listening on all local IPv4 interfaces; policy still applies" },
         { command: "127.0.0.1:<port>", description: "Service listening on loopback only (not externally reachable — intentional for DBs)" },
       ]
     },
     {
       title: "tcpdump (always use filters)",
       items: [
-        { command: "tcpdump -i <iface> port <N> -A -c 10", description: "Capture packets on a port, show ASCII payload, stop after 10", example: "tcpdump -i eth0 port 80 -A -c 10" },
-        { command: "tcpdump -i <iface> host <name> -n", description: "Capture all traffic to/from a host", example: "tcpdump -i eth0 host webserver -n" },
-        { command: "tcpdump -i <iface> port <N> -w <file>", description: "Save capture to pcap file for Wireshark analysis", example: "tcpdump -i eth0 port 80 -w /tmp/debug.pcap" },
-        { command: "Flags [S]", description: "SYN — connection attempt. If no reply: firewall DROP or host unreachable." },
-        { command: "Flags [R]", description: "RST — connection reset. The port is closed (nothing listening)." },
-        { command: "Flags [S.]", description: "SYN-ACK — server accepted the connection. Handshake succeeded." },
+        { command: "timeout 8 tcpdump -p -nn -i eth0 -c 4 'tcp port 80'", description: "Bound a local lab capture to a single service" },
+        { command: "Flags [S]", description: "SYN — connection attempt. Check replies before inferring success." },
+        { command: "Flags [R]", description: "RST — active reset, often no listener or an explicit rejection." },
+        { command: "Flags [S.]", description: "SYN-ACK — look for the final ACK to complete the handshake." },
       ]
     },
     {
@@ -449,9 +379,9 @@ Everything you just learned — bridge networks, container DNS, IP routing, port
         { command: "curl -v <url>", description: "Full verbose: headers, TLS, timing — see exactly what happened", example: "curl -v http://app-server/" },
         { command: "curl -s -o /dev/null -w '%{http_code}'", description: "Just the HTTP status code", example: "curl -s -o /dev/null -w '%{http_code}' http://app-server/" },
         { command: "curl --connect-timeout <sec>", description: "Fail fast if host not reachable — don't wait the full TCP timeout", example: "curl --connect-timeout 5 http://app-server/" },
-        { command: "Connection refused", description: "Nothing listening on that port — check ss on the server" },
-        { command: "Could not resolve host", description: "DNS failure — check dig, check /etc/resolv.conf" },
-        { command: "Connection timed out", description: "Firewall DROP — packets arrive but get silently dropped" },
+        { command: "Connection refused", description: "Active rejection — check ss on the server" },
+        { command: "Could not resolve host", description: "Check the system resolver, hosts sources and DNS" },
+        { command: "Connection timed out", description: "Check routing, filtering, listener and reply path" },
       ]
     }
   ]}
@@ -460,17 +390,17 @@ Everything you just learned — bridge networks, container DNS, IP routing, port
 export const quiz = [
   {
     id: 'netdbg-q1',
-    question: 'ping app-server succeeds with 0% packet loss, but curl -v --connect-timeout 5 http://app-server/ times out. What layer does this narrow the problem to, and what tool should you use next?',
-    options: ['Layer 3 (routing) — run traceroute to find the broken hop', 'Layer 4 or firewall — run ss -tlnp on app-server to check if anything is listening on port 80', 'Layer 7 (application) — check the app server logs with journalctl', 'Layer 2 (link) — run ip link show to check the interface state'],
+    question: 'A Linux client gets ping replies from the intended IPv4 address, but a direct TCP connection to HTTP port 80 times out before curl reports Connected. Which test checks the server listener?',
+    options: ['Layer 3 (routing) — run traceroute to find the broken hop', 'Layer 4 (TCP) — run ss -tlnp on app-server to check if anything is listening on port 80', 'Layer 7 (application) — check the app server logs with journalctl', 'Layer 2 (link) — run ip link show to check the interface state'],
     correctIndex: 1,
-    explanation: 'Successful ping rules out Layer 3 routing problems — the host is reachable. curl timeout on port 80 means either the service is not listening or a firewall is blocking TCP port 80 while allowing ICMP. The next step is ss -tlnp on app-server to check whether a process is actually bound to port 80. If ss shows nothing listening, the service is down; if it shows a listener, the problem is a firewall blocking the port.',
+    explanation: 'Ping confirms only an ICMP round trip. On the target ss checks the listener. If that matches, examine TCP filtering and the forward and return paths.',
   },
   {
     id: 'netdbg-q2',
-    question: 'tcpdump on the client shows SYN packets leaving eth0, but tcpdump on the server shows no packets arriving. What does this tell you about where the fault is?',
-    options: ['The application on the server crashed after receiving the SYN', 'The fault is between the two containers in the network infrastructure (routing, Docker network, or iptables on the host)', 'The client is sending SYN to the wrong port', 'The server interface is up but the service is bound to 127.0.0.1'],
+    question: 'Synchronized, correctly filtered captures show a TCP SYN to the intended IP leaving the client interface but not reaching the server interface. Where should you investigate first?',
+    options: ['The application on the server crashed after receiving the SYN', 'The path between capture points, including routing and filtering', 'The client is sending SYN to the wrong port', 'The server interface is up but the service is bound to 127.0.0.1'],
     correctIndex: 1,
-    explanation: 'If the client tcpdump confirms the SYN leaves eth0 but the server tcpdump sees nothing, the packet is being dropped in the network path between them — not at either endpoint. This indicates a network infrastructure problem: misconfigured Docker network, host-level iptables FORWARD rules, or containers on separate networks that are not connected. Application and service configuration are ruled out since the packet never arrives.',
+    explanation: 'Look between the observation points before blaming the handler. Confirm interface selection, address translation and timing when comparing real captures.',
   },
   {
     id: 'netdbg-q3',
@@ -482,36 +412,36 @@ export const quiz = [
   {
     id: 'netdbg-q4',
     question: 'traceroute shows * * * at hop 3 but the final destination (hop 5) responds normally. What should you conclude?',
-    options: ['There is a routing problem at hop 3 that needs to be fixed', 'The intermediate router at hop 3 dropped the connection', 'The * * * at hop 3 is normal — that router filters ICMP Time Exceeded but still forwards packets', 'The connection has high packet loss between hops 3 and 5'],
+    options: ['There is a routing problem at hop 3 that needs to be fixed', 'The intermediate router at hop 3 dropped the connection', 'Missing replies at hop 3 do not establish a forwarding failure', 'The connection has high packet loss between hops 3 and 5'],
     correctIndex: 2,
-    explanation: 'Many routers deprioritize or filter ICMP Time Exceeded responses while still forwarding regular traffic normally. If the final destination is reachable (shows a response with RTT), the path is working. Intermediate * * * hops are irrelevant when the final hop responds. Only when traceroute stops at a specific hop and cannot reach the destination should you investigate that router as the fault point.',
+    explanation: 'A star means a probe received no timely reply. The later destination response demonstrates that at least some probes arrived.',
   },
   {
     id: 'netdbg-q5',
     question: 'ss -tlnp shows your web server listening on 127.0.0.1:80. External users report they cannot connect. What is the problem and what is the fix?',
-    options: ['The firewall is blocking port 80 — add an iptables rule to allow it', 'The service is bound to loopback only and cannot accept external connections — it must be reconfigured to listen on 0.0.0.0:80', 'Port 80 is a privileged port and requires the server to run as root', 'The service is using the wrong protocol — it should be on port 443 instead'],
+    options: ['The firewall is blocking port 80 — add an iptables rule to allow it', 'The service is bound to loopback only and cannot accept external connections — bind to the intended network address and restrict access', 'Port 80 is a privileged port and requires the server to run as root', 'The service is using the wrong protocol — it should be on port 443 instead'],
     correctIndex: 1,
-    explanation: 'Listening on 127.0.0.1 binds the service to the loopback interface only. Connections from outside the machine — including from other containers on the same Docker network — cannot reach the loopback address. The service must be configured to listen on 0.0.0.0 (all interfaces) or the specific external IP to accept remote connections.',
+    explanation: 'The listener matches only loopback. For direct external access bind the appropriate interface and check access policy; 0.0.0.0 binds all IPv4 interfaces.',
   },
   {
     id: 'netdbg-q6',
     question: 'When running tcpdump on a busy production server, why should you always specify a port or host filter?',
-    options: ['Unfiltered tcpdump causes the kernel to drop packets it cannot process', 'Without a filter, tcpdump floods your terminal at hundreds of lines per second making output unreadable and unhelpful', 'Unfiltered tcpdump modifies packet headers and can break active connections', 'Filters are required by tcpdump syntax and it will fail without one'],
+    options: ['Unfiltered tcpdump causes the kernel to drop packets it cannot process', 'A filter reduces unrelated traffic and limits exposure of other sessions', 'Unfiltered tcpdump modifies packet headers and can break active connections', 'Filters are required by tcpdump syntax and it will fail without one'],
     correctIndex: 1,
-    explanation: 'On a busy production server handling many connections per second, unfiltered tcpdump generates so much output so fast that you cannot identify the relevant packets. Always narrow the capture with at least a port filter (port 80) or host filter (host myserver). The -c N flag also helps by automatically stopping after N packets so you get a manageable snapshot.',
+    explanation: 'Narrow filters improve readability and reduce incidental exposure. Use authorized environments, a time limit and a packet count.',
   },
   {
     id: 'netdbg-q7',
     question: 'curl returns "Could not resolve host api.example.com". What is the most likely layer and next diagnostic step?',
-    options: ['Layer 4 (transport) — check ss -tlnp to see if the service is listening', 'Layer 3 (network) — run ping api.example.com to test routing', 'DNS layer — run dig api.example.com or check /etc/resolv.conf to diagnose name resolution', 'Layer 7 (application) — the server is returning an error that curl interprets as a hostname failure'],
+    options: ['Layer 4 (transport) — check ss -tlnp to see if the service is listening', 'Layer 3 (network) — run ping api.example.com to test routing', 'Name resolution — check the spelling and system resolver in the failing client, then compare DNS', 'Layer 7 (application) — the server is returning an error that curl interprets as a hostname failure'],
     correctIndex: 2,
-    explanation: '"Could not resolve host" is a DNS failure — the OS resolver could not translate the hostname to an IP address. The TCP connection was never attempted. The next step is dig api.example.com to check whether the DNS lookup works and what record is returned, and checking /etc/resolv.conf to confirm the configured DNS server is reachable.',
+    explanation: 'The client could not obtain a usable address. Check local mappings, resolver policy and DNS. A direct dig result need not match application resolution.',
   },
   {
     id: 'netdbg-q8',
     question: 'tcpdump shows a pattern of SYN followed by RST for connections to port 5432. What does the RST flag indicate?',
-    options: ['The three-way handshake completed successfully and the connection was gracefully closed', 'The port is closed — nothing is listening on it and the kernel immediately rejected the connection attempt', 'A firewall rule is dropping the packets silently', 'The server received the SYN but took too long to respond'],
+    options: ['The three-way handshake completed successfully and the connection was gracefully closed', 'The attempt was actively rejected, often because no process was listening', 'A firewall rule is dropping the packets silently', 'The server received the SYN but took too long to respond'],
     correctIndex: 1,
-    explanation: 'A TCP RST (reset) is the kernel response when a SYN arrives on a port with no listener. The kernel immediately sends RST to tell the client there is nothing there. This is different from a firewall DROP, which shows repeated SYN with no response at all (timeout). An RST points to a missing service, not a firewall issue.',
+    explanation: 'A reset in response to a SYN indicates rejection. A kernel with no listener or a rejecting firewall can produce it. Silent loss looks different.',
   },
 ]

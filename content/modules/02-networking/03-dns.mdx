@@ -13,74 +13,46 @@ tags: ["dns", "dig", "nslookup", "records", "resolution", "caching", "nameserver
 
 ## Overview
 
-Your application can't connect to the database at `db.internal.company.com` — is the server down, or is DNS failing to resolve the hostname? Understanding DNS tells you where the name lookup is breaking. Before any TCP connection can be established to a hostname, the OS must resolve that name to an IP address. If DNS is broken, nothing that uses hostnames works — even if the target server is perfectly healthy.
-
-This lesson explains how domain names map to IP addresses: the resolution chain from your machine to authoritative nameservers, the record types that carry different kinds of information, how caching layers affect propagation, and how to debug the entire process with `dig`.
+Python reports a name lookup failure for `db.internal`. Did the database reject the connection? No TCP attempt to that database is needed to produce this error. A fresh direct connection needs an address first. A **resolver** is the code or service that finds an answer for a name.
 
 ## How It Works
 
 ### What DNS Does
 
-**DNS (Domain Name System)** is a distributed, hierarchical database that maps human-readable names (`example.com`) to machine-readable IP addresses (`93.184.216.34`). Every network request that uses a hostname starts with a DNS lookup — unless the destination is already an IP address.
+The **Domain Name System** stores named records across many servers. One name can have several addresses. But a program can get an address **without querying DNS**. A reused connection may not even need another lookup.
 
-Without DNS, you would need to memorize IP addresses for every service you connect to, and every address change would break every client. DNS decouples names from addresses, allowing IPs to change without updating clients.
+Consider Python’s `socket.getaddrinfo("api.test", 443)`. This library call asks the system for candidate endpoints. Suppose a Linux machine using glibc has these two lines, in different files:
+
+- `/etc/nsswitch.conf`: `hosts: files dns` specifies which sources to try and in what order.
+- `/etc/hosts`: `127.0.0.1 api.test` supplies a local mapping. This is configuration, not a DNS cache.
+
+Predict where an IPv4 connection goes. Under this policy a successful `files` lookup ends the search: the program connects to **itself**, port 443. On a miss, the `dns` source normally uses server settings in `/etc/resolv.conf`, possibly pointing at a local forwarding service. No need to edit any file.
+
+This order is not universal. Linux can use other sources or orders. On macOS the system resolver can select different servers per network or domain (`scutil --dns`); `.local` commonly uses multicast DNS on the local link. Windows has a DNS Client service, cache and its own hosts file. Browsers may cache answers or use encrypted DNS independently.
+
+On Linux compare `getent ahostsv4 api.test` (system lookup) with a DNS tool such as `dig` (DNS question, not the hosts file). A different answer is evidence of a different lookup path, not necessarily a broken server.
 
 <InlineCheck id="dns-q8" />
 
 ### The Resolution Chain
 
-DNS resolution is not a single lookup — it is a chain of queries that traverses the DNS hierarchy from root to authoritative nameserver:
+A **zone** is a part of the naming tree administered together. Its **authoritative** servers publish its records. A **recursive resolver** finds an answer for you and can cache it. Assume an empty cache, no intermediate forwarder and a fictional address for `app.example.com`. Watch who actually asks the next question.
 
-```
-DNS Resolution for "app.example.com"
+<Walkthrough title="Who knows the address?" steps={[
+  {label: 'Client', value: 'app.example.com. A?', detail: 'The client asks its configured resolver for an IPv4 address (type A). The final dot marks a complete name.'},
+  {label: 'Root', value: 'Ask the .com servers', detail: 'The recursive resolver contacts a root server. This referral identifies servers for the top-level domain, or TLD. It is not an app address.'},
+  {label: 'Top-level domain', value: 'Ask the example.com servers', detail: 'The resolver follows the referral. The .com server delegates example.com by listing its nameservers in NS records.'},
+  {label: 'Authority', value: 'A 192.0.2.10, TTL 300', detail: 'A server for example.com gives the address and a cache lifetime in seconds.'},
+  {label: 'Return', value: '192.0.2.10', detail: 'The recursive resolver returns the result to the client. The application can try this IP with its chosen port. No web request has happened yet.'}
+]} />
 
-  Your machine                             Internet DNS hierarchy
-  ┌──────────┐  1. Is "app.example.com"    ┌────────────────────┐
-  │          │     in browser cache?       │                    │
-  │ Browser  │     No → ask OS resolver    │   Root Nameserver  │
-  │          │                             │   (13 clusters,    │
-  └────┬─────┘                             │    worldwide)      │
-       │  2. Is it in OS cache?            │                    │
-       ▼     No → ask recursive resolver   └──────────┬─────────┘
-  ┌──────────┐                                        │
-  │    OS    │                                        │ 3. Knows who runs .com
-  │ Resolver │                                        │    → points to TLD
-  │(/etc/    │                                        ▼
-  │resolv.   │  ◄─────────────────── ┌────────────────────┐
-  │conf)     │                       │   .com TLD Server  │
-  └────┬─────┘                       │   (Verisign)       │
-       │                             └──────────┬─────────┘
-       ▼                                        │
-  ┌────────────────┐                            │ 4. Knows example.com's NS
-  │   Recursive    │ ◄──────────────────────────┘    → points to authoritative
-  │   Resolver     │                             ┌────────────────────┐
-  │ (your ISP,     │ ─────────────────────────► │  example.com NS    │
-  │  8.8.8.8, etc) │                             │  (authoritative)   │
-  └────────────────┘ ◄──────────────────────────│  Has A record for  │
-       │               5. Returns answer         │  app.example.com   │
-       │               "app.example.com =        └────────────────────┘
-       ▼               93.184.216.34, TTL 300s"
-  ┌──────────┐
-  │    OS    │  Caches answer for TTL seconds
-  │ Resolver │  Returns IP to your application
-  └──────────┘
-```
-
-**Step-by-step:**
-1. **Browser cache:** Chrome, Firefox maintain their own DNS cache. `chrome://net-internals/#dns` to inspect it.
-2. **OS resolver cache:** The OS checks its local DNS cache (`/etc/hosts` first, then cached responses from previous queries).
-3. **Recursive resolver:** Your configured DNS server (from `/etc/resolv.conf`). This server does the actual recursive lookup on your behalf — it queries the root, TLD, and authoritative nameservers.
-4. **Root nameserver:** 13 logical nameserver clusters (operated by different organizations) that know where each TLD's servers live. They don't know `app.example.com` — they just know who's authoritative for `.com`.
-5. **TLD nameserver:** Knows which nameservers are authoritative for each second-level domain (`example.com`). Returns NS records pointing to `example.com`'s nameservers.
-6. **Authoritative nameserver:** The server that actually holds the DNS records for `example.com`. It answers definitively: "app.example.com is at 93.184.216.34, and you can cache that for 300 seconds."
-
-The answer travels back through the recursive resolver to your OS, which caches it for the TTL duration. Your application never sees this chain — it just gets the IP address back from the OS `getaddrinfo()` syscall.
+If only the delegation is cached, the resolver can skip straight to an authoritative server. If the address is still fresh, it can answer without contacting any of those servers. An ordinary application usually sees neither the referrals nor the record lifetime.
 
 <InlineCheck id="dns-q2" />
 
 ### DNS Record Types
 
-DNS zones contain different record types for different purposes:
+These example records show different kinds of answers. An A record alone says nothing about which TCP ports are listening.
 
 | Type  | Purpose                          | Example Value                        |
 |-------|----------------------------------|--------------------------------------|
@@ -91,34 +63,28 @@ DNS zones contain different record types for different purposes:
 | NS    | Nameserver for a zone            | `example.com → ns1.registrar.com`  |
 | PTR   | Reverse DNS (IP → name)          | `34.216.184.93.in-addr.arpa → app.example.com` |
 | TXT   | Arbitrary text data              | SPF records, domain verification, DKIM keys |
-| SOA   | Start of authority for a zone    | Defines serial number, TTL, responsible email |
+| SOA   | Start of authority for a zone    | Serial, timers, contact and negative caching information |
 
-**Important CNAME behavior:** A CNAME points to another name (not an IP). The resolver must then look up that name too. `www.example.com → app.example.com → 93.184.216.34` requires two lookups. You **cannot** put a CNAME on a zone apex (the root domain `example.com` itself) because it conflicts with required SOA and NS records — this is why CDNs offer "ALIAS" or "ANAME" records as a workaround.
+**Important CNAME behavior:** A CNAME points to another name (not an IP). The resolver must then look up that name too. `www.example.com → app.example.com → 93.184.216.34` involves two records, which may arrive in one response. You **cannot** put a CNAME on a zone apex (the root domain `example.com` itself) because it conflicts with required SOA and NS records — this is why CDNs offer "ALIAS" or "ANAME" records as a workaround.
 
 **MX records** have a priority number. Lower numbers mean higher priority. If `mail.example.com` is down, mail is retried at the next-highest priority MX.
 
-**PTR records** (reverse DNS) live in the special `in-addr.arpa` zone. The IP address is written backwards: `93.184.216.34` becomes `34.216.184.93.in-addr.arpa`. PTR records are used by mail servers to verify that a sending IP maps back to the expected hostname.
+For IPv4, **PTR records** (reverse DNS) live in the special `in-addr.arpa` zone. The IP address is written backwards: `93.184.216.34` becomes `34.216.184.93.in-addr.arpa`. PTR records are used by mail servers to verify that a sending IP maps back to the expected hostname.
 
 <InlineCheck id="dns-q4" />
 
 ### DNS Caching
 
-Every response includes a **TTL (Time to Live)** in seconds. Resolvers cache the answer for that duration before querying again.
+A record’s **time to live** (TTL) normally limits how long a cached answer remains fresh. This is measured in seconds, unlike the IPv4 hop counter. Suppose a resolver saves `192.0.2.10` at noon for 300 seconds. At 12:02 the authority changes the address. What would a second client see at 12:04?
 
-```
-DNS Caching Layers
+<Walkthrough title="Two valid observations during a cutover" steps={[
+  {label: '12:00', value: '.10 — 300 s left', detail: 'The resolver gets the record. Its normal expiry time is 12:05.'},
+  {label: '12:02', value: 'Authority: .20', detail: 'The edit changes future authoritative replies. It sends no invalidation to existing caches.'},
+  {label: '12:04', value: 'Resolver: .10 — 60 s left', detail: 'The second client can receive the old address with the remaining lifetime, not another five minutes.'},
+  {label: '12:05 or later', value: 'Fresh lookup: .20', detail: 'Once the entry expires, the next lookup needs a fresh answer under ordinary caching rules.'}
+]} />
 
-┌─────────────────────┐
-│   Browser cache     │  ~60s typical, varies by browser
-├─────────────────────┤
-│   OS resolver cache │  Respects TTL from authoritative response
-│   (nscd, systemd-   │  On macOS: managed by mDNSResponder
-│    resolved)        │  On Linux: systemd-resolved or dnsmasq
-├─────────────────────┤
-│ Recursive resolver  │  ISP or 8.8.8.8 — caches for full TTL
-│ cache               │  Shared across all users of that resolver
-└─────────────────────┘
-```
+This explains why a direct DNS query and a client can disagree. Some systems evict entries early, cache negative answers (such as a missing name), or temporarily serve stale data during an outage. An existing connection does not move when a TTL expires.
 
 **TTL strategy:**
 
@@ -127,60 +93,67 @@ DNS Caching Layers
 | **Low (60-300s)** | Before migrations — clients pick up new IP quickly | More DNS queries, more load on authoritative servers |
 | **High (3600-86400s)** | Stable records — reduces query volume, improves response time | Changes take hours to propagate |
 
-**DNS propagation** is not instant because each resolver caches based on the old TTL. When you change a DNS record, resolvers that already have the old record cached won't re-query until that cache expires. A record with TTL=86400 can take up to 24 hours to "propagate" everywhere. This is why you lower the TTL *before* a migration, not during.
+For a planned change, lower an 86,400-second TTL to 300 **at least a full day before** switching addresses. Wait out the old lifetime, switch, keep the old service available during overlap and monitor both. Raise the TTL after the transition. This controls normal DNS caching, not every client’s behavior.
 
-<Callout type="warning" title="DNS Propagation Is Not Instant">
-When you change a DNS record, some resolvers may cache the old record for up to the previous TTL duration. If your A record had a TTL of 86400 seconds (24 hours), the change can take a full day to reach all resolvers. Best practice: lower the TTL to 300 seconds **several hours before** you make the change, wait for the old TTL to expire, make the change, then raise the TTL back after the migration is complete.
-</Callout>
+<InlineCheck id="dns-q3" />
 
 <Callout type="tip" title="Container DNS: Docker's Embedded Resolver">
-In Docker, every container on a bridge network has a built-in DNS resolver at `127.0.0.11`. When a container does a DNS lookup for another container's service name (e.g., `db` or `api`), Docker's embedded resolver intercepts the query and returns the target container's IP address on the shared network.
-
-This is the same DNS mechanism you are learning here — just running inside Docker's network stack. When you reach Phase 4, you will run `dig db @127.0.0.11` from inside a container and see exactly this resolver responding. The mental model is identical to production DNS.
+On a **user-defined** Docker bridge, including the usual Compose network, Docker provides embedded DNS at `127.0.0.11`. A client sharing a network with the service `db` can ask for `db` there. This is a private name in that network; the laptop’s DNS service need not know it. Docker’s built-in default bridge does not provide the same automatic service-name lookup.
 </Callout>
 
 <Callout type="deep-dive" title="DNSSEC: Authenticating DNS Responses">
 Standard DNS has no authentication — a resolver cannot verify that a response actually came from the legitimate authoritative nameserver. This enables **DNS spoofing (cache poisoning)**: an attacker tricks a resolver into caching a false IP for a domain, redirecting all users to an attacker-controlled server.
 
-**DNSSEC (DNS Security Extensions)** adds cryptographic signatures to DNS records. The authoritative server signs its records with a private key. Resolvers validate the signature using the public key, which is anchored at the root zone. A validating resolver rejects any response it cannot verify.
+**DNSSEC (DNS Security Extensions)** lets a validating resolver follow a chain of trust from a configured key, usually the root’s, to signatures over records. Invalid data for a securely delegated zone fails validation. An unsigned zone can still resolve without that assurance.
 
 DNSSEC is not universally deployed — many domains do not sign their zones, and many resolvers do not validate signatures. It also does not encrypt DNS traffic (that is what DNS over HTTPS/DNS over TLS does). DNSSEC is beyond the scope of these exercises but understanding the threat model (unauthenticated DNS responses) explains why it exists.
 </Callout>
 
-<InlineCheck id="dns-q3" />
+### Choose the right observation
+
+`dig @server name` asks a particular DNS server. `+short` hides details, including the TTL and error status. `+noall +answer` keeps the record and TTL. `dig +trace` instead follows referrals itself starting at the public root; adding `@server` selects only where to ask initially for the root servers. It does **not** trace your application’s resolver or discover a private Compose zone.
+
+<InlineCheck id="dns-q5" />
 
 ## Hands-On Exercise
 
+Use Docker Compose from the repository root. Stop any previous lab using `10.0.0.0/24` first. Start CoreDNS and open a disposable client. Keep the same shell through verification. Starting a container doesn't prove that DNS is ready: the first successful `dig` answer is that evidence. Query only the lab’s `learn.local` data directly, not public DNS or your Mac’s `.local` resolver.
+
+If you’re reading on a phone, interpret `app.learn.local. 30 IN A 10.0.0.10`: the name may be cached for 30 seconds, `IN` means Internet class and `A` gives an IPv4 address. This does **not** imply an app actually runs there.
+
 <ExerciseCard
-  title="Trace DNS Resolution with dig"
+  title="Inspect local DNS records with dig"
   difficulty="Foundation"
-  scenario="You are migrating a service to a new server and need to verify that DNS records are correct before switching traffic. You need to query DNS directly — bypassing any caches — and trace the full resolution path from root nameservers to the authoritative response. This is standard procedure before any DNS cutover."
-  objective="By the end of this exercise, you will be able to use dig to query DNS records, trace the full resolution chain with dig +trace, perform reverse DNS lookups, and run a local CoreDNS lab that demonstrates how container DNS resolution works."
+  scenario="Before pointing a client at a service, compare the intended name and address in both directions."
+  objective="Read an A record, identify its TTL, check its reverse PTR and save a direct DNS response."
   annotated={true}
   steps={[
     {
       step: 1,
-      description: "Start the DNS lab. This brings up a CoreDNS server pre-configured with lab records and an Ubuntu client container with dig installed.",
-      command: "docker compose -f docker/networking/03-dns/compose.yml up -d",
+      description: "On the host, start just the local DNS service.",
+      command: "docker compose -f docker/networking/03-dns/compose.yml up -d dns",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI for managing containers and multi-container applications." },
         { token: "compose", description: "Invokes the Docker Compose subcommand for managing multi-container applications defined in a Compose file." },
         { token: "-f", description: "Specifies a non-default Compose file path instead of looking for docker-compose.yml in the current directory." },
         { token: "docker/networking/03-dns/compose.yml", description: "Points to the DNS lab Compose file that defines the CoreDNS server and client containers." },
-        { token: "up", description: "Creates and starts all services defined in the Compose file." },
-        { token: "-d", description: "Runs the containers in detached mode, returning the shell prompt after containers start." }
+        { token: "up", description: "Creates and starts the requested service." },
+        { token: "-d", description: "Runs the containers in detached mode, returning the shell prompt after containers start." },
+        { token: "dns", description: "Select only the DNS server." }
       ]
     },
     {
       step: 2,
-      description: "Open a shell in the client container.",
-      command: "docker compose -f docker/networking/03-dns/compose.yml exec client bash",
+      description: "On the host, start a disposable client. Run the remaining dig commands inside this shell.",
+      command: "docker compose -f docker/networking/03-dns/compose.yml run --rm --no-deps client bash",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to interact with running containers." },
         { token: "compose", description: "Invokes the Docker Compose subcommand to target services defined in the Compose file." },
         { token: "-f", description: "Specifies the Compose file path to identify which project's services to target." },
-        { token: "docker/networking/03-dns/compose.yml", description: "Points to the DNS lab Compose file so the exec command targets the right project." },
-        { token: "exec", description: "Runs a command inside an already-running container." },
+        { token: "docker/networking/03-dns/compose.yml", description: "Points to the DNS lab Compose file so the run command targets the right project." },
+        { token: "run", description: "Create a one-off client container." },
+        { token: "--rm", description: "Delete the client on exit." },
+        { token: "--no-deps", description: "The server is already started. Skip dependency startup." },
         { token: "client", description: "Specifies the service name to execute the command in — the client container with dig installed." },
         { token: "bash", description: "Starts an interactive Bash shell inside the client container." }
       ]
@@ -219,69 +192,48 @@ DNSSEC is not universally deployed — many domains do not sign their zones, and
     },
     {
       step: 6,
-      description: "Trace the full resolution chain for a public domain. dig +trace shows every step from root nameservers to the authoritative answer. This is the best way to debug slow or broken DNS.",
-      command: "dig +trace example.com",
+      description: "Read the TTL in column two. Expect 30 on a direct reply.",
+      command: "dig @dns app.learn.local +noall +answer",
       annotations: [
-        { token: "dig", description: "Runs the DNS lookup utility with trace mode to follow the full resolution chain." },
-        { token: "+trace", description: "Iteratively follows the resolution chain from root nameservers to the authoritative server, showing each delegation step." },
-        { token: "example.com", description: "Specifies the domain to trace — the resolution will show root, TLD, and authoritative nameserver responses." }
+        { token: "dig", description: "Query DNS." },
+        { token: "@dns", description: "Select CoreDNS." },
+        { token: "app.learn.local", description: "Ask for the app address." },
+        { token: "+noall", description: "Hide the usual output." },
+        { token: "+answer", description: "Restore just the answer records." }
       ]
     },
     {
       step: 7,
-      description: "Save the trace to the exercise output directory for verification.",
-      command: "mkdir -p /tmp/exercise && dig +trace app.learn.local @dns > /tmp/exercise/dns-trace.txt && cat /tmp/exercise/dns-trace.txt",
+      description: "Save a direct answer with its server and status. This is a record of the query, not a public delegation trace.",
+      command: "dig @dns app.learn.local > /tmp/exercise/dns-trace.txt",
       annotations: [
-        { token: "mkdir", description: "Creates one or more directories." },
-        { token: "-p", description: "Creates parent directories as needed and does not error if the directory already exists." },
-        { token: "/tmp/exercise", description: "Specifies the directory path to create for storing exercise output files." },
-        { token: "&&", description: "Runs the next command only if mkdir succeeds." },
-        { token: "dig", description: "Runs the DNS lookup utility to produce the trace output." },
-        { token: "+trace", description: "Shows the full resolution chain from root to authoritative nameserver." },
-        { token: "app.learn.local", description: "Specifies the lab hostname to trace through the CoreDNS server." },
-        { token: "@dns", description: "Directs the trace query to the lab DNS server." },
-        { token: ">", description: "Redirects the dig output to a file instead of printing it to the terminal." },
-        { token: "/tmp/exercise/dns-trace.txt", description: "Specifies the file path where the DNS trace output is saved for verification." },
-        { token: "&&", description: "Runs cat only after the dig command and file redirect complete successfully." },
-        { token: "cat", description: "Reads the saved file and prints its contents to confirm the trace was written correctly." },
-        { token: "/tmp/exercise/dns-trace.txt", description: "Specifies the file to display, confirming the trace content was saved." }
+        { token: "dig", description: "Request full output." },
+        { token: "@dns", description: "Use the lab server." },
+        { token: "app.learn.local", description: "Select the local name." },
+        { token: ">", description: "Write the response to a file." },
+        { token: "/tmp/exercise/dns-trace.txt", description: "Use the path expected by verification." }
       ]
     },
     {
       step: 8,
-      description: "Query for MX records on a public domain to see mail routing.",
-      command: "dig mx gmail.com",
+      description: "Predict whether another name has the same address before checking. The database entry ends in .11.",
+      command: "dig @dns db.learn.local +short",
       annotations: [
-        { token: "dig", description: "Runs the DNS lookup utility to query for a specific record type." },
-        { token: "mx", description: "Requests MX (mail exchange) records instead of the default A record, showing mail server priorities." },
-        { token: "gmail.com", description: "Specifies the domain to query for mail exchange records." }
-      ]
-    },
-    {
-      step: 9,
-      description: "Check DNS propagation by querying multiple resolvers for the same name. Different resolvers may return different TTL values based on their cache age.",
-      command: "dig +short example.com @8.8.8.8 && dig +short example.com @1.1.1.1",
-      annotations: [
-        { token: "dig", description: "Runs the DNS lookup utility to query the first resolver." },
-        { token: "+short", description: "Suppresses all output except the answer IP address for easy comparison." },
-        { token: "example.com", description: "Specifies the domain to resolve at both resolvers." },
-        { token: "@8.8.8.8", description: "Directs the first query to Google Public DNS to get its cached answer." },
-        { token: "&&", description: "Runs the second dig command only if the first succeeds." },
-        { token: "dig", description: "Runs the DNS lookup utility again to query the second resolver." },
-        { token: "+short", description: "Shows only the answer from the second resolver for side-by-side comparison." },
-        { token: "example.com", description: "Queries the same domain at the second resolver." },
-        { token: "@1.1.1.1", description: "Directs the second query to Cloudflare Public DNS to compare its cached answer and TTL." }
+        { token: "dig", description: "Query DNS." },
+        { token: "@dns", description: "Select the lab server." },
+        { token: "db.learn.local", description: "Look up the database record." },
+        { token: "+short", description: "Print just the answer data." }
       ]
     }
   ]}
 >
   <ScenarioQuestion
     question="You are preparing a DNS migration for api.example.com, which currently has a TTL of 86400 seconds. You need to change the A record to point to a new IP. If you make the change now, how long could it take before all users worldwide resolve the new IP, and what should you have done differently before the migration window?"
-    answer="Because the current TTL is 86400 seconds (24 hours), resolvers that queried the record in the last 24 hours have cached the old IP and will not re-query until that cache expires. In the worst case, a resolver that cached the record just before your change will serve the old IP for a full 24 hours to all its users. The correct preparation is to lower the TTL to 300 seconds several hours before the migration window, then wait for the full previous TTL to expire so all resolvers have flushed the high-TTL cache. Only then should you make the record change — now all resolvers will re-query within 5 minutes and pick up the new IP. After the migration is confirmed stable, raise the TTL back to reduce query load."
+    answer="Under normal caching a fresh copy can last another day. Lower the TTL at least a full old lifetime in advance and wait that lifetime before switching. Allow overlap: long-lived connections can continue using an old endpoint."
   />
   <ScenarioQuestion
-    question="You run dig +trace app.learn.local @dns and the output shows the CoreDNS server responding directly with an ANSWER section. When you run dig +trace example.com (without @dns), the trace starts at root nameservers and goes through multiple delegations. Why does the trace for the lab domain skip the root and TLD steps?"
-    answer="The @dns flag sends the trace query directly to the CoreDNS container, which is the authoritative server for the learn.local zone — there is no delegation chain above it. dig +trace works by iteratively following NS referrals from the root down, but when you specify @dns, dig starts the recursion at that server instead of the root. Since CoreDNS is authoritative for app.learn.local, it answers immediately from its zone file without needing to consult root or TLD nameservers. For example.com without @dns, dig starts at the root servers (which know about .com), follows the delegation to Verisign's TLD servers (which know about example.com), and finally reaches the authoritative nameserver for example.com — this is the full public DNS hierarchy that your system resolver uses for every hostname lookup."
+    question="Why can dig @dns app.learn.local return an address even though public DNS has no delegation for it?"
+    answer="The lab server already holds the mapping. A direct question goes to that server, whereas +trace follows public referrals that do not lead to this private zone."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -298,26 +250,14 @@ DNSSEC is not universally deployed — many domains do not sign their zones, and
       },
       {
         id: "dns-trace",
-        label: "You saved a dig +trace output to /tmp/exercise/dns-trace.txt",
-        hint: "Run: dig +trace app.learn.local @dns > /tmp/exercise/dns-trace.txt — the trace shows the resolution chain. Run bash /verify/03-dns.sh to verify."
+        label: "You saved a direct DNS response to /tmp/exercise/dns-trace.txt",
+        hint: "Read it with cat /tmp/exercise/dns-trace.txt. Check status, server, address and TTL, not just file existence."
       }
     ]}
   />
 </ExerciseCard>
 
-<TerminalBlock
-  title="Launch the DNS lab"
-  lines={[
-    { type: 'comment', content: 'Start the CoreDNS server and client container' },
-    { type: 'command', content: 'docker compose -f docker/networking/03-dns/compose.yml up -d' },
-    { type: 'output', content: '[+] Running 2/2' },
-    { type: 'output', content: ' \u2714 Container dns-lab-dns-1     Started' },
-    { type: 'output', content: ' \u2714 Container dns-lab-client-1  Started' },
-    { type: 'comment', content: 'Open a shell in the client container' },
-    { type: 'command', content: 'docker compose -f docker/networking/03-dns/compose.yml exec client bash' },
-    { type: 'output', content: 'root@a1b2c3d4e5f6:/# ' },
-  ]}
-/>
+Run the verifier inside the client before `exit`. It calls the saved output a trace; it checks that a file exists and has content, not that a public delegation was followed.
 
 <TerminalBlock
   title="Run verification inside the client container"
@@ -340,13 +280,12 @@ DNSSEC is not universally deployed — many domains do not sign their zones, and
     { type: 'command', content: 'exit' },
     { type: 'command', content: 'docker compose -f docker/networking/03-dns/compose.yml down' },
     { type: 'output', content: '[+] Running 3/3' },
-    { type: 'output', content: ' \u2714 Container dns-lab-client-1  Removed' },
     { type: 'output', content: ' \u2714 Container dns-lab-dns-1     Removed' },
     { type: 'output', content: ' \u2714 Network dns-lab_lab-net     Removed' },
   ]}
 />
 
-<InlineCheck id="dns-q5" />
+The next lesson uses a name twice: first to find a network address, then to identify the intended website even when several sites share that address.
 
 ## Quick Reference
 
@@ -357,7 +296,7 @@ DNSSEC is not universally deployed — many domains do not sign their zones, and
       items: [
         { command: "dig <domain>", description: "Full DNS lookup for a domain — shows question, answer, authority, additional sections", example: "dig example.com" },
         { command: "dig +short <domain>", description: "Return just the answer (IP address) — useful in scripts", example: "dig +short example.com" },
-        { command: "dig +trace <domain>", description: "Trace the full resolution chain from root to authoritative — the best DNS debugging tool", example: "dig +trace example.com" },
+        { command: "dig +trace <domain>", description: "Follow public delegation, not the system resolver path", example: "dig +trace example.com" },
         { command: "dig -x <ip>", description: "Reverse DNS lookup — queries the PTR record for an IP address", example: "dig -x 93.184.216.34" },
         { command: "dig @<server> <domain>", description: "Query a specific DNS server (bypass /etc/resolv.conf)", example: "dig @8.8.8.8 example.com" },
         { command: "dig <domain> MX", description: "Query for a specific record type instead of the default A", example: "dig gmail.com MX" },
@@ -379,10 +318,10 @@ DNSSEC is not universally deployed — many domains do not sign their zones, and
     {
       title: "Resolution Chain",
       items: [
-        { command: "Browser cache", description: "First checked — browser maintains its own DNS cache (~60s)" },
-        { command: "OS cache", description: "Checked next — systemd-resolved or nscd on Linux, mDNSResponder on macOS" },
+        { command: "Browser cache", description: "May answer without calling the system resolver" },
+        { command: "System resolver", description: "Source order varies. Linux glibc: inspect hosts: in /etc/nsswitch.conf; files means /etc/hosts." },
         { command: "Recursive resolver", description: "Your configured DNS server — does the actual recursion (ISP, 8.8.8.8, 1.1.1.1)" },
-        { command: "Root nameservers", description: "13 clusters worldwide — know who runs each TLD (.com, .net, .io)" },
+        { command: "Root nameservers", description: "13 logical identities, many physical servers — know who runs each TLD (.com, .net, .io)" },
         { command: "TLD nameserver", description: "Knows which NS servers are authoritative for each second-level domain" },
         { command: "Authoritative NS", description: "The final answer — holds A, CNAME, MX, TXT records for the domain" },
       ]
@@ -409,17 +348,17 @@ export const quiz = [
   },
   {
     id: 'dns-q3',
-    question: 'An A record for api.example.com has a TTL of 86400. You update the record to point to a new IP. How long could some resolvers continue serving the old IP?',
+    question: 'An A record for api.example.com has a TTL of 86400. You update the record to point to a new IP. Under normal TTL caching, how long could some resolvers continue serving the old IP?',
     options: ['Until the authoritative nameserver is updated', 'Up to 86400 seconds (24 hours), until their cached copy expires', 'No more than 300 seconds regardless of TTL', 'Immediately — all resolvers query the authoritative server on every request'],
     correctIndex: 1,
-    explanation: 'Resolvers cache DNS responses for the full TTL duration. A record with TTL 86400 that was cached just before your change will serve the old IP for up to 24 hours. This is why the best practice is to lower the TTL to a small value (300s) several hours before a migration, wait for old caches to expire, then make the change.',
+    explanation: 'An answer cached immediately before the change can remain fresh for a day. Reduce the TTL at least one old lifetime in advance.',
   },
   {
     id: 'dns-q4',
     question: 'What is a CNAME record?',
     options: ['A record that maps a canonical hostname to an IP address', 'A record that creates an alias — pointing one hostname to another hostname', 'A record that identifies which nameservers are authoritative for a zone', 'A record that specifies which mail server handles email for a domain'],
     correctIndex: 1,
-    explanation: 'A CNAME (Canonical Name) record makes one hostname an alias for another. When a resolver encounters a CNAME it must perform an additional lookup to resolve the target name to an IP. CNAMEs cannot be placed at the zone apex because that would conflict with required SOA and NS records.',
+    explanation: 'A CNAME (Canonical Name) record makes one hostname an alias for another. When a resolver encounters a CNAME it needs the target record, which can be included in the same response. CNAMEs cannot be placed at the zone apex because that would conflict with required SOA and NS records.',
   },
   {
     id: 'dns-q5',
@@ -430,24 +369,24 @@ export const quiz = [
   },
   {
     id: 'dns-q6',
-    question: 'What does a PTR record contain, and where does it live in DNS?',
+    question: 'What does an IPv4 reverse PTR record contain, and where does it live in DNS?',
     options: ['A priority number for mail server selection, stored under the MX zone', 'A reverse mapping from IP to hostname, stored in the in-addr.arpa zone', 'A public key for DNSSEC validation, stored under the DNSKEY zone', 'A text value for domain ownership verification, stored under the TXT zone'],
     correctIndex: 1,
     explanation: 'PTR records provide reverse DNS lookup — mapping an IP address back to a hostname. The IP is written in reverse octets and appended with .in-addr.arpa (e.g., 93.184.216.34 becomes 34.216.184.93.in-addr.arpa). Mail servers use PTR records to verify that a sending IP matches the expected hostname.',
   },
   {
     id: 'dns-q7',
-    question: 'Where does a Docker container on a bridge network send DNS queries to resolve other container service names?',
+    question: 'Where does a Docker container on a user-defined bridge network send DNS queries to resolve other container service names?',
     options: ['To the host machine DNS resolver at 127.0.0.1', 'To the public DNS server 8.8.8.8 configured in /etc/resolv.conf', 'To Docker embedded DNS resolver at 127.0.0.11', 'To the first container in the network which acts as a nameserver'],
     correctIndex: 2,
-    explanation: 'Docker injects an embedded DNS resolver at 127.0.0.11 into every container on a bridge network. When a container queries for another service by name (e.g., db), Docker embedded resolver intercepts the query and returns the target container IP. This is visible in /etc/resolv.conf inside any Docker container.',
+    explanation: 'Docker normally exposes embedded DNS at 127.0.0.11 on user-defined networks. Service names are scoped to shared networks.',
   },
   {
     id: 'dns-q8',
-    question: 'What is the first file the OS checks before querying any DNS server when resolving a hostname?',
+    question: 'On a Linux glibc system with hosts: files dns in /etc/nsswitch.conf, which file supplies local hostname-to-address mappings before DNS?',
     options: ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf', '/etc/network/interfaces'],
     correctIndex: 1,
-    explanation: 'The OS resolver checks /etc/hosts before making any DNS queries. If a matching entry is found there (e.g., 127.0.0.1 localhost), it is used immediately with no network lookup needed. /etc/resolv.conf specifies which DNS servers to query when /etc/hosts does not have an answer.',
+    explanation: 'The files source reads /etc/hosts. The hosts line in /etc/nsswitch.conf chooses source order; /etc/resolv.conf normally supplies DNS settings. A direct dig query does not consult the hosts file for the queried record.',
   },
   {
     id: 'dns-q9',

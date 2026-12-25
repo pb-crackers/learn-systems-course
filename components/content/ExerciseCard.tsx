@@ -97,14 +97,17 @@ export function ExerciseCard(props: ExerciseCardProps) {
                     />
                     <span><span className="mr-2 font-mono text-sm text-muted-foreground">{step}.</span>{description}</span>
                   </label>
-                  {mode !== 'recall' && command && (
-                    annotated && annotations?.length ? (
-                      <div className="[&_td]:whitespace-normal [&_code]:whitespace-pre-wrap">
+                  {command && (
+                    <details open={mode !== 'recall'} className="[&_td]:whitespace-normal [&_code]:whitespace-pre-wrap">
+                      <summary className="min-h-11 cursor-pointer py-2 text-sm font-medium text-primary">
+                        Command for step {step}
+                      </summary>
+                      {annotated && annotations?.length ? (
                         <AnnotatedCommand command={command} annotations={annotations} />
-                      </div>
-                    ) : (
-                      <code className="block whitespace-pre-wrap rounded-md bg-muted p-3 font-mono text-sm">{command}</code>
-                    )
+                      ) : (
+                        <code className="block rounded-md bg-muted p-3 font-mono text-sm">{command}</code>
+                      )}
+                    </details>
                   )}
                 </li>
               ))}

@@ -94,14 +94,14 @@ print(sum(len(g['rules']) for g in groups))
 " 2>/dev/null || echo "0")
 check "At least 1 alert rule loaded in Prometheus" "$([ "$RULES_COUNT" -ge 1 ] && echo pass || echo fail)"
 
-# 8. Memory leak is detectable — nodejs_heap_used_bytes metric exists
-HEAP_EXISTS=$(curl -sf "http://localhost:9090/api/v1/query?query=nodejs_heap_used_bytes" | \
+# 8. Check instrumentation, not whether the application has a leak.
+HEAP_EXISTS=$(curl -sfG --data-urlencode 'query=nodejs_heap_size_used_bytes{job="app"}' http://localhost:9090/api/v1/query | \
   python3 -c "
 import sys, json
 d = json.load(sys.stdin)
 print('yes' if d['data']['result'] else 'no')
 " 2>/dev/null || echo "no")
-check "nodejs_heap_used_bytes metric exists in Prometheus" "$([ "$HEAP_EXISTS" = "yes" ] && echo pass || echo fail)"
+check "App heap gauge exists in Prometheus" "$([ "$HEAP_EXISTS" = "yes" ] && echo pass || echo fail)"
 
 # 9. OpenTofu state file exists (optional IaC step — SKIP if not run yet)
 if [ -f "$COMPOSE_DIR/iac/terraform.tfstate" ]; then
@@ -116,7 +116,7 @@ check "GitHub Actions CI workflow file exists (.github/workflows/ci.yml)" \
 
 echo ""
 if [ "$FAIL" -eq 0 ]; then
-  printf "\033[32mRESULT: PASS\033[0m — All %d checks passed. Advanced Capstone complete!\n" "$PASS"
+  printf "\033[32mRESULT: PASS\033[0m — All %d automated checks passed. Review your dashboard, diagnosis and postmortem separately.\n" "$PASS"
 else
   printf "\033[31mRESULT: FAIL\033[0m — %d of %d checks failed.\n" "$FAIL" "$((PASS + FAIL))"
   exit 1

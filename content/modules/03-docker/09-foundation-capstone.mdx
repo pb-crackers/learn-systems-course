@@ -13,19 +13,9 @@ tags: ["capstone", "project", "docker-compose", "dockerfile", "shell-scripting",
 
 ## Overview
 
-This is your first real project. No step-by-step guide. No hand-holding.
+You can get a healthy response from this API **without ever reaching PostgreSQL**. Your job is to build a deployment where you can prove that a browser request reached the right service, a write reached durable storage, and a failed deployment cannot report success.
 
-The previous seven lessons gave you everything you need: container internals, images, containers,
-volumes, networking, Docker Compose, and Dockerfile best practices. This capstone is where those
-pieces come together into a working system you design and deploy yourself.
-
-<Callout type="tip" title="You Have Everything You Need">
-Everything required to complete this capstone was covered in Modules 1 through 3. If you get
-stuck on a specific step, the cheat sheet at lesson 8 has all the command syntax. The hints
-in the verification checklist below will point you toward the right concept without giving
-away the implementation. The source code for the API and web frontend is already written for
-you — your job is the DevOps side: Dockerfiles, orchestration, and automation.
-</Callout>
+You'll design the files yourself. Before starting, you should be able to trace a port mapping, distinguish restart from replacement, and use a shell exit status to decide whether a command succeeded. The lesson 8 reference covers the Docker commands. Use a local Docker Engine or Docker Desktop with current Compose, Bash, curl, Python 3 and a free port 8080. The starter is a local exercise, not a public service; use disposable credentials and bind web to loopback.
 
 ## The Challenge
 
@@ -37,46 +27,44 @@ full project brief including the API contract, architecture, and success criteri
 
 ## Architecture
 
-The stack has three services. Each communicates with the next tier; none of the backend services
-are directly accessible from outside the Compose network.
+Imagine submitting an item called `blue-mug`. Predict which program looks up the name `api`: your browser, Docker on your laptop, or nginx? Track the destination at each step, then consider what a successful response proves.
 
-```
-Browser
-   │
-   │ HTTP :8080
-   ▼
-┌────────────────────────────────┐
-│  web  (nginx)                  │  Serves index.html, reverse-proxies /api/* to api
-│  host port 8080 → container 80 │
-└──────────────┬─────────────────┘
-               │ HTTP :3000  (internal network only)
-               ▼
-┌────────────────────────────────┐
-│  api  (Node.js Express)        │  GET /health, GET /api/items, POST /api/items
-│  port 3000 (not published)     │
-└──────────────┬─────────────────┘
-               │ TCP :5432   (internal network only)
-               ▼
-┌────────────────────────────────┐
-│  db  (PostgreSQL 16)           │  Items table; data in a named volume
-│  port 5432 (not published)     │
-└────────────────────────────────┘
-```
+<Walkthrough title="Follow one POST through three services" steps={[
+  {label: 'Browser', value: 'POST /api/items', detail: 'The page loaded from localhost:8080. Its relative URL sends JSON to that same address. The browser never needs to resolve a Docker service name.'},
+  {label: 'Web', value: '127.0.0.1:8080 to web:80', detail: 'Docker forwards to nginx. The provided location /api/ rule matches this path. A GET for / instead could have ended here with a static HTML page.'},
+  {label: 'API', value: 'http://api:3000/api/items', detail: 'Nginx uses Docker DNS on its shared network to find api and makes a new HTTP request. Express parses the name and decides where to save it.'},
+  {label: 'Database', value: 'db:5432', detail: 'With DATABASE_URL set, the API uses a PostgreSQL connection to insert a row. PostgreSQL writes its data under the mounted data directory.'},
+  {label: 'Response', value: '201 Created', detail: 'The API returns the new ID and name through nginx. Without DATABASE_URL the starter returns a similar response using an in-memory array instead.'}
+]} />
 
-The web service is the only one reachable from the host. It serves the static frontend and
-acts as a reverse proxy for API requests. The API talks to the database using PostgreSQL's
-default port. The database stores data in a named volume so it persists across restarts.
+Nginx is the caller that looks up api. Publish only web, not api or db. A native Linux host can often still route directly to container addresses. Omitting a mapping avoids opening a host port; it is not a firewall against the host.
+
+For separate tiers, attach web to a frontend bridge, db to a backend bridge, and the **same API container** to both. The API accepts one HTTP connection and uses a distinct database connection. No second API instance or packet forwarding is needed. With one shared custom bridge, web could also connect directly to the database port.
 
 <InlineCheck id="capstone-q8" />
 
+<InlineCheck id="capstone-q6" />
+
 ## Project Requirements
+
+Read the supplied files before choosing configuration:
+
+- `api/app.js` calls initDb before listening. With a database URL it creates a table and seeds an empty table. Use the hostname `db` in a URL such as `postgresql://app:labpass@db:5432/items`, matching the database service’s POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB. Lab values only. These initialization variables apply to **new** database directories, not existing data. The API directory has a package manifest; generate a matching lockfile before using npm ci, or install with npm install.
+- `web/nginx.conf` contains complete events and http blocks. It belongs at `/etc/nginx/nginx.conf`, not inside the existing http block under conf.d. Serve index.html from `/usr/share/nginx/html`. The supplied verifier invokes curl **inside web**, so ensure the final image includes it. Only copy the assets and configuration needed at runtime. Check final image size in bytes rather than counting stages.
+- Use a database probe such as `pg_isready -h 127.0.0.1 -U app -d items`. A local probe can succeed while another container cannot resolve db. A name lookup error points to DNS or network membership; a refused TCP connection means an address was found but the connection was rejected. Inspect the caller’s network first.
+
+<InlineCheck id="capstone-q3" />
+
+Give each service a healthcheck. For a bounded wait, current Compose supports `docker compose up -d --build --wait --wait-timeout 120`. Without a healthcheck, waiting only establishes that a service is running. In deploy.sh, select the project file relative to the script, print status even on failure, and preserve a failing command’s nonzero exit code. A successful final echo must not turn failure into success. Probe the public route as well.
+
+<InlineCheck id="capstone-q5" />
 
 <ExerciseCard
   title="Foundation Capstone: Dockerized Multi-Service App"
   difficulty="Challenge"
   scenario="You're a new DevOps engineer. Your first task: take a three-tier application (web frontend, API backend, PostgreSQL database) and make it runnable anywhere with a single command. You'll write the Dockerfiles, configure the networking, persist the database, automate deployment with a shell script, and verify the stack is healthy."
   objective="Deploy a production-style multi-service Docker Compose application with custom Dockerfiles, inter-service networking, data persistence, and an automated deployment script with health checks."
-  challengePrompt="Take the three-tier application in docker/capstone/ — a web frontend, Node.js API, and PostgreSQL database — and make the full stack launchable with a single command from any machine. The web service must be the only entry point reachable from the host on port 8080; the API and database must communicate over an internal network only. The API must run as a non-root user. Database state must survive container recreation. A deploy.sh script must build, start, and verify the stack, exiting non-zero if any service is unhealthy. The provided verify.sh must pass all checks."
+  challengePrompt="Take the three-tier application in docker/capstone/ — a web frontend, Node.js API, and PostgreSQL database — and make the full stack launchable with a single command on a machine with the listed prerequisites. The web service must be the only published entry point, on host port 8080; the API and database must communicate over an internal network only. The API must run as a non-root user. Database state must survive container recreation. A deploy.sh script must build, start, and verify the stack, exiting non-zero if any service is unhealthy. The provided verify.sh must pass all checks."
   steps={[
     {
       step: 1,
@@ -88,7 +76,7 @@ default port. The database stores data in a named volume so it persists across r
     },
     {
       step: 3,
-      description: "Create docker/capstone/compose.yml that brings up all three services on a custom bridge network. The API must not be accessible from outside the Compose network — only reachable through the web service."
+      description: "Create docker/capstone/compose.yml with custom bridge networking. Publish only web on 127.0.0.1:8080:80. Keep the other services on container ports and confirm web resolves api."
     },
     {
       step: 4,
@@ -119,11 +107,11 @@ default port. The database stores data in a named volume so it persists across r
       {
         title: "Docker Compose Configuration",
         items: [
-          { command: "ports: [\"host:container\"]", description: "Publishes a container port to the host — required for external access", example: "ports: [\"8080:80\"]" },
+          { command: "ports: [\"host:container\"]", description: "Publishes a container port to the host — choose a loopback binding for this local lab", example: "ports: [\"127.0.0.1:8080:80\"]" },
           { command: "networks: [name]", description: "Connects a service to a named network — services on the same network resolve each other by service name", example: "networks: [backend]" },
           { command: "volumes: [name:/path]", description: "Mounts a named volume at a path inside the container — data in the volume persists across container recreation", example: "volumes: [pgdata:/var/lib/postgresql/data]" },
           { command: "depends_on: { svc: { condition: service_healthy } }", description: "Waits for a service's healthcheck to pass before starting the dependent service", example: "depends_on: { db: { condition: service_healthy } }" },
-          { command: "environment:", description: "Sets environment variables inside the container — used to pass secrets and config to services", example: "environment: [POSTGRES_PASSWORD=secret]" }
+          { command: "environment:", description: "Sets environment variables inside the container — visible in inspection output; use disposable lab values", example: "environment: [POSTGRES_DB=items]" }
         ]
       },
       {
@@ -138,14 +126,14 @@ default port. The database stores data in a named volume so it persists across r
       {
         title: "Shell Script Patterns",
         items: [
-          { command: "set -e", description: "Causes the script to exit immediately if any command returns a non-zero exit code", example: "#!/bin/bash\\nset -e" }
+          { command: "set -e", description: "Stops on many unhandled command failures; conditional checks and pipelines need explicit care", example: "#!/bin/bash\\nset -e" }
         ]
       }
     ]}
   />
   <ScenarioQuestion
-    question="Your deploy.sh builds images and runs docker compose up -d. Five seconds later you run docker compose ps and the api service shows 'running' but the web service shows 'starting'. Two minutes later the web service is still in 'starting'. What is the most likely root cause and what would you check first?"
-    answer="The most likely cause is that the api service's healthcheck is never passing, so the web service — which depends_on api with condition: service_healthy — is stuck waiting indefinitely for the healthy state that never arrives. Check docker compose ps more carefully: the api service might show 'running (unhealthy)' rather than 'running (healthy)'. Then run docker compose logs api to see whether the application is starting successfully and whether the /health endpoint is responding. Common causes for a failing healthcheck: the health endpoint returns a non-200 status, wget or curl is not available in the container (use the correct tool for Alpine vs Debian), the timeout is too short for a slow startup, or the /health route is not implemented in the application. Run docker compose exec api wget -qO- http://localhost:3000/health directly to test the endpoint independently of the healthcheck."
+    question="Compose lists web as running with health starting. Does this mean web is still waiting for an API dependency before launching? What should you inspect?"
+    answer="The web process already started. Starting is its own health status, not a dependency wait. Inspect its healthcheck command, output and timings, then logs. If web has not started at all, inspect dependency health and Compose startup errors instead."
   />
   <VerificationChecklist
     title="Success Criteria"
@@ -167,8 +155,8 @@ default port. The database stores data in a named volume so it persists across r
       },
       {
         id: "cap-04",
-        label: "Database data persists across container restarts",
-        hint: "Run: docker compose -f docker/capstone/compose.yml restart db — then verify your items are still there via curl http://localhost:8080/api/items. Named volumes survive container recreation; bind mounts can too but depend on the host path being preserved."
+        label: "A distinct item survives removal and recreation of the stack",
+        hint: "Create an item with a new name. Run down without -v, redeploy and look for the same ID and name. A simple restart would not prove the volume was correctly mounted."
       },
       {
         id: "cap-05",
@@ -178,7 +166,7 @@ default port. The database stores data in a named volume so it persists across r
       {
         id: "cap-06",
         label: "deploy.sh exits 0 on success and non-zero when a service fails to start",
-        hint: "Start deploy.sh with set -e and use docker compose ps --format json to check service states after starting. Use python3 or a simple grep to detect unhealthy services and exit 1 if any are not running."
+        hint: "Give every service a probe, set a wait deadline and propagate failure. If you parse status yourself, account for exited or missing services as well as unhealthy ones."
       },
       {
         id: "cap-07",
@@ -189,19 +177,28 @@ default port. The database stores data in a named volume so it persists across r
   />
 </ExerciseCard>
 
-<InlineCheck id="capstone-q6" />
+## Prove that the deployment works
 
-## Getting Started
+Run from the repository root after making deploy.sh executable. Use a unique name for each trial. Predict the last result if DATABASE_URL was missing.
 
-1. Read `docker/capstone/README.md` — it has the full architecture, API contract, and requirements.
-2. Read `docker/capstone/api/app.js` and `docker/capstone/web/index.html` — understand what each service does before writing the Dockerfiles.
-3. A sample nginx configuration is at `docker/capstone/web/nginx.conf` — it shows the reverse proxy pattern you need.
-4. Write the files in this order: `api/Dockerfile` → `web/Dockerfile` → `compose.yml` → `deploy.sh`
-5. Run `bash docker/capstone/verify.sh` when you think everything is working.
+```bash
+bash docker/capstone/deploy.sh
+curl -fsS http://127.0.0.1:8080/health
+curl -i -H 'Content-Type: application/json' \
+  -d '{"name":"blue-mug-47"}' http://127.0.0.1:8080/api/items
+docker compose -f docker/capstone/compose.yml down
+bash docker/capstone/deploy.sh
+curl -fsS http://127.0.0.1:8080/api/items
+bash docker/capstone/verify.sh
+```
 
-You do NOT need to modify `api/app.js`, `web/index.html`, or `web/nginx.conf`. Those are provided.
+Expect HTTP 201 on creation. After redeployment, match the returned ID **and** name. Seeing only sample-item proves nothing: both the in-memory array and a fresh database have seed data. If your item vanished, check DATABASE_URL and the named volume mounted at `/var/lib/postgresql/data` for PostgreSQL 16. Without a named mount the image can create an anonymous volume that the next deployment does not reattach.
 
-<InlineCheck id="capstone-q3" />
+The verifier checks service state, the page, a direct request **from** web to api, the API user and script permissions. It does not test replacement, proxying the items route or failure exit codes. In a disposable lab, temporarily change a healthcheck to an invalid endpoint. Run deploy.sh and inspect its status with `echo $?` immediately afterward. Expect nonzero. Restore the endpoint and redeploy.
+
+<Callout type="tip" title="If a service is missing">
+Compare `docker compose -f docker/capstone/compose.yml ps --services --status running` with `docker compose -f docker/capstone/compose.yml ps -a`. The first command lists the running service names the verifier checks. The second includes stopped containers. If `api` exited, inspect its logs before changing the proxy.
+</Callout>
 
 ## What You Are Practicing
 
@@ -228,34 +225,36 @@ This capstone deliberately spans all three foundation modules:
 
 <InlineCheck id="capstone-q7" />
 
+**Next: system administration.** If the machine reboots, what starts Docker itself, where are its logs, and which account owns the files it needs? Those are host service questions. The same distinction you just used between a process existing and a service working will guide you there.
+
 export const quiz = [
   {
     id: "capstone-q1",
-    question: "Your deploy.sh runs docker compose up -d --build and immediately exits 0. Five minutes later a monitoring alert fires: the web service is returning 502 Bad Gateway. Which combination of symptoms would pinpoint the root cause?",
+    question: "A browser receives 502 Bad Gateway from nginx at /api/items. Which observation most directly identifies a failed connection between nginx and the API?",
     options: [
-      "docker ps shows all three services as 'running (healthy)' and docker compose logs web shows upstream connect errors to the api service",
-      "docker ps shows the web service as 'running (unhealthy)' and the api container is absent from docker ps output",
-      "docker compose ps shows api as 'running (unhealthy)' — its healthcheck is failing — and web is stuck in 'starting' waiting for api to be healthy, so web is not actually serving traffic",
+      "The static index page returns HTTP 200",
+      "The web image contains a healthcheck",
+      "At the same instant nginx logs connection refused to the API upstream and the API process has exited",
       "The named volume for the database is missing from docker volume ls and the database service exited with code 1"
     ],
     correctIndex: 2,
-    explanation: "A 502 Bad Gateway from nginx typically means the upstream (api) is unreachable. If api's healthcheck is failing, and web has depends_on: { api: { condition: service_healthy } }, then web never reaches a stable running state. Checking docker compose ps first reveals this dependency deadlock. The named volume and database being missing would cause a different failure mode (api crashes on DB connection, not web returning 502).",
+    explanation: "A 502 means a gateway answered but failed to obtain a valid upstream response. The matched refusal and exited process identify that hop. A web container that never started could not send this response.",
   },
   {
     id: "capstone-q2",
-    question: "You inspect the api container with docker compose exec api id and see uid=0(root). What single Dockerfile change is needed and why does it matter for this production deployment?",
+    question: "On Alpine, which Dockerfile change sets a non-root default user for the API and commands such as docker compose exec api id?",
     options: [
       "Add EXPOSE 3000 — containers only drop root privileges when a port is explicitly exposed",
-      "Add USER appuser after creating a system user with RUN addgroup -S appgroup and adduser -S appuser -G appgroup — to prevent a container breakout from granting host root access",
+      "Create an account with RUN addgroup -S appgroup && adduser -S appuser -G appgroup, then set USER appuser",
       "Add CMD [\"su\", \"appuser\", \"-c\", \"node app.js\"] — to run the application as a non-root user at startup",
       "Add ENV USER=nobody — Docker reads this variable and automatically switches to that user"
     ],
     correctIndex: 1,
-    explanation: "The correct fix is: RUN addgroup -S appgroup && adduser -S appuser -G appgroup followed by USER appuser. The USER instruction tells Docker to run all subsequent instructions, including CMD, as that user. Running as root means a successful application exploit could give an attacker host root access via container breakout. The non-root user limits blast radius to what that unprivileged UID can do on the host.",
+    explanation: "Creating the account alone does not select it. USER changes the default identity, limiting access to protected files without guaranteeing host security.",
   },
   {
     id: "capstone-q3",
-    question: "The database service in a Compose stack is healthy, but the api service starts and immediately crashes with 'connection refused to db:5432'. depends_on: { db: { condition: service_healthy } } is already set. What is the most likely cause?",
+    question: "The db service passes a local PostgreSQL healthcheck. The API reports getaddrinfo ENOTFOUND db. Which configuration mistake explains this name lookup error?",
     options: [
       "PostgreSQL uses a different port than 5432 by default — the api is connecting to the wrong port",
       "The api and db services are on different networks, so the DNS name 'db' does not resolve to the database container",
@@ -263,51 +262,51 @@ export const quiz = [
       "The db healthcheck passes the pg_isready test before PostgreSQL is ready to serve application queries, and the api connects before the database is fully initialized"
     ],
     correctIndex: 1,
-    explanation: "On a custom bridge network, containers resolve each other by service name. If api and db are on different networks (or if one is on the default bridge), the DNS name 'db' fails to resolve in the api container. The fix is to add both services to the same custom network in compose.yml. A healthy pg_isready check typically means PostgreSQL is ready for connections, so timing is less likely to be the issue if depends_on is properly configured.",
+    explanation: "A local probe does not test discovery from api. Check the service name and attach both services to a shared user-defined network. Connection refused would instead indicate a connection attempt to an address.",
   },
   {
     id: "capstone-q4",
-    question: "After a successful deployment, you run docker compose down (without -v) and then docker compose up -d again. Your API reports 0 items in the database. What went wrong?",
+    question: "After Compose down and up, a PostgreSQL 16 database has only seed rows. Inspection shows a new anonymous volume at its data directory. What explains the missing items?",
     options: [
       "docker compose down always removes named volumes regardless of whether -v is passed",
-      "The PostgreSQL data directory was stored in the container writable layer, not in a named volume, so docker compose down destroyed the data",
+      "The previous data was in an anonymous volume that Compose did not reattach",
       "The named volume was corrupted by the down/up cycle and needs to be manually re-initialized",
       "docker compose up -d always creates new named volumes even if they already exist"
     ],
     correctIndex: 1,
-    explanation: "docker compose down preserves named volumes but destroys the container's writable layer. If the PostgreSQL data directory (/var/lib/postgresql/data) is not mounted to a named volume, its contents live in the container writable layer and are deleted with docker compose down. The fix is to declare the volume in compose.yml: volumes: [pgdata:/var/lib/postgresql/data] and add pgdata to the top-level volumes block.",
+    explanation: "Mount a declared named volume at /var/lib/postgresql/data for PostgreSQL 16. A previous anonymous volume can still exist without being attached to the new container.",
   },
   {
     id: "capstone-q5",
-    question: "Your deploy.sh runs docker compose up -d --build and then checks service health. Which approach correctly makes the script exit non-zero if any service is unhealthy after startup?",
+    question: "All three Compose services have healthchecks. A deploy script must fail if any expected service is missing, exited, unhealthy or still starting after a deadline. Which approach meets that requirement?",
     options: [
       "Use set -e at the top of the script — it automatically detects Docker unhealthy states",
-      "Run docker compose ps and use grep or jq to check that all services show 'running' status, then exit 1 if any do not",
-      "Add --wait to docker compose up — it exits non-zero if any service fails to start",
-      "Run docker inspect on each container and check the .State.Health.Status field, exiting 1 on any 'unhealthy' value"
+      "Poll every expected service until all are running and healthy, failing on a missing or failed service or if the deadline expires",
+      "Run docker compose up -d and assume a zero exit means all healthchecks passed",
+      "Check only for unhealthy among currently running containers once, ignoring missing services",
     ],
     correctIndex: 1,
-    explanation: "set -e makes the script exit on non-zero command exit codes but does not inspect Docker service health states. The reliable approach is to parse docker compose ps output after startup — check that all expected services appear with running status, and exit 1 if any are missing or unhealthy. docker compose up --wait is also valid in Compose v2.1+ and blocks until all healthchecks pass, making it another correct approach for this use case.",
+    explanation: "Check membership, running state and health with a deadline. Compose up --wait --wait-timeout can also provide bounded startup waiting when each service has a healthcheck. Propagate its exit status.",
   },
   {
     id: "capstone-q6",
-    question: "The web service must be the only entry point reachable from the host. The api and db services must only communicate over the internal Docker network. How do you enforce this in compose.yml?",
+    question: "Web should be the only Compose service publishing a host port. API and database traffic should use service names on shared bridges. How do you configure the mappings?",
     options: [
       "Set internal: true on all services except web",
-      "Publish ports only on the web service (ports: [\"8080:80\"]) and omit ports from the api and db services — only the web service is reachable from the host",
+      "Publish 127.0.0.1:8080:80 on web only and omit ports on api and db",
       "Add a firewall: block directive to each service definition",
       "Set network_mode: none on the api and db services so they cannot receive external connections"
     ],
     correctIndex: 1,
-    explanation: "In Docker Compose, a service is only reachable from the host if it has a ports: mapping. Without a ports: declaration, the service has no published ports and cannot be reached from outside the Compose network. The api and db services can still communicate with each other and with web over the shared internal bridge network, but nothing on the host can directly connect to them.",
+    explanation: "Only web gets a host mapping. Other services can still communicate on shared networks. A native Linux host may have direct routes to bridge addresses, so this does not guarantee isolation from the host.",
   },
   {
     id: "capstone-q7",
     question: "Your web service uses a multi-stage Dockerfile with FROM nginx:alpine AS final. The image is currently 95MB. What would most likely increase the image size beyond 100MB?",
     options: [
       "Adding a HEALTHCHECK instruction to the Dockerfile",
-      "Adding a second FROM node:20 AS builder stage that compiles assets and copies only the dist/ output to the final stage",
-      "Adding a COPY --from=builder /app/dist /usr/share/nginx/html instruction if the dist/ directory is large",
+      "Adding a builder stage before the final stage without copying any new files into the runtime image",
+      "Copying 20 MB of new assets from the builder into the final image",
       "Adding an EXPOSE 80 instruction to document the port"
     ],
     correctIndex: 2,
@@ -315,7 +314,7 @@ export const quiz = [
   },
   {
     id: "capstone-q8",
-    question: "In the capstone architecture, the web nginx service proxies /api/* requests to the api service. What Docker networking feature makes the URL http://api:3000 resolve correctly inside the nginx container?",
+    question: "Nginx and api share a user-defined Docker bridge. Nginx proxies requests to http://api:3000. Which feature resolves that hostname?",
     options: [
       "The default Docker bridge network automatically resolves all container names",
       "nginx has a built-in Docker service discovery integration that queries the Docker daemon",

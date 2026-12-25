@@ -1,6 +1,6 @@
 ---
 title: "Cloud IAM: Identity, Policies, and Least Privilege"
-description: "Map IAM users to Linux users, IAM policies to chmod, and role assumption to sudo — cloud access control built on concepts you already know"
+description: "Trace a signed AWS request, distinguish trust from permissions and design a least-privilege role."
 module: "Cloud Fundamentals"
 moduleSlug: "07-cloud"
 lessonSlug: "05-iam"
@@ -13,19 +13,17 @@ tags: ["iam", "identity", "policies", "roles", "least-privilege", "permissions",
 
 ## Overview
 
-A developer hardcodes AWS access keys in a repository, gets them scraped by a bot in 30 seconds, and comes back Monday morning to a $47,000 AWS bill — crypto miners had been running EC2 instances all weekend. The root cause was not the keys being committed. The root cause was the keys having `AdministratorAccess` — permission to do anything in the entire AWS account.
+Your Python API can reach Amazon S3 over HTTPS, but one request returns `AccessDenied`. Running the process as Linux root won't help. The remote service makes its own decision about the request. **Authentication** proves which identity is calling; **authorization** decides whether that identity may perform this action on this resource under these conditions. Identity and Access Management (IAM) is how you describe those rules.
 
-Cloud IAM (Identity and Access Management) is the same permission model you learned in the Linux Fundamentals module — users, groups, and permissions controlling who can do what to which resource. The surface area is larger (hundreds of cloud resource types instead of filesystem objects), but the conceptual model is identical.
+Imagine the app also has a permanent administrator key committed to a public repository. There are two independent failures: the credential was disclosed, and its permissions include launching expensive VMs even though the app only reads photos. Revoke exposed credentials promptly, check activity and charges, and reduce future scope. Removing a line from the repo doesn't invalidate a key.
 
 ## How It Works
 
-### IAM Users and Groups = Linux Users and Groups
+### Which identity is calling?
 
-In the sysadmin module, you created Linux users with `useradd` and grouped them with `groupadd`. Cloud IAM has the same abstraction layer:
+A **principal** is an identity making a request, such as a user or an assumed role session. AWS **IAM users** can have long-lived credentials. **Groups** collect IAM users so a policy attached to one group grants permissions to its members. The group itself does not sign requests. A **role** is an identity used through temporary sessions, not a group.
 
-**IAM Users** are identities that represent a person or application. They authenticate with a password (console access) or access keys (API access). This is the cloud equivalent of a Linux user account.
-
-**IAM Groups** collect users for batch permission management. Instead of granting permissions to 10 individual developers, you grant them to the `Developers` group, then add users to the group. Adding a new developer to the team means one operation: add their IAM user to the group. This is the cloud equivalent of `usermod -aG developers alice`.
+For people, prefer a central sign-in system such as IAM Identity Center with multi-factor authentication. For code, prefer a workload role. The commands below compare existing user-management concepts; they change real accounts and are for reading, not a setup requirement.
 
 ```bash
 # Linux: create a user and add them to a group
@@ -39,130 +37,98 @@ aws iam create-group --group-name Developers
 aws iam add-user-to-group --user-name alice --group-name Developers
 ```
 
-| Linux | AWS IAM | GCP Cloud IAM | Azure |
-|-------|---------|--------------|-------|
-| User (UID) | IAM User | Google Account / Service Account | Azure AD User |
-| Group (GID) | IAM Group | Google Group | Azure AD Group |
-| `/etc/passwd` | IAM User database | Cloud Identity | Azure Active Directory |
+Provider vocabulary differs. In Google Cloud, a service account is a workload identity and an IAM role is a **bundle of permissions** granted to a principal. In Azure, Microsoft Entra ID supplies identities, including managed identities for apps. Azure role-based access control assigns a role at a scope such as a storage account. Neither term means exactly the same thing as assuming an AWS role.
 
 <InlineCheck id="iam-q1" />
 
-### IAM Policies = chmod / chown
+### Read a request against a policy
 
-In the Linux permissions lesson, `chmod 640 config.txt` granted the owner read/write, the group read-only, and others nothing — for a specific file. An IAM policy does the same thing for cloud resources: it defines who (principal) can do what (action) on which resource.
+`chmod 640 config.txt` sets owner read/write, group read and no other mode bits. AWS doesn't store those bits on S3 objects to decide API calls. Instead, a **policy** contains statements matching an effect (Allow or Deny), actions, resources and optional conditions such as requiring encrypted transport. An **Amazon Resource Name (ARN)** identifies the resource. An identity policy applies through the user, group or role you attach it to. A resource policy, such as a bucket policy, can name principals directly.
 
-Here is the side-by-side comparison:
-
-```bash
-# Linux: give the group read-only access to this config file
-chmod 640 /etc/app/config.txt
-# Means: owner=rw, group=r, other=none
-# "The file owner can read/write; the devs group can read; nobody else can touch it"
-```
+Suppose the app needs both a list of reports and the contents. Notice the difference between the two resources. `Version` selects the policy language, not when you wrote this document.
 
 ```json
-// IAM Policy JSON — same intent, cloud resource scope
-// This policy grants read-only access to a specific S3 bucket
 {
   "Version": "2012-10-17",
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:ListBucket"
-      ],
-      "Resource": [
-        "arn:aws:s3:::company-reports",
-        "arn:aws:s3:::company-reports/*"
-      ]
+        "Action": "s3:ListBucket",
+        "Resource": "arn:aws:s3:::company-reports"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "s3:GetObject",
+        "Resource": "arn:aws:s3:::company-reports/*"
     }
   ]
 }
-// Means: "Allow GetObject (read a file) and ListBucket (ls equivalent)
-// on the company-reports bucket and everything in it"
 ```
-
-The structure maps directly:
-
-| `chmod 640 config.txt` | IAM Policy |
-|------------------------|-----------|
-| `640` = owner rw, group r | `"Effect": "Allow"` + specific actions |
-| `config.txt` = the file | `"Resource"` = the ARN of the cloud resource |
-| Who it applies to = the file's group | Who it applies to = the principal the policy is attached to |
-| `chmod` on a specific file | A separate JSON document attached to a user, group, or role |
-
-IAM policies are documents — JSON files that describe permissions. You attach them to users, groups, or roles. A user can have multiple policies attached. Permissions are additive (if policy A allows `s3:GetObject` and policy B allows `ec2:DescribeInstances`, the user can do both) — but an explicit `Deny` in any policy always wins.
-
-<Callout type="warning" title="The Most Common Cloud Security Mistake">
-Granting `*` (all permissions on all resources) to get something working quickly and never tightening it. You learned not to run everything as root on Linux — the same principle applies in the cloud. A web server should not have permission to delete databases. An application that reads from S3 should not have permission to create EC2 instances. Start with no access and add only what is needed. This is least privilege.
-</Callout>
 
 <InlineCheck id="iam-q2" />
 
-### IAM Roles = sudo
+Predict what happens if you remove the first statement and request a known file. Assume one account, no other grants or permission limits and no additional encryption-key permission needed.
 
-In the sysadmin module, `sudo` allowed your Linux user to temporarily execute a command with elevated privileges (as root, or as another user). The escalation is:
-1. Temporary — your process's UID returns to normal after the command
-2. Audited — `/var/log/auth.log` records every sudo invocation
-3. Controlled — `/etc/sudoers` specifies exactly what each user can escalate to
+<Walkthrough title="Same bucket, different decisions" steps={[
+  {label: 'Read', value: 'GetObject · march/42.pdf', detail: 'The object ARN ends in /march/42.pdf. The wildcard after the slash matches that key, and the read action matches. Allow.'},
+  {label: 'Browse', value: 'ListBucket · company-reports', detail: 'The bucket ARN has no trailing slash. Without the first statement there is no matching allow. This implicit denial prevents listing, not reading known keys.'},
+  {label: 'Change', value: 'PutObject · march/42.pdf', detail: 'The object name still matches but the write action does not. A matching resource alone grants nothing.'},
+  {label: 'Add a guardrail', value: 'Deny GetObject · march/*', detail: 'Now add a bucket policy explicitly denying this principal reads under march/. The original read is denied even though the identity policy still allows it.'}
+]} />
 
-IAM Role Assumption is identical in concept:
+An applicable explicit **Deny** wins regardless of ordering. Without one, look for applicable grants and limits. Permissions boundaries, session policies and organization controls can constrain grants; cross-account access usually requires permission on both sides. Don't simply merge every Allow you can find.
 
-1. **Temporary** — when you assume a role, you receive temporary credentials (access key + secret + session token) that expire (default 1 hour, max 12 hours)
-2. **Audited** — AWS CloudTrail logs every AssumeRole call with who assumed what and when
-3. **Controlled** — a Trust Policy on the role specifies exactly which principals can assume it
+<InlineCheck id="iam-q8" />
 
-```bash
-# Linux sudo:
-sudo systemctl restart myapp
-# Your UID temporarily becomes 0 (root)
-# The restart happens
-# Your UID returns to 1001 (alice)
-# /var/log/auth.log: "alice : TTY=pts/0 ; COMMAND=/bin/systemctl restart myapp"
+### Roles: two different permission questions
 
-# AWS: assume a role (get temporary credentials)
-aws sts assume-role \
-  --role-arn arn:aws:iam::123456789012:role/DeploymentRole \
-  --role-session-name deploy-session-2026-03-19
+`sudo systemctl restart myapp` starts a command under another local identity if authorized. The calling shell doesn't change user. AWS Security Token Service (STS) instead issues temporary credentials for a **role session**. You can assume a less powerful role, and session permissions don't simply add to the original user's permissions.
 
-# Response includes temporary credentials:
-# AccessKeyId: ASIAXYZ...   (expires in 1 hour)
-# SecretAccessKey: ...
-# SessionToken: ...
-# Expiration: 2026-03-19T10:00:00Z
-```
+1. **Who can obtain a session?** The role's trust policy names trusted principals and conditions. A caller may also need permission to call `sts:AssumeRole`, notably across accounts.
+2. **What can that session do?** The role's permission policies specify permitted requests, subject to other applicable controls. Trusting EC2 does not grant any S3 access.
 
-Roles are not attached to humans — they are identities that can be *assumed* by humans or services. An EC2 instance can be configured with an IAM Role — the instance automatically assumes the role and uses its permissions without any access keys in environment variables. This is the cloud equivalent of a service account: your application process has elevated permissions through its identity, not through credentials stored in config files.
-
-<Callout type="deep-dive" title="Trust Policies: The Cloud /etc/sudoers">
-On Linux, `/etc/sudoers` controls who can sudo. In AWS, a Trust Policy on a role controls who can assume it. The concept is identical — a declaration of "this identity can temporarily become this other identity."
+For an EC2 application, the following trust policy lets the EC2 service assume the role:
 
 ```json
-// Trust Policy: only EC2 instances and the deploy user can assume this role
 {
   "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": {
-        "Service": "ec2.amazonaws.com"       // EC2 instance identity
-      },
-      "Action": "sts:AssumeRole"
-    },
-    {
-      "Effect": "Allow",
-      "Principal": {
-        "AWS": "arn:aws:iam::123456789012:user/deploy-bot"   // specific IAM user
-      },
-      "Action": "sts:AssumeRole"
-    }
-  ]
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Service": "ec2.amazonaws.com" },
+    "Action": "sts:AssumeRole"
+  }]
 }
-// Equivalent to /etc/sudoers:
-// ec2-service ALL=(DeploymentRole) NOPASSWD: ALL
-// deploy-bot  ALL=(DeploymentRole) NOPASSWD: ALL
 ```
+
+An **instance profile** associates a role with a VM. Restrict who can assign that role to compute. Now trace a Python SDK (software development kit) call, assuming no other configured credentials take precedence.
+
+```python
+import boto3
+
+s3 = boto3.client("s3")
+response = s3.get_object(Bucket="company-reports", Key="march/42.pdf")
+```
+
+<Walkthrough title="Where did the password go?" steps={[
+  {label: 'Obtain', value: 'EC2 role → session', detail: 'EC2 makes temporary role credentials available through the instance metadata service, an endpoint local to the VM. The SDK can retrieve an access key ID, secret key, session token and expiration.'},
+  {label: 'Sign', value: 'GET /march/42.pdf', detail: 'The SDK uses the secret to sign request details and sends the signature, key ID and session token over HTTPS. It does not send the secret key itself.'},
+  {label: 'Decide', value: 's3:GetObject', detail: 'AWS verifies the signature and session, then evaluates permissions for the object. The Linux UID on the VM is not the remote caller identity.'},
+  {label: 'Refresh', value: 'New credentials before expiry', detail: 'The SDK refreshes credentials from the role provider. Stealing the full temporary set can still allow misuse elsewhere until expiry unless other controls stop it.'}
+]} />
+
+The trust policy governs **issuance**, not the location of every later API call. Never log credentials. Isolate workloads with different trust levels rather than assuming processes on the same VM automatically get separate roles.
+
+<Callout type="deep-dive" title="Which session actually ran?">
+For an authorized CLI profile, `aws sts get-caller-identity` reports the current principal without printing secrets. A configured role profile can obtain and refresh a session. For comparison, this explicit call requests a session but shows only its identity; it doesn't switch subsequent shell commands:
+
+```bash
+aws sts assume-role \
+  --role-arn arn:aws:iam::123456789012:role/DeploymentRole \
+  --role-session-name deploy-preview \
+  --query AssumedRoleUser.Arn
+```
+
+Direct AssumeRole sessions normally default to one hour; duration depends on configuration and limits. AWS CloudTrail records role assumption as management activity. To investigate individual S3 reads, enable appropriate **data events**; don't assume standard event history includes every object GET.
 </Callout>
 
 <InlineCheck id="iam-q3" />
@@ -171,23 +137,11 @@ On Linux, `/etc/sudoers` controls who can sudo. In AWS, a Trust Policy on a role
 
 Least privilege means granting the minimum permissions required for a task — nothing more. You applied this on Linux: you did not add your deploy user to the `sudo` group (all permissions), you created a sudoers drop-in file granting exactly `NOPASSWD: /bin/systemctl restart myapp`.
 
-The same discipline applies in the cloud:
+Start from the API calls your program actually makes. An image resizer that knows the source key can use `s3:GetObject` on `arn:aws:s3:::uploads/originals/*` and `s3:PutObject` on `arn:aws:s3:::processed/thumbs/*`. Neither permission should apply to unrelated buckets. `s3:*` on `*` can include changing bucket policies and deleting objects.
 
-| Wrong (too permissive) | Right (least privilege) |
-|------------------------|------------------------|
-| Attach `AdministratorAccess` to the web server role | Attach a policy allowing only `s3:GetObject` on the specific bucket the app reads from |
-| Grant `s3:*` on `*` for an image resizer | Grant `s3:GetObject` on the source bucket and `s3:PutObject` on the destination bucket |
-| IAM user with permanent access keys and no MFA | IAM role assumed by the service — temporary credentials, no keys to leak |
-| Developers have production database credentials | Developers assume a read-only role for debugging — temporary access, audited |
+A second service, Amazon DynamoDB, stores items (records) in tables. The orders API in the exercise calls `PutItem`. That operation can **replace** an existing item with the same key. If the business rule is insert-only, use a conditional write such as `attribute_not_exists(orderId)` for a table keyed by `orderId`. An app-side condition alone does not constrain a malicious caller who can issue its own PutItem request.
 
-| Linux Equivalent | Cloud IAM |
-|-----------------|-----------|
-| Linux user | IAM User / GCP Service Account / Azure AD User |
-| Linux group | IAM Group / Google Group / Azure AD Group |
-| `chmod 640` | IAM Policy with specific Actions and Resources |
-| `sudo` | IAM Role Assumption (STS AssumeRole) |
-| `/etc/sudoers` | IAM Trust Policy |
-| `!` prefix in `/etc/shadow` (locked account) | IAM user with no policies attached (no permissions) |
+If you encounter an unexpected denial, check the session ARN, operation, exact resource ARN and applicable conditions before broadening anything. For a photo download, the app must also verify that the signed-in customer owns the photo: thousands of customers may share one backend role.
 
 <InlineCheck id="iam-q6" />
 
@@ -197,7 +151,7 @@ The same discipline applies in the cloud:
   title="Design a Least-Privilege IAM Policy for a Web Application"
   difficulty="Intermediate"
   scenario="Your web application needs two specific permissions: it must read user-uploaded images from an S3 bucket called 'user-uploads', and it must write records to a DynamoDB table called 'orders'. The application runs on EC2 instances with an IAM role. Your task is to design the IAM policy using least privilege — no more permissions than the application needs."
-  objective="By the end of this exercise, you will be able to map Linux permissions concepts to IAM policies, identify over-permissive grants, write a principle-of-least-privilege policy, and explain role assumption as the cloud equivalent of sudo."
+  objective="Write one statement per resource, distinguish object and table ARNs, and explain how the app obtains a session."
   steps={[
     {
       step: 1,
@@ -216,23 +170,23 @@ The same discipline applies in the cloud:
     },
     {
       step: 4,
-      description: "Write the policy structure in plain language (not JSON): Effect=Allow, Action=[s3:GetObject, dynamodb:PutItem], Resource=[specific bucket ARN, specific table ARN]. Map each field to its Linux equivalent.",
-      command: "# Effect=Allow → chmod +x (grant); Action → operation (read/write); Resource → the specific file (config.txt)"
+      description: "Write two Allow statements. Assume the entire bucket holds only the images the app needs and the table is in us-east-1. Which ARN ends in /*?",
+      command: "# s3:GetObject on arn:aws:s3:::user-uploads/* | dynamodb:PutItem on arn:aws:dynamodb:us-east-1:123456789012:table/orders",
     },
     {
       step: 5,
       description: "Explain why the EC2 instance should use an IAM Role (not hardcoded access keys) and how role assumption is like sudo.",
-      command: "# Role = temporary credentials, auto-rotated, no keys to leak. sudo = temporary elevation, audited, no password stored in scripts."
+      command: "# Role credentials expire and refresh automatically. They remain sensitive. Trust controls assumption; permissions control actions.",
     }
   ]}
 >
   <ScenarioQuestion
     question="You are writing an IAM policy for the web application. A teammate suggests using s3:* and dynamodb:* (wildcard actions) on all resources to avoid future permission errors as the application grows. What is wrong with this approach from a least-privilege perspective, and what specific harm could result if the application server is compromised?"
-    answer="Wildcard actions on all resources violate the least-privilege principle by granting far more access than the application needs. s3:* includes actions like s3:DeleteBucket, s3:PutBucketPolicy, and s3:DeleteObject — an application that only reads images has no reason to delete buckets or change bucket policies. dynamodb:* includes DeleteTable, which could drop the entire orders table. If an attacker compromises the application server — through a code injection vulnerability, a dependency with a backdoor, or a stolen credential — they inherit all permissions the server has. With least-privilege permissions, a compromised server can read images and write orders, which is damaging but bounded. With wildcard permissions, the same attacker can delete all data, exfiltrate every record in every DynamoDB table, and destroy every S3 bucket in the account. The cost of being precise about permissions at authoring time is much lower than the cost of recovering from a wide-scope breach."
+    answer="The service needs only GetObject for the uploads and PutItem for orders. Service-wide wildcards also include deletion and policy changes that could affect unrelated resources. Even the narrow role can read private images or replace orders, so protect its credentials and enforce application-level checks."
   />
   <ScenarioQuestion
-    question="You are explaining to a developer why the EC2 instance should use an IAM Role instead of a hardcoded access key stored in an environment variable. The developer argues that an environment variable is just as secret as a role — neither is visible in the code. What are two specific security properties of IAM Role assumption that environment variable credentials do not have, and how does the $47,000 billing incident in the lesson overview illustrate the difference?"
-    answer="IAM Roles provide temporary credentials and automatic rotation, two properties that hardcoded access keys fundamentally lack. Role credentials expire automatically — typically after one hour — so even if they are leaked in an application log, a stack trace, or a memory dump, they stop working without any manual intervention. Environment variable access keys are permanent until a human explicitly rotates them, which means a leaked key remains valid indefinitely. The second property is scope limitation through Trust Policy: only specific services or identities can assume a role, so the credentials cannot be used from an attacker's laptop even if the key values are known. The $47,000 incident illustrates the consequences of both missing properties: the access key was permanent (it remained valid all weekend with no expiration), and it was scoped with AdministratorAccess rather than least-privilege actions, so the bot could launch any EC2 instance type in any quantity. Role credentials with a scoped policy would have expired after an hour and could not create EC2 instances at all."
+    question="Why use a VM role instead of a permanent key in an environment variable? Does the trust policy prevent misuse of stolen session credentials from elsewhere?"
+    answer="The SDK can refresh expiring credentials without deploying a permanent secret. An environment variable is just a delivery method; it does not determine lifetime. The trust policy controls who obtains the session, not where stolen credentials can be presented. Narrow permissions reduce potential harm even before credentials expire."
   />
   <VerificationChecklist
     title="Verify Your Understanding"
@@ -250,7 +204,7 @@ The same discipline applies in the cloud:
       {
         id: "cld-05-role",
         label: "Can explain why IAM Role Assumption is like sudo (temporary, audited, controlled by Trust Policy)",
-        hint: "sudo: temporary UID escalation, logged to auth.log, controlled by /etc/sudoers. AssumeRole: temporary credentials (expire in 1h), logged to CloudTrail, controlled by Trust Policy."
+        hint: "sudo runs a command as another user. STS issues expiring credentials. Check trust for session issuance and CloudTrail for the event."
       },
       {
         id: "cld-05-least-privilege",
@@ -268,10 +222,10 @@ The same discipline applies in the cloud:
     {
       title: "IAM Concepts",
       items: [
-        { command: "IAM User", description: "Human or app identity with long-term credentials. Linux equivalent: useradd. AWS IAM User, GCP Service Account, Azure AD User." },
-        { command: "IAM Group", description: "Batch permission assignment. Linux equivalent: groupadd + usermod -aG. AWS IAM Group, GCP Google Group, Azure AD Group." },
-        { command: "IAM Policy", description: "JSON document defining Effect/Action/Resource. Linux equivalent: chmod/chown on specific files." },
-        { command: "IAM Role", description: "Assumable identity with temporary credentials. Linux equivalent: sudo (temporary escalation, audited)." },
+        { command: "IAM User", description: "AWS identity that may have long-lived credentials. Prefer federated sign-in for people." },
+        { command: "IAM Group", description: "Batch permission assignment to IAM users, like Linux group membership." },
+        { command: "IAM Policy", description: "Statement matching actions, resources and conditions; grants or denies access." },
+        { command: "IAM Role", description: "Assumable identity with temporary session credentials, not necessarily elevated." },
         { command: "Trust Policy", description: "Controls who can assume a role. Linux equivalent: /etc/sudoers (controls who can sudo to what)." }
       ]
     },
@@ -297,12 +251,11 @@ The same discipline applies in the cloud:
   ]}
 />
 
-<InlineCheck id="iam-q8" />
 
 export const quiz = [
   {
     id: "iam-q1",
-    question: "A new developer joins the team. The IAM group Developers has the correct policies attached. What is the single operation needed to grant her the right access?",
+    question: "A developer already has an AWS IAM user. The Developers IAM group has the required policies. Which single operation grants her those group permissions?",
     options: [
       "Create an IAM policy listing her specific permissions and attach it to her user",
       "Add her IAM user to the Developers group",
@@ -314,63 +267,63 @@ export const quiz = [
   },
   {
     id: "iam-q2",
-    question: "An IAM policy has Effect=Allow, Action=s3:GetObject, Resource=arn:aws:s3:::company-reports/*. What Linux permission concept does this most closely resemble?",
+    question: "An AWS role has only Allow s3:GetObject on arn:aws:s3:::company-reports/*. With no other policies or encryption permissions needed, what can the role session do?",
     options: [
-      "sudo, because it grants elevated temporary access to a specific resource",
-      "chmod 640 on a specific file, because it defines who can do what (read) on a specific resource",
-      "useradd, because it creates a new identity with credentials",
-      "chown, because it changes the owner of a cloud resource",
+      "List every key in the bucket but not read the files",
+      "Read a known object key, but not list the bucket",
+      "Replace a file because its name matches the wildcard",
+      "Read every bucket in the account",
     ],
     correctIndex: 1,
-    explanation: "An IAM policy specifies who (the principal the policy is attached to) can do what (s3:GetObject means read an object) on which resource (the specific S3 bucket ARN). This maps directly to chmod 640 on a file: it defines read access to a specific resource for a specific identity. sudo is the analog for IAM Role assumption, not policy attachment.",
+    explanation: "The wildcard covers keys in one bucket. Listing requires s3:ListBucket on the bucket itself, and uploading requires a different action.",
   },
   {
     id: "iam-q3",
     question: "When a developer uses aws sts assume-role to get temporary credentials, which three properties make this analogous to Linux sudo?",
     options: [
       "The credentials are permanent, audited by CloudTrail, and controlled by the IAM user policy",
-      "The credentials are temporary (expire after 1 hour), audited by CloudTrail, and controlled by a Trust Policy on the role",
+      "The credentials expire, assumption is auditable in CloudTrail, and role trust controls who can assume it",
       "The credentials are temporary, stored in /etc/sudoers, and require a password each time",
       "The credentials are permanent, stored in ~/.aws/credentials, and limited to one action type",
     ],
     correctIndex: 1,
-    explanation: "IAM Role assumption mirrors sudo in three ways: the credentials are temporary (they expire, just as sudo's privilege escalation ends after the command), every assume-role call is logged to AWS CloudTrail (just as sudo logs to /var/log/auth.log), and a Trust Policy on the role controls which principals can assume it (just as /etc/sudoers controls which users can run which commands as root).",
+    explanation: "Trust controls session issuance. STS issues expiring credentials and CloudTrail records the assumption. Unlike sudo, these credentials can authorize multiple remote requests.",
   },
   {
     id: "iam-q4",
-    question: "A developer committed AWS access keys to a public repository with AdministratorAccess. A bot scraped the keys within 30 seconds. What specific property of AdministratorAccess explains why the resulting bill was $47,000?",
+    question: "Why can a leaked AWS key with AdministratorAccess cause compute charges even if the application only reads images?",
     options: [
-      "AdministratorAccess grants access to all services in all AWS regions with no resource scope restrictions",
+      "The policy broadly allows actions including launching EC2 instances, subject to other controls and quotas",
       "AdministratorAccess grants access only to EC2, but EC2 instances are expensive to run",
       "AdministratorAccess has a 30-day expiration that the bot exploited before rotation",
       "AdministratorAccess bypasses billing alerts and spending caps",
     ],
     correctIndex: 0,
-    explanation: "AdministratorAccess grants permission to perform any action on any resource in the entire AWS account. With these keys, the bot could launch the most powerful EC2 instance types in any region in unlimited quantities, creating crypto-mining capacity that billed at full on-demand rates all weekend. If the keys had been scoped to only the specific actions the developer needed, the bot's capability would have been limited to those specific actions, not unrestricted EC2 provisioning.",
+    explanation: "A key can authorize more than the code normally requests. An administrator policy includes VM provisioning. A role limited to reading images would not grant that action.",
   },
   {
     id: "iam-q5",
-    question: "An EC2 instance needs to read from an S3 bucket. Which approach follows IAM best practices?",
+    question: "An EC2 app reads known S3 object keys. Which approach avoids deploying long-lived credentials and restricts its permissions?",
     options: [
       "Hardcode the access key and secret in environment variables on the instance",
       "Store the access key in a .env file committed to the repository",
-      "Attach an IAM Role to the EC2 instance with a policy allowing only s3:GetObject on the specific bucket",
+      "Use an EC2 role granting s3:GetObject on the required object ARNs",
       "Create a shared IAM user with S3 access and distribute the keys to all instances that need them",
     ],
     correctIndex: 2,
-    explanation: "IAM Roles attached to EC2 instances provide temporary credentials that the AWS SDK automatically retrieves and rotates. No access key is stored anywhere on the instance. This follows least privilege (only s3:GetObject on a specific bucket) and eliminates the risk of credentials being leaked in environment variables, repository commits, or log files. Roles also cannot be used from outside the specific instance that assumed them, limiting the blast radius if the instance is compromised.",
+    explanation: "The SDK can fetch and refresh temporary credentials from the role. These credentials still require protection and may be usable away from the instance if disclosed.",
   },
   {
     id: "iam-q6",
     question: "An IAM policy for an image resizer grants s3:* on * (all actions on all resources). The application only needs to read from one S3 bucket and write to another. What specific harm becomes possible if the application server is compromised?",
     options: [
       "The attacker can only read and write to the two S3 buckets the application uses",
-      "The attacker can delete any S3 bucket in the account, exfiltrate data from all buckets, and change bucket policies",
+      "The broad grant could allow unrelated object reads, deletions and bucket policy changes",
       "The attacker gains access to EC2 and RDS resources because S3 permissions escalate automatically",
       "The attacker can create new IAM users, since s3:* includes IAM management actions",
     ],
     correctIndex: 1,
-    explanation: "s3:* includes s3:DeleteBucket, s3:PutBucketPolicy, s3:DeleteObject, s3:GetObject on every bucket in the account. An attacker with these credentials can delete all buckets, exfiltrate data from every bucket, and change bucket policies to make data public. Least privilege would restrict the policy to s3:GetObject on the source bucket ARN and s3:PutObject on the destination bucket ARN, limiting the attacker to exactly those two operations.",
+    explanation: "Service wildcards include destructive and administrative actions, subject to other controls. Grant GetObject on source objects and PutObject on destination objects instead.",
   },
   {
     id: "iam-q7",
@@ -382,7 +335,7 @@ export const quiz = [
       "The AWS Organizations SCP; equivalent to PAM configuration",
     ],
     correctIndex: 1,
-    explanation: "The Trust Policy is a separate JSON document attached to the role that declares which principals (IAM users, services like ec2.amazonaws.com, or other accounts) can call sts:AssumeRole to assume it. This is directly equivalent to /etc/sudoers: both are declarations of identity-based access control that specify who can temporarily become a different identity. Without being listed in the Trust Policy, no principal can assume the role regardless of their IAM permissions.",
+    explanation: "A role trust policy specifies trusted principals and conditions. Caller-side permission may also be needed. Permission policies on the role instead describe what an issued session can do.",
   },
   {
     id: "iam-q8",
@@ -406,6 +359,6 @@ export const quiz = [
       "Using an IAM user with AdministratorAccess for all deployments",
     ],
     correctIndex: 1,
-    explanation: "IAM Role assumption via sts:AssumeRole is the cloud equivalent of sudo. Both are temporary privilege escalations: sudo gives you root UID for the duration of a command, and assume-role gives you temporary credentials (expiring in 1 hour by default) for the role's permissions. Both are audited (auth.log vs CloudTrail) and controlled by a policy that specifies who is allowed to escalate (sudoers vs Trust Policy).",
+    explanation: "Both can authorize temporary work as another identity. A role session grants temporary API credentials, not a new local UID. The session may grant more or less than the caller normally has.",
   },
 ]
