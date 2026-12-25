@@ -13,7 +13,7 @@ tags: ["cloud", "cheat-sheet", "aws", "gcp", "azure", "reference"]
 
 ## Overview
 
-All cloud concepts, service mappings, and mental models from this module in one place. Use this as a reference when you encounter cloud service names in documentation, job postings, or team conversations.
+Use this during a design review or incident. For each component, identify who patches it, what can fail together and which operation a user needs to complete. The service names below are starting points, not interchangeable configurations.
 
 ## Cloud Concepts
 
@@ -23,11 +23,11 @@ All cloud concepts, service mappings, and mental models from this module in one 
       title: "Cloud Concepts (Lesson 1)",
       items: [
         { command: "IaaS (Infrastructure as a Service)", description: "You manage: OS, runtime, application. Provider manages: hardware, hypervisor, physical networking. Examples: EC2, Compute Engine, Azure VMs. Think: renting a server.", example: "EC2 instance — you SSH in and install whatever you want" },
-        { command: "PaaS (Platform as a Service)", description: "You manage: application code. Provider manages: OS, runtime, scaling, patching. Examples: ECS Fargate, Cloud Run, Azure Container Apps. Think: just run your container.", example: "Cloud Run — give it a Docker image, it handles scaling" },
+        { command: "PaaS (Platform as a Service)", description: "Provider maintains the platform. You still configure the deployment and patch dependencies in your image. Examples: ECS with Fargate, Cloud Run, Azure Container Apps." },
         { command: "SaaS (Software as a Service)", description: "You manage: your data and configuration. Provider manages: everything else including the application. Examples: Gmail, GitHub, Datadog." },
         { command: "Region", description: "A physical geographic location (data center cluster). Examples: us-east-1 (AWS Virginia), us-central1 (GCP Iowa), eastus (Azure Virginia). Choosing regions affects latency and data residency." },
-        { command: "Availability Zone (AZ)", description: "Isolated failure domain within a region — separate power, cooling, and networking. Multiple AZs per region. Deploying across AZs gives high availability (HA)." },
-        { command: "Multi-AZ deployment", description: "Run instances in two or more AZs. If one AZ fails, the others keep serving traffic. The load balancer routes around the failure automatically. Cost: 2x instances." },
+        { command: "Availability Zone (AZ)", description: "One or more facilities designed to isolate failures of power, cooling and connectivity within a region." },
+        { command: "Multi-AZ deployment", description: "Keep a complete path through a second zone. Check health detection, spare capacity, database promotion and retries. Neither cost nor downtime is fixed.", example: "At 80 orders/s, two zones each capable of 50/s leave a deficit of 30/s after one fails." },
       ]
     }
   ]}
@@ -42,12 +42,11 @@ All cloud concepts, service mappings, and mental models from this module in one 
     {
       title: "Compute Services (Lesson 2)",
       items: [
-        { command: "Virtual Machines (VMs)", description: "Full OS, SSH access, you install everything. AWS: EC2. GCP: Compute Engine. Azure: Azure VMs. Use when: you need OS-level control, custom kernel, or are lifting-and-shifting existing apps.", example: "ssh -i key.pem ec2-user@<public-ip>" },
-        { command: "Managed Containers", description: "Run Docker images without managing the host OS or Kubernetes cluster. AWS: ECS Fargate. GCP: Cloud Run. Azure: Container Apps. Use when: you have a containerized app and want to skip ops.", example: "gcloud run deploy my-app --image gcr.io/project/my-app:latest" },
-        { command: "Serverless Functions", description: "Per-invocation billing. No idle cost. Event-driven. Cold start penalty. AWS: Lambda. GCP: Cloud Functions. Azure: Azure Functions. Use when: infrequent events, background tasks, webhook handlers.", example: "aws lambda invoke --function-name my-fn output.json" },
-        { command: "When to use VMs", description: "Need SSH access, custom OS config, legacy apps, stateful workloads. Higher ops burden. Predictable workloads where reserved pricing saves money." },
-        { command: "When to use Managed Containers", description: "Containerized apps with variable traffic. Less ops overhead than VMs. No kernel access needed. Startup in seconds, not minutes." },
-        { command: "When to use Serverless", description: "Spiky or infrequent workloads. Background processing. Event handlers. Short-lived operations (< 15 minutes). Cannot maintain persistent connections." },
+        { command: "Virtual machine", description: "Own guest kernel on virtual hardware. Choose for kernel control. Patch the guest and test boot and recovery. AWS EC2, Google Compute Engine, Azure VMs." },
+        { command: "Managed container", description: "Ship a process image. Check the listening port, health probes, task count and scaling. AWS ECS on Fargate, Google Cloud Run, Azure Container Apps." },
+        { command: "Function", description: "Register a handler for events. On-demand AWS Lambda bills requests and execution duration, with up to 15 minutes per standard invocation. Google Cloud Run functions and Azure Functions have plan or trigger-specific limits." },
+        { command: "Cost comparison", description: "Compare billed memory-time and request charges with provisioned task resources over the same period. Include gateways, storage, transfer and minimum capacity.", example: "50 uploads at 2 s and 0.5 GB each → 50 GB-seconds, plus request charges." },
+        { command: "Scale to zero", description: "No minimum running workers. First work after idle may pay startup latency. Some container platforms support this too." },
       ]
     }
   ]}
@@ -62,16 +61,19 @@ All cloud concepts, service mappings, and mental models from this module in one 
     {
       title: "Cloud Networking (Lesson 3)",
       items: [
-        { command: "VPC (Virtual Private Cloud)", description: "Your isolated private network in the cloud. Maps to: docker network create. You define the IP range (CIDR), subnets, and routing. AWS: VPC. GCP: VPC Network. Azure: Virtual Network.", example: "10.0.0.0/16 — gives 65,536 IPs for your cloud network" },
-        { command: "Public Subnet", description: "Subnet with a route to the Internet Gateway. Resources here get public IPs and are internet-reachable. Use for: load balancers, bastion hosts. Maps to: Docker host network." },
-        { command: "Private Subnet", description: "No route to the internet. Resources here are not directly reachable from outside. Use for: databases, app servers, internal services. Maps to: Docker bridge network (internal)." },
-        { command: "Load Balancer", description: "Distributes incoming traffic across multiple compute instances. Handles health checks — removes unhealthy instances automatically. Maps to: nginx upstream block. AWS: ALB. GCP: Cloud Load Balancing. Azure: Azure Load Balancer." },
-        { command: "Security Group", description: "Stateful firewall rules at the instance level. Allow rule = traffic passes. Default: deny all inbound, allow all outbound. Maps to: iptables rules. Return traffic is automatically allowed (stateful).", example: "Allow port 443 from 0.0.0.0/0 — HTTPS from anywhere" },
-        { command: "DNS", description: "Translates domain names to IP addresses. Cloud DNS integrates with your VPC for private hostnames. AWS: Route 53. GCP: Cloud DNS. Azure: Azure DNS. Maps to: CoreDNS from Phase 3." },
+        { command: "Virtual private network boundary", description: "AWS Virtual Private Cloud (VPC) and Azure Virtual Network: regional. Google Cloud VPC: global. Routes decide where packets go; firewalls decide which may pass." },
+        { command: "Subnet", description: "An address range. AWS subnets are zonal, Azure and Google Cloud subnets regional. A /24 contains 256 IPv4 addresses before reservations." },
+        { command: "Public AWS subnet", description: "Direct internet gateway route. Direct IPv4 access also needs a public address mapping, firewall permission and a listener." },
+        { command: "Private AWS subnet", description: "No direct internet gateway route. Outbound IPv4 can use network address translation (NAT). Use separate rules to restrict internal clients." },
+        { command: "HTTP load balancer", description: "Accepts a client connection and opens a backend connection. AWS Application Load Balancer, Google Application Load Balancer, Azure Application Gateway. Azure Load Balancer instead operates at the transport layer." },
+        { command: "AWS security group", description: "Stateful allow rules on network interfaces. Replies are allowed automatically. Each new connection needs its own permitted path.", example: "Browser to ALB:443; ALB to app:80; app to PostgreSQL:5432." },
+        { command: "DNS", description: "A resolver looks up names using records published through services like Route 53, Cloud DNS or Azure DNS. A successful lookup does not prove connectivity." },
       ]
     }
   ]}
 />
+
+<InlineCheck id="cloud-ref-q3" />
 
 ## Cloud Storage
 
@@ -80,12 +82,10 @@ All cloud concepts, service mappings, and mental models from this module in one 
     {
       title: "Cloud Storage (Lesson 4)",
       items: [
-        { command: "Block Storage", description: "Raw storage volume attached to one instance at a time. Behaves like a physical disk — format it, mount it, use it as a filesystem. AWS: EBS. GCP: Persistent Disk. Azure: Azure Disk Storage. Maps to: docker volume.", example: "mkfs.ext4 /dev/xvdf && mount /dev/xvdf /data" },
-        { command: "Object Storage", description: "HTTP-accessible key-value store. No filesystem — store and retrieve files via URL. Globally unique bucket names. No size limit per bucket. AWS: S3. GCP: Cloud Storage. Azure: Azure Blob Storage. No Docker equivalent — cloud-native concept.", example: "aws s3 cp myfile.zip s3://my-bucket/myfile.zip" },
-        { command: "File Storage (Shared NFS)", description: "Network filesystem mounted simultaneously by many instances. Shared state across compute fleet. AWS: EFS. GCP: Filestore. Azure: Azure Files. Maps to: NFS volume mount from Phase 2.", example: "mount -t nfs4 fs-xxxx.efs.region.amazonaws.com:/ /mnt/efs" },
-        { command: "When to use Block Storage", description: "Database data files, OS root volumes, single-instance workloads needing low-latency disk I/O. Can only attach to one instance at a time." },
-        { command: "When to use Object Storage", description: "Static files, backups, logs, media, data lake. High durability (11 nines). Cheap at scale. HTTP API, not filesystem. No concurrency issues." },
-        { command: "When to use File Storage", description: "Shared config, shared uploads, legacy apps that need a real filesystem path accessible from multiple instances. More expensive than object storage." },
+        { command: "Block: read or write at an offset", description: "Attach a virtual disk, usually to one VM. A filesystem supplies paths and flushes for database files. AWS EBS, Google Persistent Disk, Azure Managed Disks.", example: "A Docker volume usually exposes a directory, not a raw device." },
+        { command: "Object: GET or PUT a key", description: "Store independent photos, PDFs and backups via HTTP. AWS S3, Google Cloud Storage, Azure Blob Storage. Coordinate competing writes to one key.", example: "Record photos/42.jpg in the database so every authorized worker can fetch it." },
+        { command: "File: open a shared path", description: "Mount a common directory tree over a file-sharing protocol such as NFS or SMB. AWS EFS, Google Filestore, Azure Files. Check caching and locking behavior." },
+        { command: "Durability vs availability", description: "S3 Standard targets 11 nines of annual object durability. Bytes can survive an outage while inaccessible. Replication alone does not undo a delete; test restores." },
       ]
     }
   ]}
@@ -100,12 +100,11 @@ All cloud concepts, service mappings, and mental models from this module in one 
     {
       title: "IAM — Identity and Access Management (Lesson 5)",
       items: [
-        { command: "IAM Users", description: "Long-lived identity for a human. Has credentials (password + access keys). Maps to: Linux user account. Best practice: avoid long-lived access keys — use roles instead.", example: "alice is an IAM user; she logs in to the console or uses aws-cli" },
-        { command: "IAM Groups", description: "Collection of users that share the same permissions. Maps to: Linux groups. Attach policies to groups, not individual users — easier to manage at scale.", example: "developers group → has AdministratorAccess policy; operators group → has ReadOnlyAccess" },
-        { command: "IAM Policy", description: "JSON document that defines who can do what on which resource. Maps to: chmod/chown — defines allowed actions. Policies are attached to users, groups, or roles.", example: '{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::my-bucket/*"}' },
-        { command: "IAM Role", description: "Temporary identity that can be assumed by services or humans. Maps to: sudo — temporary privilege escalation. Roles have no credentials — they generate temporary tokens on assumption.", example: "EC2 instance assumes a role to read from S3 — no access keys stored on disk" },
+        { command: "AWS IAM users and groups", description: "Users may have long-lived credentials. Group policies grant permissions to members. Prefer central sign-in and short-lived sessions for people." },
+        { command: "AWS permission policy", description: "Match the action, resource and conditions. Check other applicable policies. Without a grant, access is implicitly denied; an applicable explicit Deny wins.", example: "GetObject uses an object ARN ending in a key or pattern. ListBucket uses the bucket ARN itself." },
+        { command: "AWS role", description: "Trust policy: who may obtain a session? Permission policies: what can it do? Temporary credentials can still leak; never log them.", example: "aws sts get-caller-identity reports the CLI principal, which may differ from the app." },
         { command: "Service Accounts / Managed Identity", description: "Identity for an application (not a human). AWS: IAM Role for EC2/ECS. GCP: Service Account. Azure: Managed Identity. Allows apps to call cloud APIs without storing credentials in code." },
-        { command: "Least Privilege", description: "Start with no permissions. Add only what is required for the specific task. Never use AdministratorAccess in production. Audit and reduce permissions regularly. The most violated security principle in cloud.", example: "Instead of s3:* on *, use s3:GetObject on arn:aws:s3:::specific-bucket/*" },
+        { command: "Least privilege", description: "Grant only the actions and resource ranges needed. A service identity does not identify the individual customer; enforce ownership in your application.", example: "s3:GetObject on arn:aws:s3:::shop/uploads/* instead of s3:* on *" },
       ]
     }
   ]}
@@ -113,25 +112,21 @@ All cloud concepts, service mappings, and mental models from this module in one 
 
 <InlineCheck id="cloud-ref-q6" />
 
-## Service Mapping Reference
+## From architecture to evidence
 
-| Layer | Docker / Linux | AWS | GCP | Azure |
-|-------|---------------|-----|-----|-------|
-| Compute (IaaS) | docker run | EC2 | Compute Engine | Azure VMs |
-| Compute (PaaS) | docker compose | ECS Fargate | Cloud Run | Container Apps |
-| Serverless | (no equivalent) | Lambda | Cloud Functions | Azure Functions |
-| Network | docker network | VPC | VPC Network | Virtual Network |
-| Subnet | --subnet | Subnet | Subnet | Subnet |
-| Load Balancer | nginx upstream | ALB | Cloud Load Balancing | Azure Load Balancer |
-| Object Storage | (no equivalent) | S3 | Cloud Storage | Azure Blob Storage |
-| Block Storage | docker volume | EBS | Persistent Disk | Azure Disk Storage |
-| File Storage | NFS mount | EFS | Filestore | Azure Files |
-| Identity | Linux user | IAM User | Cloud IAM | Azure AD User |
-| Permission | chmod/chown | IAM Policy | IAM Role | RBAC Role |
-| Role Assume | sudo | IAM Role Assume | Service Account | Managed Identity |
+The load balancer reports two healthy targets, yet checkout is failing. Before revealing the next observation, predict what each one rules out. A **metric** is a numerical measurement over time, a **log** is a record of an event, and a **trace** links timed operations for a request.
 
-<Callout type="tip">
-**What's Next:** You now understand infrastructure as code and cloud concepts. In the next module, you will learn to monitor all of this with Prometheus and Grafana — turning running infrastructure into observable systems. You will see how the same containers, networks, and services you have built throughout this course emit metrics that reveal exactly what is happening inside them at runtime.
+<Walkthrough title="Healthy servers, failed invoice downloads" steps={[
+  {label: 'Measure', value: '30 failures / 100 requests', detail: 'During one minute, 30% of invoice downloads returned an error. Both targets pass /ready. That check may never read an invoice.'},
+  {label: 'Locate', value: 'Request 42 · S3 AccessDenied', detail: 'A matching application log records the failed operation as GetObject. The service received an answer from storage. A missing internet route is unlikely to explain that answer.'},
+  {label: 'Compare', value: 'old role: OK · new role: denied', detail: 'A trace links the failing HTTP request to its storage call. Compare session identity and key prefix between successes and failures before changing permissions.'},
+  {label: 'Test', value: 'bucket ARN vs object ARN', detail: 'The new policy grants GetObject only on the bare bucket ARN. Correct it to the required object prefix, repeat an authorized read and verify that unrelated keys remain denied.'}
+]} />
+
+The 30% figure alone didn't identify the cause. The log and trace narrowed the question; the policy comparison and targeted test could confirm it. Keep individual request IDs in logs or traces, not metric labels, to avoid creating a separate time series per request. Never record signed URLs or session secrets.
+
+<Callout type="tip" title="Next: observability">
+Start with one user-facing question: what fraction of invoice downloads succeeded in the last five minutes? Count successes and attempts separately. The next module uses Prometheus to collect measurements and Grafana to explore them. A VM's CPU graph alone cannot answer that question.
 </Callout>
 
 export const quiz = [
@@ -149,7 +144,7 @@ export const quiz = [
   },
   {
     id: "cloud-ref-q2",
-    question: "Which compute service is described as 'per-invocation billing with no idle cost and event-driven execution'?",
+    question: "Which compute model accepts a short event handler, as in standard on-demand AWS Lambda, rather than requiring you to maintain a listening server?",
     options: [
       "Virtual Machines (EC2, Compute Engine, Azure VMs)",
       "Managed Containers (ECS Fargate, Cloud Run, Container Apps)",
@@ -157,11 +152,11 @@ export const quiz = [
       "Kubernetes clusters (EKS, GKE, AKS)",
     ],
     correctIndex: 2,
-    explanation: "Serverless functions bill per invocation (each function call), have no idle cost because they scale to zero when not running, and are triggered by events. AWS Lambda, GCP Cloud Functions, and Azure Functions are the three major serverless offerings. This model is cost-effective for infrequent or spiky workloads but expensive for constant traffic.",
+    explanation: "A function runs in response to an event. On-demand Lambda charges for requests and execution duration. Costs for related services and provisioned capacity are separate.",
   },
   {
     id: "cloud-ref-q3",
-    question: "According to the service mapping table, what is the cloud equivalent of docker network create?",
+    question: "Which services define the logical cloud networks that contain subnets and routes?",
     options: [
       "Load Balancer (ALB, Cloud Load Balancing, Azure Load Balancer)",
       "VPC (AWS), VPC Network (GCP), Virtual Network (Azure)",
@@ -169,11 +164,11 @@ export const quiz = [
       "Subnet (AWS, GCP, Azure)",
     ],
     correctIndex: 1,
-    explanation: "The lesson's service mapping table explicitly maps docker network create to the VPC layer: VPC on AWS, VPC Network on GCP, and Virtual Network on Azure. A Docker bridge network and a cloud VPC both create isolated private networks where internal resources can communicate and external traffic must be explicitly allowed.",
+    explanation: "AWS VPCs and Azure VNets are regional, while Google Cloud VPCs are global. Firewalls filter traffic; load balancers distribute it.",
   },
   {
     id: "cloud-ref-q4",
-    question: "Which storage service has no Docker equivalent and is described as a cloud-native concept in this module?",
+    question: "Which storage interface lets an authorized browser retrieve an invoice by key over HTTP without mounting a filesystem?",
     options: [
       "Block Storage (EBS, Persistent Disk, Azure Disk Storage)",
       "File Storage (EFS, Filestore, Azure Files)",
@@ -181,7 +176,7 @@ export const quiz = [
       "Container Storage (ECR, Artifact Registry, ACR)",
     ],
     correctIndex: 2,
-    explanation: "Object storage is explicitly described as having no Docker equivalent in both the storage lesson and the cheat sheet. It stores files as key-value pairs accessible via HTTP URL with no filesystem, no mount points, and no directory structure. Block storage maps to docker volume, and file storage maps to an NFS mount, but object storage is a cloud-native pattern without a local equivalent.",
+    explanation: "An object service can serve an authorized GET directly. For a private invoice, issue a short-lived signed URL only after verifying the customer owns the order.",
   },
   {
     id: "cloud-ref-q5",
@@ -193,11 +188,11 @@ export const quiz = [
       "Each AZ is accessible only to one customer at a time",
     ],
     correctIndex: 1,
-    explanation: "An AZ is isolated in the sense that it has independent power supply, cooling systems, and network connections from other AZs in the same region. A failure in one AZ (power outage, network cut) does not affect the others because they share no single point of failure. AZs in the same region are connected by low-latency fiber for inter-AZ communication.",
+    explanation: "Zones are designed to limit shared infrastructure failures. A regional incident or common software defect can still affect multiple zones.",
   },
   {
     id: "cloud-ref-q6",
-    question: "According to the IAM section, what is the best practice for services that need to call cloud APIs, as opposed to human users?",
+    question: "How should backend services obtain a cloud identity without distributing permanent keys?",
     options: [
       "Create a shared IAM user with long-lived access keys distributed to all services",
       "Use IAM Roles (AWS), Service Accounts (GCP), or Managed Identities (Azure) for service identities",
@@ -205,23 +200,23 @@ export const quiz = [
       "Use the root account credentials stored in the application's environment variables",
     ],
     correctIndex: 1,
-    explanation: "IAM Roles, Service Accounts, and Managed Identities are the identity constructs for non-human service identities. They provide temporary credentials that auto-rotate, require no long-lived keys stored in application config, and can be scoped with least-privilege policies. Long-lived keys for services violate best practices because they do not expire and are frequently leaked in logs, environment dumps, or repository commits.",
+    explanation: "Use a scoped workload identity with platform-provided temporary credentials. Google service accounts can also have long-lived keys, so choose keyless authentication rather than downloading a key.",
   },
   {
     id: "cloud-ref-q7",
-    question: "Multi-AZ deployment is described as costing '2x instances'. What benefit does this provide in exchange for the cost?",
+    question: "An API has healthy instances in two zones behind a load balancer, with enough remaining capacity and a working database. What does the second zone provide during a zone outage?",
     options: [
       "Twice the CPU and memory performance for latency-sensitive workloads",
       "Automatic data replication across two cloud providers simultaneously",
-      "High availability: if one AZ fails, the load balancer routes all traffic to the healthy AZ",
+      "After failure detection, new requests can be directed to the surviving zone",
       "Reduced per-instance cost through bulk pricing for two instances",
     ],
     correctIndex: 2,
-    explanation: "Running instances in two or more AZs behind a load balancer means that when one AZ experiences a hardware or power failure, the load balancer's health checks detect the failing instances and route all traffic to instances in the healthy AZ. Users experience no downtime beyond the few seconds for health checks to mark the failed targets as unhealthy. The cost is running twice as many instances, but the benefit is eliminating the entire class of single-AZ hardware failures as a source of user-facing downtime.",
+    explanation: "Health checks allow routing away from failed targets. In-flight requests may still fail, and the remaining zone must support the workload and its dependencies.",
   },
   {
     id: "cloud-ref-q8",
-    question: "The cheat sheet maps chmod/chown to which IAM concept?",
+    question: "Which AWS IAM construct describes allowed API operations on named resources, loosely analogous to setting file access with chmod?",
     options: [
       "IAM Role, because chmod temporarily elevates permissions",
       "IAM Group, because chmod applies permissions to a group of files",
@@ -229,6 +224,6 @@ export const quiz = [
       "Trust Policy, because chmod sets the owner of a file",
     ],
     correctIndex: 2,
-    explanation: "The cheat sheet explicitly maps chmod/chown to IAM Policy. Both define access control: chmod specifies which operations (read, write, execute) a given identity (user, group, other) can perform on a specific file. An IAM Policy specifies which actions (s3:GetObject, ec2:DescribeInstances) a principal can perform on a specific resource (identified by ARN). The structure is the same; the scope is larger in IAM.",
+    explanation: "Permission policies can allow a principal to perform a specific action on a resource. Unlike mode bits, multiple policies and request conditions can influence one decision.",
   },
 ]

@@ -7,32 +7,39 @@ lessonSlug: "05-cheat-sheet"
 order: 5
 difficulty: "Foundation"
 estimatedMinutes: 5
-prerequisites: []
+prerequisites: ["06-iac/04-modules"]
 tags: ["iac", "cheat-sheet", "opentofu", "terraform", "hcl", "reference"]
 ---
 
 ## Overview
 
-All OpenTofu commands, HCL syntax patterns, state management concepts, and module conventions from this module in one place.
+Use this after the modules lesson to review a plan. Start with the **target**: which working directory, state backend, workspace and provider account or Docker daemon? A correct plan against the wrong account is still a mistake.
 
-## IaC Concepts
+OpenTofu (`tofu`) is a fork of Terraform. Both use declarative HCL: write the outcome, rather than an imperative sequence of operations. Providers turn proposed changes into API requests. Shared concepts don't guarantee version or state compatibility.
 
-<QuickReference
-  sections={[
-    {
-      title: "IaC Concepts (Lesson 1)",
-      items: [
-        { command: "Declarative vs imperative", description: "Declarative: you describe the desired state and the tool figures out how to get there (HCL). Imperative: you write the steps to get there (bash scripts). IaC is declarative — OpenTofu computes the diff." },
-        { command: "Plan/apply cycle", description: "tofu plan: shows what will change (read-only, safe to run anytime). tofu apply: makes the changes real. Never run apply without reviewing the plan first." },
-        { command: "State file purpose", description: "terraform.tfstate is OpenTofu's memory — it maps your HCL resources to real-world infrastructure IDs. Without state, OpenTofu cannot know what it already created." },
-        { command: "Drift detection", description: "When real infrastructure diverges from state (e.g., someone deletes a container manually), tofu plan detects the drift and shows what must be re-created or updated." },
-        { command: "OpenTofu vs Terraform", description: "OpenTofu is the open-source fork of Terraform (post-BSL license change, August 2023). 'tofu' replaces 'terraform' in all commands. HCL syntax is 1:1 compatible — what you learn here works in both tools." },
-      ]
-    }
-  ]}
-/>
+## Before approving a change
+
+- `tofu init` prepares the backend, modules and provider plugins for a trusted configuration. It doesn't start the service.
+- `tofu fmt` rewrites local formatting; `tofu fmt -check` reports differences. `tofu validate` checks configuration and provider schemas, not whether a port is free.
+- `tofu plan` normally reads state, asks providers about the recorded IDs, then compares the results to desired HCL. It can contact real APIs and take a lock. It doesn't perform the proposed changes.
+- `tofu apply` by itself plans **again**. Review before confirming. `tofu plan -out=review.tfplan` saves a plan; inspect with `tofu show review.tfplan`. `tofu apply review.tfplan` treats the file as approval and **doesn't ask again**. Protect saved plans and re-plan if conditions changed.
+- `tofu destroy` proposes removal of managed objects in the selected state. Review every address. It isn't an undo button, and it doesn't delete the configuration. A future ordinary plan can propose recreating everything.
 
 <InlineCheck id="iac-ref-q1" />
+
+### Decode a resource action
+
+Read the sign on the **resource**, not just the indented attribute lines:
+
+- `+` create. Check that the intended name and port are free.
+- `~` update in place. Check which attributes change; an update can still interrupt service.
+- `-` destroy. Confirm ownership and data recovery before approving.
+- `-/+` destroy then create. `+/-` creates the replacement first; both copies need room to coexist.
+- `(known after apply)` means a result is pending. It's not a literal value or an empty string.
+
+**Predict the effect:** a plan marks `docker_container.web` with `-/+` and ends with `1 to add, 0 to change, 1 to destroy`. Will two servers be running afterward? No. One address gets a new ID. There's a gap after removal, and if creation fails there may be no server at all.
+
+<InlineCheck id="iac-ref-q4" />
 
 ## HCL Basics
 
@@ -46,12 +53,8 @@ All OpenTofu commands, HCL syntax patterns, state management concepts, and modul
         { command: `resource "type" "name" {}`, description: "Declares a managed infrastructure resource. type = provider resource type. name = your local label for referencing it.", example: `resource "docker_container" "web" {\n  name  = "my-app"\n  image = docker_image.nginx.image_id\n}` },
         { command: `variable "name" {}`, description: "Declares an input variable with type, description, default, and optional validation block", example: `variable "external_port" {\n  type    = number\n  default = 8080\n}` },
         { command: `output "name" {}`, description: "Declares a value to export from this module after apply — accessible with tofu output", example: `output "container_id" {\n  value = docker_container.web.id\n}` },
-        { command: "tofu init", description: "Downloads required providers into .terraform/ directory. Run once per new directory or after changing required_providers." },
-        { command: "tofu fmt", description: "Formats HCL files to canonical style — run before committing to version control" },
-        { command: "tofu validate", description: "Validates HCL syntax and provider schema without connecting to infrastructure — fast correctness check" },
-        { command: "tofu plan", description: "Shows what changes would be made to infrastructure. Outputs: + create, ~ update, - destroy. Always review before apply." },
-        { command: "tofu apply", description: "Applies the planned changes to real infrastructure. Prompts for confirmation unless -auto-approve is passed." },
-        { command: "tofu destroy", description: "Destroys all resources tracked in the state file. Always run after exercises to avoid leftover containers." },
+        { command: "var.external_port", description: "Read an input. A command-line -var overrides terraform.tfvars, which overrides TF_VAR_external_port and then the default." },
+        { command: "docker_image.nginx.image_id", description: "Read a provider result. A container using this expression must wait for the image ID regardless of file order." },
       ]
     }
   ]}
@@ -61,6 +64,8 @@ All OpenTofu commands, HCL syntax patterns, state management concepts, and modul
 
 ## Terraform State
 
+**Same plan, different remedy:** if Docker deleted a container and released its name, a create can restore service. If someone deleted only its state entry, a create can fail because the original still owns that name. Compare the stored ID with `docker container inspect` before deciding. For a cloud DNS record, compare the record ID, zone and live value in the provider account instead.
+
 <QuickReference
   sections={[
     {
@@ -69,43 +74,54 @@ All OpenTofu commands, HCL syntax patterns, state management concepts, and modul
         { command: "terraform.tfstate", description: "Local state file written to the working directory after tofu apply. Contains resource IDs, attributes, and metadata. Never edit by hand — use tofu state commands." },
         { command: "tofu state list", description: "Lists all resources currently tracked in state", example: "docker_container.web\ndocker_image.nginx" },
         { command: "tofu state show <resource>", description: "Shows all attributes of a specific resource as stored in state", example: "tofu state show docker_container.web" },
-        { command: "tofu state rm <resource>", description: "Removes a resource from state without destroying it in real infrastructure — use when you want OpenTofu to 'forget' a resource" },
-        { command: "tofu state mv <old> <new>", description: "Renames a resource in state — use when refactoring HCL resource names without recreating infrastructure" },
-        { command: "Remote backends", description: `Store state in a shared location instead of local files. S3: backend "s3" {}. GCS: backend "gcs" {}. Azure: backend "azurerm" {}. Required for team collaboration.` },
-        { command: "State locking", description: "Remote backends lock state during operations to prevent concurrent applies from two people or two pipeline runs corrupting the state file." },
-        { command: ".gitignore terraform.tfstate", description: "Never commit state files to git — they contain sensitive resource attributes (IP addresses, IDs, sometimes secrets). Add terraform.tfstate and terraform.tfstate.backup to .gitignore." },
+        { command: "tofu plan -refresh-only", description: "Preview outside changes to recorded attributes and outputs without proposing infrastructure repairs." },
+        { command: "tofu state rm ADDRESS", description: "Writes state, not the live object. Leaving the declaration in place can trigger a duplicate create. Not a drift fix." },
+        { command: "tofu state mv OLD NEW", description: "Move a binding with a corresponding HCL rename. Prefer a moved block for a shared refactor. Back up state securely before surgery." },
+        { command: "Remote backend", description: "Shared storage such as S3, Google Cloud Storage or Azure Blob. Match the state path and workspace across runners." },
+        { command: "State locking", description: "Enable supported locking to exclude concurrent writers. A lock failure means check the owner and wait, not bypass the lock." },
+        { command: "Git hygiene", description: "Ignore *.tfstate*, .terraform/ and saved plans. They can contain secrets. Commit .terraform.lock.hcl, which records provider selections and checksums." },
       ]
     }
   ]}
 />
 
-<InlineCheck id="iac-ref-q4" />
-
 ## Modules
+
+`module.frontend.docker_container.container` is a **state address** for `tofu state show`. `module.frontend.container_id` is an **expression** a caller can use if the child exports `container_id`. To read that value with the CLI, expose it in a root output:
+
+```hcl
+output "frontend_container_id" {
+  value = module.frontend.container_id
+}
+```
+
+After apply, `tofu output -raw frontend_container_id` reads the saved value. It doesn't check the live service.
+
+<InlineCheck id="iac-ref-q5" />
 
 <QuickReference
   sections={[
     {
       title: "Module Patterns (Lesson 4)",
       items: [
-        { command: `module "name" { source = "..." }`, description: "Calls a child module and passes input variables. The module block is in your root module; the referenced directory is the child module.", example: `module "frontend" {\n  source        = "./modules/web-container"\n  name          = "learn-frontend"\n  external_port = 8081\n}` },
-        { command: "Root module vs child module", description: "Root module: the directory where you run tofu init/plan/apply. Child module: any module called via a module block. Root can call many children; children can call other children." },
-        { command: `Local module source`, description: `source = "./modules/name" — relative path from the root module to the child module directory. tofu init copies the module into .terraform/modules/.`, example: `source = "./modules/web-container"` },
-        { command: "Registry module source", description: `source = "registry.opentofu.org/namespace/module/provider" — downloads published module from registry. Used for community modules like VPC configurations.`, example: `source  = "registry.opentofu.org/kreuzwerker/docker"\nversion = "3.9.0"` },
-        { command: "Module inputs (variables.tf)", description: "A child module's variables.tf defines its interface — the inputs the caller must (or can optionally) pass. Think of it as a function signature." },
-        { command: "Module outputs (outputs.tf)", description: "A child module's outputs.tf defines what values it returns to the caller. Access via module.name.output_name in the root module.", example: "# In root module:\nmodule.frontend.container_id\nmodule.api.container_name" },
-        { command: "tofu init initializes modules", description: "Running tofu init after adding or changing module sources downloads/updates the referenced modules into .terraform/modules/." },
+        { command: "Module call", description: "The call label prefixes state addresses. Renaming a call may require a moved block.", example: `module "frontend" {\n  source        = "./modules/web-container"\n  name          = "learn-frontend"\n  image_name    = "nginx:1.25"\n  internal_port = 80\n  external_port = 8081\n}` },
+        { command: "Root and child", description: "Run plan from the root. Child resources share that state. Each module declares provider sources; children can inherit default provider configurations." },
+        { command: "Local source", description: "Path relative to the caller. Files are used in place.", example: `source = "./modules/web-container"` },
+        { command: "Registry source", description: "Re-run init after adding a module or changing its source. Review downloaded code. Module versions are separate from the provider lock file.", example: `source  = "registry.opentofu.org/terraform-aws-modules/vpc/aws"\nversion = "5.5.2"` },
+        { command: "Version constraints", description: "5.5.2 selects exactly that version. ~> 5.5.2 allows later 5.5 patches. ~> 5.5 allows later 5.x minors as well." },
       ]
     }
   ]}
 />
 
-<InlineCheck id="iac-ref-q5" />
+## After apply
+
+Run a fresh plan and test the public behavior separately. `No changes` says the provider sees no work to do; it doesn't prove an HTTP request succeeds. A failed apply may already have changed some objects. Inspect state and the target, then plan again before retrying. In the cloud, also check account, region, access permissions and ongoing cost before leaving a resource running.
 
 export const quiz = [
   {
     id: "iac-ref-q1",
-    question: "Which command must you always run first in a new OpenTofu directory before any other tofu commands?",
+    question: "Which command prepares a fresh OpenTofu working directory by installing required provider plugins before planning?",
     options: [
       "tofu validate",
       "tofu fmt",
@@ -113,7 +129,7 @@ export const quiz = [
       "tofu plan"
     ],
     correctIndex: 2,
-    explanation: "tofu init must run first in any new working directory. It downloads the provider binaries declared in required_providers into the .terraform/ directory. Without init, tofu plan and tofu apply will fail because no provider plugins are present.",
+    explanation: "Run init to prepare providers, modules and state storage. Formatting can run before initialization, but it doesn't install plugins.",
   },
   {
     id: "iac-ref-q2",
@@ -131,7 +147,7 @@ export const quiz = [
     id: "iac-ref-q3",
     question: "What is the difference between tofu validate and tofu plan?",
     options: [
-      "validate checks syntax only without connecting to infrastructure; plan queries real infrastructure to compute a diff",
+      "validate checks configuration and provider schemas; a normal plan also refreshes tracked objects to propose changes",
       "validate connects to infrastructure while plan only checks local files",
       "validate shows what will be destroyed; plan shows what will be created",
       "validate runs after apply; plan runs before apply"
@@ -157,7 +173,7 @@ export const quiz = [
     options: [
       "It runs tofu plan and displays the output in a simplified format",
       "It shows the contents of the terraform.tfstate file",
-      "It queries and displays the output values defined in outputs.tf after a completed apply",
+      "It reads the root output values stored in the selected state",
       "It lists all provider output resource types available for the current configuration"
     ],
     correctIndex: 2,
@@ -177,15 +193,15 @@ export const quiz = [
   },
   {
     id: "iac-ref-q7",
-    question: "What happens if you run tofu apply without running tofu plan first?",
+    question: "What happens when plain interactive tofu apply finds changes, with no saved plan or automatic approval?",
     options: [
       "OpenTofu errors and requires you to run plan first",
-      "OpenTofu internally runs plan and then applies immediately, showing the plan output before prompting for confirmation",
+      "OpenTofu makes a plan and asks for confirmation before executing it",
       "OpenTofu applies the last plan output that was cached",
       "OpenTofu skips the plan step and applies blindly without showing a diff"
     ],
     correctIndex: 1,
-    explanation: "tofu apply always performs an internal plan before applying. It shows you the planned changes and prompts 'Do you want to perform these actions?' before proceeding. Running plan separately first is still recommended because it lets you review changes before entering the apply flow, especially in CI pipelines where you can save a plan file.",
+    explanation: "Plain apply makes a fresh plan, not a cached copy of the last preview. Passing a saved plan instead counts as approval and skips that prompt.",
   },
   {
     id: "iac-ref-q8",
@@ -204,7 +220,7 @@ export const quiz = [
     question: "What is the relationship between the tofu destroy command and the state file?",
     options: [
       "tofu destroy deletes the state file after destroying all resources",
-      "tofu destroy reads the state file to find all managed resources, destroys them, then clears the state",
+      "tofu destroy uses state to plan removals and updates the records as approved removals succeed",
       "tofu destroy ignores the state file and deletes all Docker containers on the system",
       "tofu destroy backs up the state file before running and restores it after"
     ],

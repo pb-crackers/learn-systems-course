@@ -33,48 +33,27 @@ fi
 
 # Check 2: at least 2 services are running via docker compose
 if [ -f "$COMPOSE_FILE" ]; then
-  SERVICE_COUNT=$(docker compose -f "$COMPOSE_FILE" ps --format json 2>/dev/null | \
-    python3 -c "import sys,json; data=json.load(sys.stdin); print(len(data))" 2>/dev/null || echo "0")
-  if [ "$SERVICE_COUNT" -ge 2 ] 2>/dev/null; then
-    check "$SERVICE_COUNT services running in compose stack" "pass"
+  SERVICE_COUNT=$(docker compose -f "$COMPOSE_FILE" ps --services --status running | wc -l)
+  if [ "$SERVICE_COUNT" -ge 2 ]; then
+    check "At least two services running in the exercise stack" pass
   else
-    check "fewer than 2 services running (found $SERVICE_COUNT) — run: docker compose -f $COMPOSE_FILE up -d" "fail"
+    check "Start the exercise stack with docker compose -f $COMPOSE_FILE up -d" fail
   fi
 else
-  # Fallback: check if ANY docker compose project is running
-  ANY_RUNNING=$(docker compose ps --format json 2>/dev/null | \
-    python3 -c "import sys,json; data=json.load(sys.stdin); print(len(data))" 2>/dev/null || echo "0")
-  if [ "$ANY_RUNNING" -ge 2 ] 2>/dev/null; then
-    check "$ANY_RUNNING services running in default compose stack" "pass"
-    SERVICE_COUNT="$ANY_RUNNING"
-  else
-    check "no compose services running — create compose.yml and run: docker compose up -d" "fail"
-    SERVICE_COUNT=0
-  fi
+  exit 1
 fi
 
 # Check 3: at least one service shows healthy status (healthcheck configured)
 if [ -f "$COMPOSE_FILE" ]; then
-  HEALTHY_COUNT=$(docker compose -f "$COMPOSE_FILE" ps 2>/dev/null | grep -c "(healthy)" || echo "0")
-  if [ "$HEALTHY_COUNT" -gt 0 ] 2>/dev/null; then
-    check "$HEALTHY_COUNT service(s) showing (healthy) status — healthcheck is working" "pass"
+  if docker compose -f "$COMPOSE_FILE" ps | grep -q '(healthy)'; then
+    check "A service reports a passing health check" pass
   else
-    # Services may be running but not have healthchecks — check if services are at least running
-    RUNNING_COUNT=$(docker compose -f "$COMPOSE_FILE" ps 2>/dev/null | grep -c "running" || echo "0")
-    if [ "$RUNNING_COUNT" -ge 2 ] 2>/dev/null; then
-      check "services are running (add HEALTHCHECK to compose.yml for full credit)" "fail"
-    else
-      check "no healthy services found — add healthcheck: to your compose.yml services" "fail"
-    fi
+    check "No healthy service yet. Inspect health checks and logs." fail
   fi
-else
-  check "healthcheck status — skipped (compose.yml not found)" "fail"
 fi
 
 # Check 4: a named volume is defined (compose-managed volume exists)
 if [ -f "$COMPOSE_FILE" ]; then
-  # Named volumes from compose projects have the project name prefix
-  PROJECT_NAME=$(basename "$(pwd)")-$(dirname "$COMPOSE_FILE" | tr '/' '_') 2>/dev/null || true
   # Check if any volume related to the compose file project exists
   COMPOSE_VOLUMES=$(docker compose -f "$COMPOSE_FILE" config --volumes 2>/dev/null | head -5 || echo "")
   if [ -n "$COMPOSE_VOLUMES" ]; then

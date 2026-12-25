@@ -15,70 +15,76 @@ tags: ["processes", "pid", "fork", "exec", "signals", "ps", "top", "kill"]
 
 A production service is consuming 100% of one CPU core and you need to figure out which process, what it is doing, and how to stop it gracefully without losing data. You reach for `top`, find the PID, and want to send `SIGTERM` — but if you don't understand what SIGTERM means versus SIGKILL, and how process state transitions work, you might cause data corruption or a 30-second hang. Understanding processes, signals, and process states is the difference between a clean fix and a hard reboot.
 
-This lesson explains what a process is at the kernel level, the fork/exec model that underlies every Unix program launch, process states and what they mean, signals and when to use each one, and the tools to inspect and manage processes in production.
+Start with what Linux must remember if your program stops running halfway through a function. Then use the same model to distinguish a busy thread, one waiting for input, and a program that has already exited.
 
 ## How It Works
 
 ### What Is a Process?
 
-A **process** is a running instance of a program. While a program is a static binary on disk, a process is that program plus its runtime context:
+A program is instructions, such as the contents of `/usr/bin/sleep`. Start it twice and you have two **processes** with separate identities and deadlines. A process can have several **threads**: independent paths of execution sharing the same address space. Linux schedules each thread separately.
 
-- **PID**: Process ID — a unique integer assigned by the kernel when the process is created
-- **PPID**: Parent Process ID — the PID of the process that created this one
-- **UID/GID**: The user and group identity under which the process runs (set at fork/exec time from the parent's identity and the file's permissions)
-- **Virtual address space**: The memory mapping for this process (code, stack, heap, mapped files)
-- **File descriptors**: The open files, sockets, and pipes this process has access to
-- **Environment variables**: Key-value pairs inherited from the parent
-- **Working directory**: The current directory (used to resolve relative paths)
-- **Signal handlers**: Functions registered to handle specific signals
+### What physically remains when the CPU moves on?
 
-The kernel maintains a **process table** — a data structure containing information about every running process. In Linux, each process also has a directory in `/proc/[pid]/` that exposes its state.
+In protected RAM, Linux allocates a C structure called `struct task_struct` for **each task** (roughly, each thread). A structure is a record with named fields, like a typed object. A pointer field holds an address of another object, not its contents. Here is a reading key for the [kernel definition](https://github.com/torvalds/linux/blob/v6.8/include/linux/sched.h), not a layout to depend on:
+
+- `pid` identifies the thread (TID), `tgid` its thread group (the process ID usually shown by `ps`). For a one-thread process they agree. Numbers can be translated for a container and reused after exit. `real_parent` links to a parent; the visible parent ID (PPID) can change on adoption.
+- `mm` points to an `mm_struct` describing the user address space, including the root of the page tables. Threads of one process share this, but use distinct user stacks for their function calls. Code, heap allocations and stacks are mapped regions, not bytes inside the task record.
+- `files` leads to the descriptor table. `fs` leads to the current directory used for relative paths. `cred` points to credentials including user and group IDs; these determine which accesses Linux grants.
+- `__state` helps record whether the task is runnable or waiting. Exit state is tracked separately. Each ordinary thread also has a kernel stack and architecture-specific saved execution state. Signal handlers describe what to do when notices arrive.
+
+### A context switch on one logical CPU
+
+Suppose thread A needs a byte from an empty pipe (a kernel buffer joining a writer to a reader). The writer still has it open. Predict whether A must keep checking the pipe on the CPU.
+
+<Walkthrough title="Pause a read without losing its place" steps={[
+  {label: 'Enter', value: 'A: read(3, buf, 1)', detail: 'A enters Linux. Entry code saves user registers, including where to return, on the kernel side. This is still task A.'},
+  {label: 'Block', value: 'A: S, waiting for input', detail: 'Linux arranges for the pipe to wake A, checks readiness and puts A to sleep if still empty. The unfinished read has a call chain on the kernel stack.'},
+  {label: 'Switch', value: 'CPU: A → B', detail: 'The scheduler picks runnable B. Switch code saves the registers needed to resume A and switches kernel stack pointers. Linux selects the new address space if needed. It does not copy all of RAM.'},
+  {label: 'Wake', value: 'B writes x; A: R', detail: 'The write makes A runnable. A can wait on a run queue before getting CPU time. Waking and executing are different events.'},
+  {label: 'Resume', value: 'A: buf holds x; result 1', detail: 'When chosen, A resumes inside Linux, rechecks the pipe and copies the available byte into user memory. Linux restores user state with the result and returns from the call.'}
+]} />
+
+A voluntarily blocked. Linux can also **preempt** a computing thread, for example after a timer interrupt, leaving it runnable. A switch costs CPU work and can disrupt caches; switching between threads sharing `mm` need not change page tables. An ordinary syscall that returns immediately may cause no task switch at all.
 
 ### The fork/exec Model
 
-Unix process creation uses a two-step mechanism that looks redundant at first but is elegantly composable.
+Imagine Bash (PID 400) starting `sleep 30 >result`. The shell must stay alive, but only the new program should have its standard output (fd 1) routed to the file. Which step needs a new PID?
 
-**`fork()`**: Creates an exact copy of the calling process. The new process (child) gets:
-- A new PID (different from the parent)
-- A copy of the parent's memory (modern kernels use copy-on-write — pages are only physically copied when written)
-- A copy of the parent's file descriptors
-- The same code and program counter position (both parent and child continue from the fork() call, but with different return values: child gets 0, parent gets the child's PID)
+<Walkthrough title="Create a child, then change its program" steps={[
+  {label: 'Fork', value: '400 gets 401; 401 gets 0', detail: 'On success fork returns twice, once in each process. Both continue after the call. The child has its own task record, copied credentials and working directory, and starts with just the calling thread.'},
+  {label: 'Share initially', value: 'private page → same frame', detail: 'For ordinary private writable memory, both mappings can point at the same frame with writes protected. On a write fault Linux gives the writer a private copy if still shared, then retries. This is copy-on-write.'},
+  {label: 'Redirect', value: '401: fd 1 → result', detail: 'The child has a separate descriptor table. Its entries initially refer to the same open file descriptions as the parent, so file offsets can be shared. Opening result and replacing entry 1 with dup2 changes only the child table.'},
+  {label: 'Exec', value: '401: Bash → sleep', detail: 'The child calls execve with a path, arguments and environment. Linux replaces its mappings, sets up a fresh stack and starts the new image or its loader. Descriptors remain unless marked close-on-exec. Successful exec never returns to Bash code.'},
+  {label: 'Wait', value: '400 collects 401: status 0', detail: 'After sleep exits normally, the parent collects its result with a wait-family call. If it exits before collection, Linux can retain a small exit record, not the entire address space.'}
+]} />
 
-**`exec()`** (actually a family: `execve`, `execvp`, etc.): Replaces the current process's program image with a new one. The PID stays the same, but the code, stack, and heap are replaced with the new program's. The file descriptors and environment can be selectively preserved.
-
-Together: fork() makes a copy, then exec() replaces the copy with the new program. This lets the parent set up the child's environment (redirect file descriptors, set environment variables, change working directory) between fork() and exec() — the POSIX "pre-exec" setup window.
+The file is created even though `sleep` writes nothing. **Fork** separates identities; **exec** replaces a program under the same process ID. The environment is an explicit list supplied to `execve`, normally built from exported variables. A shell builtin may need neither operation. Library implementations may use `clone` or a spawn API for an equivalent launch.
 
 <Callout type="deep-dive" title="The Shell Pipeline: fork/exec in Action">
 When you run `ls | grep txt` in bash, here is what happens:
 
-1. bash calls `fork()` twice — creating two child processes
+1. Bash creates the pipe before forking children so they can inherit its ends.
 2. In child 1 (for `ls`): before exec, bash sets stdout to the write end of a pipe, then calls `exec("ls")`
 3. In child 2 (for `grep`): before exec, bash sets stdin to the read end of the same pipe, then calls `exec("grep", "txt")`
-4. bash calls `wait()` for both children
+4. Each participant closes unused ends. Bash closes its copies and waits for the foreground children. Otherwise an extra open write end could keep the reader waiting forever.
 
 The pipe is set up by the parent (bash) and inherited by both children. Neither `ls` nor `grep` knows about pipelines — they just read from stdin and write to stdout. The shell orchestrates the plumbing via fork/exec.
 
-This also explains why shell variables are not inherited by child processes: exec() replaces the process image, so bash's internal state is gone. Only environment variables (`export VAR=val`) survive exec.
+The child initially has a copy of even unexported shell variables. After exec the old shell memory is gone; an external program sees only variables passed in its environment.
 </Callout>
 
 <InlineCheck id="proc-q1" />
 
 ### PID 1 and the Process Tree
 
-Every process except PID 1 has a parent. All processes form a tree rooted at PID 1.
-
-**PID 1 is special**:
-- It is the first user-space process started by the kernel
-- It cannot be killed (SIGKILL to PID 1 causes a kernel panic)
-- It is responsible for **reaping zombie processes** — calling `wait()` for processes whose parent has died
-- On modern Linux, PID 1 is `systemd`, which manages services, logging, and the boot sequence
+In the usual user-space process tree, the first process is init (PID 1), often `systemd` on a host. A child whose parent exits can be adopted by the nearest designated supervisor (a **subreaper**) or ultimately init. The adopter must collect the exit status of adopted children. Kernel threads and processes outside your PID namespace need not appear under PID 1 in your view.
 
 <Callout type="tip" title="PID 1 in Docker Containers">
 In a Docker container, the first process started from your `CMD` or `ENTRYPOINT` becomes PID 1. This matters for two reasons:
 
-1. **Signal handling**: Docker sends SIGTERM to PID 1 when stopping a container. If PID 1 is a shell script that doesn't forward signals, the script ignores SIGTERM, Docker waits 10 seconds, then sends SIGKILL — hard kill, no cleanup.
+1. **Signal handling**: Docker normally sends SIGTERM to request shutdown. PID 1 has special protection against default termination. If a shell wrapper fails to forward the request, Docker can force termination from outside the container after its stop timeout.
 
-2. **Zombie reaping**: If your container runs multiple processes and the parent of some processes dies, those orphaned processes become children of PID 1. If PID 1 doesn't call `wait()`, they accumulate as zombies.
+2. **Zombie reaping**: If init adopts children but never waits for them after they exit, retained exit records can accumulate.
 
 Solutions: Use a proper init like `tini` (--init flag in docker run), use `exec` in your entrypoint script to replace the shell with your program, or handle signals explicitly in your application.
 </Callout>
@@ -91,7 +97,7 @@ Processes transition between states as they run. The `STAT` column in `ps aux` s
 |-------|------|-------------|
 | **Running** | `R` | Currently executing on a CPU core, or in the run queue waiting for a core |
 | **Sleeping (interruptible)** | `S` | Waiting for an event (I/O, timer, signal). Can be woken by a signal. |
-| **Sleeping (uninterruptible)** | `D` | Waiting for I/O to complete. Cannot be interrupted, even by SIGKILL. |
+| **Sleeping (uninterruptible)** | `D` | In a kernel wait, often I/O. Even a fatal signal may have to wait. |
 | **Stopped** | `T` | Execution paused by SIGSTOP or SIGTSTP (Ctrl+Z). Resumed by SIGCONT. |
 | **Zombie** | `Z` | Process has exited but its parent hasn't called wait() to read its exit status. |
 | **Idle** | `I` | Kernel thread that is idle. |
@@ -118,10 +124,10 @@ Additional state modifiers (appear as a second character after the main state):
 />
 
 <Callout type="tip" title="Uninterruptible Sleep (D) and System Freezes">
-A process in state `D` (uninterruptible sleep) cannot be killed. It is waiting for a kernel operation — usually a disk I/O call — to complete. This is why a server with a failed or very slow disk can appear to freeze: many processes enter state `D` waiting for I/O that never completes.
-
-`ps aux | awk '$8 == "D"'` shows all processes in uninterruptible sleep. If you see many of these, investigate disk health with `dmesg | grep -i error` and I/O wait with `iostat -x 1`.
+A task in a truly uninterruptible wait can have a fatal signal pending until it wakes. Some waits shown as `D` do allow fatal signals. Look for persistent clusters with `ps -eo pid,stat,wchan:24,comm | awk '$2 ~ /^D/'`. The wait channel, when visible, names where the task sleeps in Linux. Investigate storage, network mounts or other kernel waits rather than sending repeated signals.
 </Callout>
+
+A `Z` row means the opposite of a stuck read: the task has already exited. Its parent or adopter needs to collect the result.
 
 <InlineCheck id="proc-q3" />
 
@@ -133,20 +139,30 @@ Every running process has a directory in `/proc/` containing files that expose i
 |------|---------|
 | `/proc/[pid]/cmdline` | Command line arguments (null-byte separated) |
 | `/proc/[pid]/status` | Human-readable process status: state, memory, UID, capabilities |
-| `/proc/[pid]/environ` | Environment variables (null-byte separated) |
+| `/proc/[pid]/environ` | Initial environment at exec; may contain secrets |
 | `/proc/[pid]/fd/` | Symlinks to every open file descriptor |
 | `/proc/[pid]/maps` | Memory map: address ranges, permissions, mapped files |
 | `/proc/[pid]/exe` | Symlink to the executable file |
 | `/proc/[pid]/cwd` | Symlink to the current working directory |
 | `/proc/[pid]/net/` | Network connections (same as /proc/net/ for this process's network namespace) |
 
+Inspect **one known child** in a Linux Bash session. The ampersand runs it in the background; `$!` is its PID. Run these together before its timer expires.
+
+```bash
+sleep 60 & p=$!
+grep -E '^(Name|State|Tgid|Pid|PPid|Threads|voluntary_ctxt_switches):' /proc/$p/status
+ls /proc/$p/task
+head -n 3 /proc/$p/maps
+readlink /proc/$p/fd/1
+kill -TERM "$p"
+wait "$p"
+```
+
+Expect `sleep` in state `S` once initialized, one task directory named with the same number as `Tgid` and `Pid`, and usually at least one voluntary switch from waiting on the timer. A `maps` row beginning with two hexadecimal addresses and `r-xp` describes a readable, executable, private virtual range, not a physical frame number. Descriptor 1 might point at `/dev/pts/0`, a terminal. These are separate snapshots, subject to permissions and races, not a dump of kernel pointers. The final two commands request termination and collect the result; Bash may report “Terminated”.
+
 ### Signals: Asynchronous Notifications
 
-Signals are asynchronous notifications sent to a process by the kernel or another process. When a process receives a signal:
-1. The current execution is interrupted
-2. The kernel checks if the process has registered a handler for this signal
-3. If yes: the handler runs, then execution resumes
-4. If no: the default action applies (usually terminate, sometimes ignore, sometimes stop)
+Signals are notifications sent by Linux or another process. A signal can remain pending while blocked. At delivery Linux applies the default action, ignores the signal if configured to, or arranges to run a registered user function (a **handler**). A handler might set a shutdown flag and return. Cleanup requires application cooperation. Use signal names; numbers below are for x86-64 Linux.
 
 **Key signals every operator needs to know:**
 
@@ -154,38 +170,27 @@ Signals are asynchronous notifications sent to a process by the kernel or anothe
 |--------|--------|---------|---------|
 | `SIGHUP` | 1 | Terminate | Terminal hangup; conventionally: reload config without restart |
 | `SIGINT` | 2 | Terminate | Ctrl+C — politely interrupt the process |
-| `SIGKILL` | 9 | Terminate | **Cannot be caught or ignored** — immediate termination by kernel |
+| `SIGKILL` | 9 | Terminate | Cannot be caught or ignored; no user cleanup |
 | `SIGTERM` | 15 | Terminate | Polite termination request — process can clean up and exit gracefully |
 | `SIGSTOP` | 19 | Stop | **Cannot be caught or ignored** — pauses process execution |
 | `SIGCONT` | 18 | Continue | Resume a stopped process |
 | `SIGTSTP` | 20 | Stop | Ctrl+Z — suspends process (can be caught, unlike SIGSTOP) |
 | `SIGUSR1/2` | 10,12 | Terminate | User-defined: application-specific meanings |
-| `SIGCHLD` | 17 | Ignore | Sent to parent when child state changes (needed for reaping) |
+| `SIGCHLD` | 17 | Ignore | Child state changed; a parent can wait without a handler |
 
 <Callout type="warning" title="SIGKILL Is a Last Resort">
-`kill -9 <pid>` (SIGKILL) terminates the process immediately and unconditionally. The process has absolutely no opportunity to:
+`kill -9 <pid>` requests forced termination. The kernel releases resources such as open descriptors at exit, but the program cannot:
 - Flush write buffers (risk of data corruption or incomplete writes)
 - Close database connections gracefully (leaving locks or uncommitted transactions)
 - Write a final log entry
 - Remove lock files or temporary files
 - Notify dependent services
 
-Always try `SIGTERM` first and wait several seconds. Only escalate to SIGKILL if the process doesn't terminate. The standard pattern: `kill <pid>; sleep 5; kill -0 <pid> && kill -9 <pid>` — send SIGTERM, wait, check if still alive, only then SIGKILL.
+Prefer the service manager’s stop operation. For your own child, request termination with `SIGTERM`, allow its documented shutdown time and check the result. Do not automate a delayed `kill -9` based only on a PID; it may have been reused.
 </Callout>
 
 <Callout type="tip" title="kill -0: Test Process Existence Without Signaling">
-`kill -0 <pid>` sends signal 0 — a "null signal" that doesn't actually do anything to the process, but checks whether the process exists and whether you have permission to signal it. It returns exit code 0 if the process exists, 1 if it doesn't.
-
-```bash
-# Check if process 1234 is still alive
-if kill -0 1234 2>/dev/null; then
-  echo "Process 1234 is running"
-else
-  echo "Process 1234 is not running"
-fi
-```
-
-This is far more reliable than `ps aux | grep <name>` which can match the grep process itself.
+`kill -0 PID` checks existence and permission without delivering a signal. Success can include a zombie; failure can mean permission denied. Neither tells you that the original program is healthy. Bash `wait` is better evidence of how your own child ended.
 </Callout>
 
 <InlineCheck id="proc-q4" />
@@ -208,7 +213,7 @@ ps -p 1234 -o pid,ppid,stat,cmd  # specific PID, custom columns
 - Press `1` to show individual CPU usage per core
 - Press `f` to configure displayed columns
 
-**`/proc/loadavg`** — the three load average numbers represent the average number of processes in the run queue (running or waiting to run) over the last 1, 5, and 15 minutes. A load average equal to your CPU core count means 100% utilization. Greater than core count means demand exceeds capacity.
+**`/proc/loadavg`** reports smoothed counts over roughly 1, 5 and 15 minutes. Linux counts runnable tasks **and** certain uninterruptible waits. Four busy threads on four CPUs and four tasks stuck in disk waits can both drive load toward 4. Compare `top` CPU samples and `ps` states to tell them apart. The `ps` CPU percentage is normally averaged over a process lifetime, not just the last sample.
 
 <InlineCheck id="proc-q7" />
 
@@ -228,14 +233,18 @@ fg %1
 # Ctrl+Z — sends SIGTSTP
 bg %1
 
-# Detach a process from the terminal (survives shell exit)
+# Ignore terminal hangup; this is not a service supervisor
 nohup long-running-script.sh &
 
 # Remove a job from the shell's job table (won't get SIGHUP when shell exits)
 disown %1
 ```
 
+A job number such as `%1` belongs to the current shell, not the kernel PID table. `&` returns a prompt; `nohup` starts a command ignoring the hangup signal; `disown` removes a Bash job. None guarantees survival if a session manager explicitly terminates the session’s processes.
+
 <InlineCheck id="proc-q8" />
+
+**Exit:** If the same PID switches from Bash to a server executable, suspect exec. If that server is now sleeping, look at what it awaits before adding CPUs. Next, use the shell to decide which arguments and descriptors the program starts with.
 
 ## Hands-On Exercise
 
@@ -253,17 +262,17 @@ disown %1
     {
       step: 2,
       description: "Launch a background process that simulates CPU load.",
-      command: "yes > /dev/null &"
+      command: "yes > /dev/null & YES_PID=$!"
     },
     {
       step: 3,
       description: "Find the PID of the 'yes' process using ps. Note its STAT column (R = running).",
-      command: "ps aux | grep yes | grep -v grep"
+      command: "ps -p $YES_PID -o pid,ppid,stat,comm"
     },
     {
       step: 4,
       description: "Read the process's command line directly from /proc. The null bytes between arguments are replaced with spaces.",
-      command: "YES_PID=$(pgrep yes | head -1) && cat /proc/$YES_PID/cmdline | tr '\\0' ' '"
+      command: "tr '\\0' ' ' < /proc/$YES_PID/cmdline; echo"
     },
     {
       step: 5,
@@ -277,23 +286,23 @@ disown %1
     },
     {
       step: 7,
-      description: "Stop the process gracefully with SIGTERM. Wait a moment, then verify it's gone.",
-      command: "kill $YES_PID && sleep 1 && ps aux | grep yes | grep -v grep || echo 'Process stopped'"
+      description: "Ask your child to exit and collect its result. Bash normally reports 143 (128 + signal 15) for this termination." ,
+      command: "kill -TERM $YES_PID && { wait $YES_PID; echo status=$?; }"
     },
     {
       step: 8,
       description: "Create a long-running background process, then pause it with SIGSTOP and resume with SIGCONT.",
-      command: "sleep 300 & SLEEP_PID=$! && echo \"Launched sleep: $SLEEP_PID\" && kill -STOP $SLEEP_PID && ps aux | grep sleep | grep -v grep"
+      command: "sleep 300 & SLEEP_PID=$!; kill -STOP $SLEEP_PID; ps -p $SLEEP_PID -o pid,stat,comm"
     },
     {
       step: 9,
       description: "Resume the stopped process, then send SIGTERM to clean it up.",
-      command: "kill -CONT $SLEEP_PID && ps aux | grep sleep | grep -v grep && kill $SLEEP_PID"
+      command: "kill -CONT $SLEEP_PID; ps -p $SLEEP_PID -o pid,stat,comm; kill -TERM $SLEEP_PID; wait $SLEEP_PID"
     },
     {
       step: 10,
-      description: "Use kill -0 to safely test if a PID is running (exit 0 = alive, exit 1 = not running).",
-      command: "kill -0 $SLEEP_PID 2>/dev/null && echo 'alive' || echo 'not running'"
+      description: "Probe after wait. A failed probe is expected here, but in general it could also indicate missing permission.",
+      command: "kill -0 $SLEEP_PID 2>/dev/null && echo signalable || echo absent-or-denied"
     }
   ]}
 >
@@ -303,15 +312,15 @@ disown %1
   />
   <ScenarioQuestion
     question="Your colleague's zombie process shows state Z in ps aux. You tried kill -9 on its PID and it had no effect. Why can't SIGKILL kill a zombie, and what actually needs to happen for the zombie to disappear?"
-    answer="A zombie process (state Z) has already exited — its code is no longer running, so there is nothing left to kill. The zombie entry in the process table exists only because the parent process has not yet called wait() to collect the child's exit status. SIGKILL cannot affect something that is not running. For the zombie to disappear, the parent process must call wait() or waitpid() to read the exit status, which tells the kernel it can release the zombie's process table slot. If the parent is still running but not calling wait(), you can send SIGCHLD to the parent (which signals it to check for dead children), or if that fails, kill the parent process — when the parent dies, PID 1 (systemd) adopts the orphaned zombie and reaps it."
+    answer="The child already exited. Identify its parent via PPID and investigate why it is not collecting child statuses with wait or waitpid. An adopted child needs its new parent to reap it. Fix the parent rather than sending signals to the zombie."
   />
   <VerificationChecklist
     title="Verify Your Work"
     items={[
       {
         id: "find-pid",
-        label: "You can find a process's PID using ps aux | grep",
-        hint: "Run: ps aux | grep yes | grep -v grep — the second column is the PID"
+        label: "You can capture a background PID and inspect that exact process",
+        hint: "Save $! immediately, then use ps -p $YES_PID -o pid,stat,comm"
       },
       {
         id: "proc-cmdline",
@@ -321,7 +330,7 @@ disown %1
       {
         id: "sigterm-success",
         label: "You successfully sent SIGTERM to a process and it terminated",
-        hint: "Run: kill <pid> then ps aux | grep <name> — it should be gone after a moment"
+        hint: "For a child of this shell, use wait after kill and examine its exit status."
       },
       {
         id: "sigstop-sigcont",
@@ -355,11 +364,11 @@ disown %1
       title: "Signals",
       items: [
         { command: "kill <pid>", description: "Send SIGTERM (15) to process — request graceful shutdown", example: "kill 1234" },
-        { command: "kill -9 <pid>", description: "Send SIGKILL — immediate forced termination (last resort)", example: "kill -9 1234" },
+        { command: "kill -9 <pid>", description: "Request forced termination without app cleanup (last resort)", example: "kill -9 1234" },
         { command: "kill -STOP <pid>", description: "Pause process execution (cannot be caught)", example: "kill -STOP 1234" },
         { command: "kill -CONT <pid>", description: "Resume a stopped process", example: "kill -CONT 1234" },
         { command: "kill -HUP <pid>", description: "Send SIGHUP — often used to trigger config reload", example: "kill -HUP $(pidof nginx)" },
-        { command: "kill -0 <pid>", description: "Test if process exists without signaling (exit 0 = alive)", example: "kill -0 1234 && echo running" },
+        { command: "kill -0 <pid>", description: "Check existence and permission, not health", example: "kill -0 1234 && echo signalable" },
         { command: "kill -l", description: "List all signal names and numbers", example: "kill -l" },
         { command: "pkill <name>", description: "Send signal to all processes matching name", example: "pkill -TERM nginx" },
       ]
@@ -395,36 +404,36 @@ export const quiz = [
     question: 'A shell runs the pipeline "ls | grep txt". Which sequence of operations does bash perform to execute it?',
     options: [
       'bash runs ls first, waits for it to finish, then runs grep on the output file',
-      'bash calls fork() twice, sets up a pipe between the children before exec(), then waits for both',
+      'Bash creates a pipe, forks children that connect their descriptors before exec, and waits for both',
       'bash calls exec() with ls and grep as a combined command string',
       'bash sends ls\'s output to /tmp and grep reads from /tmp after ls completes',
     ],
     correctIndex: 1,
-    explanation: 'bash calls fork() twice to create two child processes. Before exec()-ing each child, bash sets up the pipe: child 1 gets the write end of the pipe as stdout, child 2 gets the read end as stdin. Then exec() replaces each child with the actual program. Both children run concurrently, with data flowing through the pipe buffer as it is produced.',
+    explanation: 'A pipe created before fork can be inherited by both children. One connects stdout to its write end, the other stdin to its read end. They close unused ends and exec their programs.'
   },
   {
     id: 'proc-q2',
     question: 'A process is in state "D" (uninterruptible sleep) in ps aux. You send kill -9 to it. What happens?',
     options: [
       'The process terminates immediately because SIGKILL cannot be blocked',
-      'Nothing happens immediately; the process cannot be killed while in state D',
+      'Termination can be delayed until a kernel wait ends',
       'The process enters state Z (zombie) and waits for its parent to call wait()',
       'The process resumes to state R so SIGKILL can take effect',
     ],
     correctIndex: 1,
-    explanation: 'A process in uninterruptible sleep (state D) is inside a kernel operation, typically waiting for I/O. SIGKILL is handled by the kernel, but the process cannot be interrupted until the blocking operation completes. Many processes stuck in state D indicate a slow or failed storage device, not a signal-delivery problem.',
+    explanation: 'SIGKILL cannot be ignored, but a truly uninterruptible wait can delay exit. State D alone does not identify the underlying resource or guarantee that fatal signals cannot wake this particular wait.'
   },
   {
     id: 'proc-q3',
     question: 'You find a zombie process (state Z) in ps aux and try kill -9 on its PID with no effect. What must happen for the zombie entry to disappear?',
     options: [
       'Reboot the system; zombies only clear on restart',
-      'The parent process must call wait() to collect the exit status, or the parent must die so PID 1 can reap it',
+      'The parent or adopting supervisor must collect the exit status with a wait-family call',
       'Send SIGCHLD directly to the zombie process to trigger self-reaping',
       'Run kill -CONT on the zombie to resume it so it can exit cleanly',
     ],
     correctIndex: 1,
-    explanation: 'A zombie has already exited — there is nothing running to kill. Its process table entry persists only because the parent has not yet called wait() to collect the exit status. The zombie disappears when the parent calls wait(), or when the parent is killed and PID 1 (systemd) adopts and reaps the orphaned zombie.',
+    explanation: 'No program remains to signal. The retained status is for the parent or an adopter such as a subreaper or init to collect.'
   },
   {
     id: 'proc-q4',
@@ -464,19 +473,19 @@ export const quiz = [
   },
   {
     id: 'proc-q7',
-    question: 'What is the load average, and what does a load average equal to the number of CPU cores indicate?',
+    question: 'Linux load average is 4 on a host with four logical CPUs. What can you conclude?',
     options: [
       'Load average is total CPU time used; equal to core count means the CPU is idle',
-      'Load average is the average number of processes in the run queue; equal to core count means 100% CPU utilization with no excess demand',
+      'The smoothed count of runnable tasks and qualifying uninterruptible waits is 4; check CPU use separately',
       'Load average is the percentage of memory in use; equal to core count means memory is nearly full',
       'Load average is the number of sleeping processes; equal to core count means all cores are blocked on I/O',
     ],
     correctIndex: 1,
-    explanation: 'Load average represents the average number of processes either running or waiting to run over the last 1, 5, and 15 minutes. When load average equals the CPU core count, every core is fully occupied with exactly as much work as it can handle. Load average above the core count means demand exceeds capacity and processes are queuing for CPU time.',
+    explanation: 'Four tasks in sustained uninterruptible I/O waits can contribute as much load as four busy threads. Load is not CPU utilization.'
   },
   {
     id: 'proc-q8',
-    question: 'You want to run a long process that survives when you close the terminal. Which command accomplishes this and why does it work?',
+    question: 'Which command starts a background script with terminal hangup (SIGHUP) ignored?',
     options: [
       'sleep 9999 & — the ampersand prevents the process from receiving any signals',
       'nohup ./script.sh & — nohup makes the process immune to SIGHUP which is sent when the terminal closes',
@@ -484,6 +493,6 @@ export const quiz = [
       'nice ./script.sh & — nice lowers the priority so the process survives shell exit',
     ],
     correctIndex: 1,
-    explanation: 'When a terminal session closes, the shell sends SIGHUP to all processes in its session. By default, processes terminate on SIGHUP. nohup makes the process ignore SIGHUP, so it continues running after the terminal closes. The & runs it in the background so the shell does not wait for it, and together they allow the process to outlive the session.',
+    explanation: 'nohup sets SIGHUP to ignored, while & runs the command in the background. This does not prevent other signals or session cleanup.'
   },
 ]

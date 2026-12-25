@@ -13,9 +13,9 @@ tags: ["cloud", "iaas", "paas", "saas", "regions", "availability-zones", "aws", 
 
 ## Overview
 
-Your team's app runs on a single Docker host. It works great — until the machine fails at 3 AM, or you need to handle 10x traffic for a product launch. Manually spinning up a second host means SSH-ing into a new machine, installing Docker, copying your Compose file, and hoping nothing breaks. And you still have two single points of failure instead of one.
+Your API handles orders. You change `replicas: 1` to `replicas: 2`. If someone unplugs the machine, can a customer still place an order? Count **independent ways to complete a write**, not running processes. A single point of failure is any one component whose loss stops that write.
 
-Cloud computing solves these problems — but understanding what it actually does (versus what vendors say it does) requires mapping it to concepts you already know. Vendors describe cloud as "infinite scalability" and "zero downtime." Underneath that marketing language is a concrete reality: API-managed computer hardware that you can provision in seconds instead of weeks.
+Bring the distinction between a process and its host, plus the OpenTofu idea of describing desired infrastructure in code. No account needed. We'll follow a request to **create a machine**, then a customer's request to **use it**.
 
 ## How It Works
 
@@ -45,28 +45,31 @@ volumes:
   db-data:
 ```
 
-The limitation is the host itself. If the machine dies, so do your containers, your database volume, and your users' requests. Cloud compute lets you run these same containers across multiple independent machines so a single hardware failure does not take you down.
+Both processes depend on the same power supply. A host outage makes the local database volume **unreachable**, not necessarily erased. Even two API containers would share that fate. This example illustrates placement, not a runnable scaling plan: two processes cannot both reserve the same host address and port 3000.
+
+Suppose you move the API onto a rented virtual machine (VM). Watch for the first point at which a customer could actually get a response.
+
+<Walkthrough title="From an infrastructure request to an order" steps={[
+  {label: 'Request', value: 'RunInstances → pending', detail: 'OpenTofu uses credentials to call the AWS compute API with a boot image, machine size and network. The control plane, the system that manages resources, checks permission and records the request.'},
+  {label: 'Place', value: '2 virtual CPUs, 4 GiB RAM', detail: 'On a suitable physical host, a virtualization layer maps guest memory to real RAM and schedules virtual CPUs on processor threads. The VM sees a virtual network card and boot disk.'},
+  {label: 'Boot', value: 'running ≠ ready', detail: 'The guest operating system starts. A configured startup service still has to launch Node, bind port 3000 and establish a database connection.'},
+  {label: 'Serve', value: 'POST /orders → 201', detail: 'With network access configured, customer traffic now takes the data plane: packets reach the listening process, the database commits a row, and the API replies. OpenTofu is not handling each order.'}
+]} />
+
+A successful deployment and a successful order are different observations. If the management API goes down, an existing VM can keep serving even while you cannot launch a replacement.
 
 <InlineCheck id="cloud-q1" />
 
 ### Service Models: IaaS, PaaS, and SaaS
 
-Every cloud offering fits into one of three abstraction levels. The higher the abstraction, the less you manage — and the less control you have.
+Ask **who patches what**. These are broad patterns, not mutually exclusive product categories.
 
-| Model | What You Manage | What the Provider Manages | Docker Equivalent |
-|-------|-----------------|--------------------------|-------------------|
-| **IaaS** (Infrastructure as a Service) | OS, runtime, app | Physical hardware, virtualization | Your Docker host — you manage everything above bare metal |
-| **PaaS** (Platform as a Service) | Application code | OS, runtime, scaling, load balancing | Managed container service — you push an image, the platform handles the rest |
-| **SaaS** (Software as a Service) | Configuration, data | Everything | Gmail — you do not run the mail server |
+- **Infrastructure as a Service (IaaS):** rent a VM such as Amazon EC2. AWS maintains the host and virtualization layer. You patch the guest OS, Docker, Node and your application.
+- **Platform as a Service (PaaS):** deploy your app to a managed platform. Google Cloud Run runs your container without giving you a host to patch. You still patch Node if it ships inside your image. On AWS, Elastic Container Service (ECS) schedules containers; Fargate provides managed compute. ECS can also schedule onto EC2 machines **you** maintain. Scaling rules and load balancing depend on configuration.
+- **Software as a Service (SaaS):** use a finished application like hosted GitHub. You manage repositories and access, not GitHub's code or operating systems. A managed PostgreSQL database is closer to a platform: you design the schema and queries; the vendor operates the engine.
 
-**IaaS** is the closest to what you already know. An AWS EC2 instance is a virtual machine on Amazon's hardware. You SSH into it exactly like your local Docker host. You install Docker, run containers, manage updates. The provider handles the physical hardware — you handle everything above it.
-
-**PaaS** is like `docker compose up` but the provider handles the host. You push your Docker image to AWS Elastic Container Service (ECS) or Google Cloud Run, and the platform runs it across multiple machines, handles load balancing, and scales replicas based on traffic. You write no `docker run` commands — the platform does.
-
-**SaaS** is a fully managed application. When you use GitHub, you do not manage the servers that run GitHub. You consume the application. Most of the cloud-native databases and monitoring tools you will encounter as a practitioner are SaaS products.
-
-<Callout type="deep-dive" title="You Already Know IaC from the Previous Module">
-Cloud providers are just very large providers for OpenTofu. Instead of `provider "docker" {}` you write `provider "aws" {}` or `provider "google" {}`, and resources map to cloud services instead of local containers. The plan/apply cycle, state management, and drift detection all work identically. When you see a cloud architecture in HCL, you will already understand the structure — only the resource names are new.
+<Callout type="deep-dive" title="What transfers from OpenTofu">
+A provider is the plugin that speaks a service's API. The workflow still compares configuration, state and live resources before applying changes. The resource arguments, credentials, regional scope, costs and replacement rules change. For example, choosing a different subnet can require a new VM rather than moving the old one.
 </Callout>
 
 <InlineCheck id="cloud-q2" />
@@ -75,38 +78,36 @@ Cloud providers are just very large providers for OpenTofu. Instead of `provider
 
 Cloud infrastructure is physically distributed. Understanding the geography prevents expensive design mistakes.
 
-**Regions** are distinct geographic locations — typically a city or metro area. Each region contains multiple, independent data centers. Examples: `us-east-1` (Northern Virginia, AWS), `us-central1` (Iowa, GCP), `eastus` (Virginia, Azure). When you launch a resource, you choose which region hosts it. Resources in different regions cannot communicate directly without explicit configuration.
+A **region** is a geographic area like Northern Virginia (`us-east-1` on AWS). Distance affects round-trip time. Services may also have data residency requirements. A resource can be global, regional, or tied to one zone; check before assuming where its data lives.
 
-**Availability Zones (AZs)** are isolated data center buildings within a region. They share the same geographic region but have independent power, cooling, and networking. If one AZ loses power (or a backhoe cuts its fiber), the others continue operating.
+An AWS **Availability Zone (AZ)** is one or more data centers within a region, designed to isolate failures of power, cooling and connectivity. Fast links join the zones. Isolation reduces correlated failures; it cannot protect against, say, deploying a broken version everywhere.
 
-```
-Region: us-east-1 (Northern Virginia, AWS)
-┌───────────────────────────────────────────────────┐
-│  AZ: us-east-1a      AZ: us-east-1b               │
-│  ┌────────────┐      ┌────────────┐                │
-│  │ Building A │      │ Building B │                │
-│  │ Own power  │      │ Own power  │                │
-│  │ Own cooling│      │ Own cooling│                │
-│  └────────────┘      └────────────┘                │
-│  Low-latency fiber connection between AZs          │
-└───────────────────────────────────────────────────┘
-```
+<InlineCheck id="cloud-q4" />
 
-**Why multi-AZ matters:** If your API runs in a single AZ and that AZ has a hardware failure, your app goes down. If your API runs across two AZs with a load balancer distributing traffic, one AZ failing means the load balancer routes all traffic to the healthy AZ — no downtime for users.
+Predict: when zone A loses power, does a second API in zone B save checkout? A **load balancer** accepts requests and sends them to servers that pass periodic probes called health checks.
+
+<Walkthrough title="One outage, two different outcomes" steps={[
+  {label: 'Normal', value: 'A: 40/s · B: 40/s', detail: 'A multi-zone load balancer distributes 80 orders per second. Both API copies write to the only database in A.'},
+  {label: 'Lose A', value: 'B: alive, writes blocked', detail: 'Connections to A can break before probes detect the outage. Even when all new requests reach B, its writes still need A.'},
+  {label: 'Change the design', value: 'B: standby database', detail: 'Before the next outage, configure a database service that copies committed changes to B and can promote that copy to accept writes.'},
+  {label: 'Fail over', value: 'B must handle 80/s', detail: 'After promotion, clients reconnect to the new writer. B now needs twice its normal capacity. Requests in flight can still need safe retries.'}
+]} />
+
+If B tops out at 60 orders per second, the backlog grows by 20 every second until requests are rejected or time out. Redundancy, spare capacity and recovery time are separate design questions.
 
 <InlineCheck id="cloud-q5" />
 
 ### The Three Major Providers
 
-This course is provider-agnostic. Cloud concepts are identical across providers — only service names differ. When you understand VPCs, you understand VPCs on AWS, GCP, and Azure. The mapping table in each lesson shows you the name each provider uses.
+Use provider names as search terms, not promises of identical behavior. A **subnet** is a range of network addresses assigned to resources. Its scope affects what you must create to place two machines in different zones:
 
-| Provider | Founded | Market Position | Key Differentiator |
-|----------|---------|-----------------|-------------------|
-| **AWS** (Amazon Web Services) | 2006 | Largest market share | Widest service breadth, oldest ecosystem |
-| **GCP** (Google Cloud Platform) | 2011 | Strong in data/ML | Google's network infrastructure |
-| **Azure** (Microsoft Azure) | 2010 | Enterprise adoption | Active Directory integration, hybrid cloud |
+- **Amazon Web Services (AWS):** an EC2 subnet belongs to one AZ. Choose two subnets for two zones.
+- **Google Cloud (GCP):** Compute Engine instances in separate zones of `us-central1` can share a regional subnet.
+- **Microsoft Azure:** a virtual network in `eastus` and its subnets span the region. Choose zones for VM placement where supported.
 
 <InlineCheck id="cloud-q6" />
+
+For the exercise, assume nginx only forwards HTTP requests. An AWS Application Load Balancer (ALB) can take over that role; it won't automatically serve your static files. Amazon Relational Database Service (RDS) can operate PostgreSQL. Choose a Multi-AZ configuration explicitly if you need a standby.
 
 ## Hands-On Exercise
 
@@ -127,7 +128,7 @@ This course is provider-agnostic. Cloud concepts are identical across providers 
     },
     {
       step: 2,
-      description: "Map the Compose stack to cloud services. nginx → ?, Node.js API → ?, PostgreSQL → ?. Use the AWS column from the service mapping table in the lesson.",
+      description: "Name an AWS service for each job: forwarding HTTP, running the Node image and operating PostgreSQL. Which patches remain yours?",
       command: "# nginx (load balancer role) → ALB | Node.js API → ECS/Fargate | PostgreSQL → RDS (managed DB)",
       annotations: [
         { token: "#", description: "Begins a shell comment — the shell ignores everything after this character on the same line." }
@@ -136,7 +137,7 @@ This course is provider-agnostic. Cloud concepts are identical across providers 
     {
       step: 3,
       description: "Explain the single-AZ risk. What happens to each component if the single AZ hosting your app experiences a hardware failure?",
-      command: "# All three fail — one AZ, no redundancy",
+      command: "# If the entire zone is lost, both the API and database there become unreachable. A regional frontend cannot serve orders alone.",
       annotations: [
         { token: "#", description: "Begins a shell comment — the shell ignores everything after this character on the same line." }
       ]
@@ -144,7 +145,7 @@ This course is provider-agnostic. Cloud concepts are identical across providers 
     {
       step: 4,
       description: "Explain the multi-AZ improvement. If the API runs in two AZs behind a load balancer, what happens when one AZ fails?",
-      command: "# Load balancer routes to healthy AZ — users see no downtime (within seconds of failover)",
+      command: "# New traffic shifts after detection. Verify database failover, reconnection and remaining capacity.",
       annotations: [
         { token: "#", description: "Begins a shell comment — the shell ignores everything after this character on the same line." }
       ]
@@ -153,11 +154,11 @@ This course is provider-agnostic. Cloud concepts are identical across providers 
 >
   <ScenarioQuestion
     question="Your manager says the current single Docker host setup is fine because the application has been stable for months. What specific risk does single-AZ deployment introduce, and what would happen to each component — nginx, the Node.js API, and PostgreSQL — if the host machine's physical hardware failed at 2 AM?"
-    answer="A single Docker host is a single point of failure regardless of uptime history. If the physical machine fails, all three containers stop simultaneously: nginx stops accepting requests, the Node.js API stops processing them, and PostgreSQL stops accepting writes. Any in-flight transactions are lost. If the PostgreSQL volume is on the host machine's ephemeral disk, data written after the last backup is also lost. The stability history is irrelevant — hardware failure is a matter of when, not if. Multi-AZ deployment means nginx routes traffic to app instances in a second availability zone while the failed zone is repaired. Users experience no downtime beyond the few seconds for health checks to mark the failed instance as unhealthy."
+    answer="One host failure stops nginx, Node and PostgreSQL together. A second host in the same zone helps with a machine failure but not a zone outage. On recoverable storage PostgreSQL can replay its log after restart; uncommitted writes roll back. A commit may have succeeded even if the reply was lost, so deduplicate retries using an order ID. Permanent disk loss requires a replica or restore."
   />
   <ScenarioQuestion
     question="You are mapping the Node.js API to a cloud equivalent. Your colleague suggests using a raw EC2 instance (IaaS) because it is familiar. Under what conditions would managed containers (PaaS) be the better choice, and what operational work does that tradeoff eliminate?"
-    answer="Managed containers are the better choice when the application already has a working Dockerfile and the team does not need to customize the operating system or install kernel modules. Choosing ECS/Fargate or Cloud Run over a raw EC2 instance eliminates the need to manually install Docker on the VM, write and maintain a systemd unit to restart the container on crash, apply OS security patches, resize the instance when traffic grows, and configure health checks that replace failed containers. The application team keeps all control over the container image — the runtime environment, dependencies, and startup command — while the platform handles the machine management underneath. The tradeoff is that if the team later needs a custom kernel module or a non-standard OS configuration, migrating from PaaS to IaaS requires re-architecting the deployment."
+    answer="If a standard container environment suits the API, ECS on Fargate or Cloud Run removes host provisioning, host patches and container engine maintenance. You still define readiness, resource limits, scaling settings and image updates. If the app needs a custom kernel module, a VM gives you control over the guest kernel."
   />
   <VerificationChecklist
     title="Verify Your Understanding"
@@ -170,7 +171,7 @@ This course is provider-agnostic. Cloud concepts are identical across providers 
       {
         id: "cld-01-regions",
         label: "Can explain the difference between a region and an availability zone",
-        hint: "Region = geographic location (city), AZ = isolated building within that region with independent power/cooling"
+        hint: "Region = geographic area. AWS AZ = one or more data centers designed to isolate infrastructure failures."
       },
       {
         id: "cld-01-compose-map",
@@ -179,8 +180,8 @@ This course is provider-agnostic. Cloud concepts are identical across providers 
       },
       {
         id: "cld-01-multiaz",
-        label: "Can explain why multi-AZ deployment prevents downtime from a single hardware failure",
-        hint: "Each AZ is a physically separate building. A load balancer distributes traffic across AZs. One AZ failing means the load balancer stops routing to it — healthy AZs continue serving traffic."
+        label: "Can explain why two API zones alone may not keep orders working",
+        hint: "Trace the database write, health detection delay and peak load on the surviving zone."
       }
     ]}
   />
@@ -195,23 +196,23 @@ This course is provider-agnostic. Cloud concepts are identical across providers 
       items: [
         { command: "IaaS", description: "Infrastructure as a Service — rent VMs, manage OS and runtime yourself. EC2 (AWS), Compute Engine (GCP), Azure VMs." },
         { command: "PaaS", description: "Platform as a Service — push container image, provider manages host/scaling. ECS/Fargate (AWS), Cloud Run (GCP), Container Apps (Azure)." },
-        { command: "SaaS", description: "Software as a Service — consume a fully managed application. RDS (AWS managed DB), BigQuery (GCP), GitHub." }
+        { command: "SaaS", description: "Software as a Service — consume a finished application such as hosted GitHub." }
       ]
     },
     {
       title: "Geography",
       items: [
         { command: "Region", description: "Distinct geographic location (city/metro). Examples: us-east-1 (AWS), us-central1 (GCP), eastus (Azure)." },
-        { command: "Availability Zone (AZ)", description: "Isolated data center building within a region. Independent power, cooling, networking. Failure of one AZ does not affect others." },
+        { command: "Availability Zone (AZ)", description: "One or more data centers within a region designed to isolate failures." },
         { command: "Multi-AZ deployment", description: "Running resources in multiple AZs behind a load balancer. Standard pattern for high availability." }
       ]
     },
     {
       title: "Providers",
       items: [
-        { command: "AWS", description: "Amazon Web Services (2006). Largest service catalog. Service prefix: aws_ in OpenTofu/Terraform." },
-        { command: "GCP", description: "Google Cloud Platform (2011). Strong in data engineering and ML workloads. Service prefix: google_ in OpenTofu." },
-        { command: "Azure", description: "Microsoft Azure (2010). Enterprise adoption via Active Directory integration. Service prefix: azurerm_ in OpenTofu." }
+        { command: "AWS", description: "EC2: zonal subnet. OpenTofu prefix aws_." },
+        { command: "GCP", description: "Compute Engine: regional subnet. OpenTofu prefix google_." },
+        { command: "Azure", description: "Azure VMs: regional subnet. OpenTofu prefix azurerm_." }
       ]
     }
   ]}
@@ -228,7 +229,7 @@ export const quiz = [
       "Encrypted peer-to-peer file sharing across the internet",
     ],
     correctIndex: 1,
-    explanation: "Cloud computing is renting compute, storage, and networking resources from a large-scale data center and managing them via API calls (or IaC tools like OpenTofu) rather than calling a vendor to provision physical hardware. The marketing language of infinite scalability describes a real characteristic, but the underlying reality is API-managed hardware.",
+    explanation: "An API lets you request rented compute, storage and networking without installing hardware. Capacity, quotas and provisioning time are still real limits.",
   },
   {
     id: "cloud-q2",
@@ -244,7 +245,7 @@ export const quiz = [
   },
   {
     id: "cloud-q3",
-    question: "A team pushes a Docker image to AWS ECS and the platform handles scaling and load balancing. Which service model does this represent?",
+    question: "A team deploys its Node image to ECS on Fargate. AWS operates the hosts and container engine. Which broad model best describes this arrangement?",
     options: [
       "IaaS, because Docker containers are involved",
       "SaaS, because no servers are visible to the team",
@@ -252,23 +253,23 @@ export const quiz = [
       "IaaS, because the team built the Docker image themselves",
     ],
     correctIndex: 2,
-    explanation: "PaaS means you manage the application code while the provider manages the OS, runtime, scaling, and load balancing. ECS with Fargate is a PaaS pattern: you push a container image and the platform runs it across machines. Building the Docker image yourself is irrelevant to the service model classification.",
+    explanation: "This is a platform pattern. AWS maintains the container runtime; you maintain the Node runtime inside the image and configure scaling.",
   },
   {
     id: "cloud-q4",
     question: "What is the primary difference between a cloud region and an availability zone?",
     options: [
       "Regions are virtual; availability zones are physical buildings",
-      "A region is a geographic location; an AZ is an isolated data center building within that region",
+      "A region is a geographic area; an AZ is an isolated group of one or more data centers within it",
       "Availability zones span multiple regions for redundancy",
       "Regions are single data centers; AZs are groups of regions",
     ],
     correctIndex: 1,
-    explanation: "A region is a distinct geographic location, typically a city or metro area such as Northern Virginia (us-east-1). Within each region there are multiple availability zones, each an isolated data center building with independent power, cooling, and networking. AZs in the same region are connected by low-latency fiber but fail independently.",
+    explanation: "A zone groups facilities designed to isolate power and connectivity failures. A regional incident can still affect several zones.",
   },
   {
     id: "cloud-q5",
-    question: "Your API runs in a single availability zone. That AZ experiences a hardware failure at 2 AM. What is the outcome?",
+    question: "Your only API VM is in an AWS zone that becomes entirely unreachable. No automatic recovery is configured. What happens?",
     options: [
       "The cloud provider automatically migrates the instance to another AZ with no downtime",
       "The API remains available because the region is still healthy",
@@ -276,19 +277,19 @@ export const quiz = [
       "Traffic is automatically rerouted to the nearest region",
     ],
     correctIndex: 2,
-    explanation: "A single-AZ deployment is a single point of failure. If that AZ loses power or connectivity, all resources in it stop, and there is no automatic migration. Recovery requires either the AZ to be restored or manual intervention to relaunch in a healthy AZ. Multi-AZ deployment with a load balancer is required to survive AZ failures without downtime.",
+    explanation: "No other copy can receive requests. Recovery needs the original zone back or replacement capacity elsewhere, plus access to dependencies.",
   },
   {
     id: "cloud-q6",
-    question: "Which cloud provider is described as having the oldest ecosystem and widest service breadth?",
+    question: "Where must two ordinary VMs in different zones of one region use different subnets because each subnet belongs to one zone?",
     options: [
-      "GCP, founded 2011, strongest in data and ML workloads",
-      "Azure, founded 2010, dominant in enterprise via Active Directory",
-      "AWS, founded 2006, largest market share",
-      "All three providers have equivalent service breadth",
+      "Google Cloud Compute Engine",
+      "Azure Virtual Machines",
+      "AWS EC2",
+      "All three providers",
     ],
     correctIndex: 2,
-    explanation: "AWS was founded in 2006 and has the largest market share along with the widest service catalog of the three major providers. GCP is known for its data engineering and ML capabilities, and Azure for enterprise adoption through Active Directory integration.",
+    explanation: "AWS subnets are zonal. Google Cloud and Azure subnets are regional, so a subnet can serve VMs in multiple zones.",
   },
   {
     id: "cloud-q7",
@@ -296,11 +297,11 @@ export const quiz = [
     options: [
       "The plan/apply cycle and state management work differently on cloud providers",
       "You must write a separate CLI script because HCL does not support cloud resources",
-      "Only the provider block and resource type names change; the plan/apply cycle and state management are identical",
+      "Provider settings, resource types and arguments change; the plan/apply and state workflow transfers",
       "Cloud providers require importing existing resources manually before you can manage them",
     ],
     correctIndex: 2,
-    explanation: "Cloud providers in OpenTofu work exactly the same way as the Docker provider. You declare resources in HCL, run tofu plan and tofu apply, and state tracks drift. The only differences are the provider block and the resource type names. The underlying workflow is identical.",
+    explanation: "OpenTofu still compares desired and live state through a provider. AWS has its own credentials, placement constraints and resource replacement rules.",
   },
   {
     id: "cloud-q8",

@@ -1,0 +1,95 @@
+---
+title: "Who turns source into instructions?"
+description: "Trace the same calculation through an interpreter and a compiler, then inspect the bytecode Node produces."
+module: "Origins"
+moduleSlug: "00-origins"
+lessonSlug: "03-from-text-to-execution"
+order: 3
+difficulty: "Foundation"
+estimatedMinutes: 5
+prerequisites: ["00-origins/02-machine-instructions"]
+tags: ["compiler", "interpreter", "machine code", "bytecode", "V8", "JIT"]
+---
+
+Suppose you download Node once, then run a thousand different scripts. Your processor can already execute Node's machine instructions. **Does each script need its own machine code too?**
+
+No. To see how this can work, imagine implementing the smallest useful calculator.
+
+## A program can read another program
+
+Our calculator has one working number called the accumulator. It starts at zero. We've invented two commands: `SET n` replaces the working number with `n`; `ADD n` increases it by `n`. In this example each command is two bytes: one for the operation and one for a small nonnegative number. We assign `SET` the code 1 and `ADD` the code 2.
+
+That is enough to read the byte sequence `1 6 2 1`. Take it two bytes at a time. Predict the accumulator before pressing Next step.
+
+<Walkthrough title="What does 1 6 2 1 do?" steps={[
+  {label:'Start',value:'Unread: 1 6 2 1     Total: 0',detail:'The calculator begins at the first byte. It already knows the rules for SET and ADD.'},
+  {label:'Read 1 6',value:'SET 6     Total: 6',detail:'The first byte selects SET. The second supplies the number 6. Advance the reading position by two bytes.'},
+  {label:'Read 2 1',value:'ADD 1     Total: 7',detail:'The 2 selects ADD. Here the 1 is an argument, not another SET. There are no more commands to read.'}
+]} />
+
+The program that reads those commands and performs their actions is an **interpreter**. Its basic loop can be written in JavaScript; assume valid input for this first version:
+
+```js
+function run(bytes) {
+  let total = 0
+  for (let i = 0; i < bytes.length; i += 2) {
+    const op = bytes[i]
+    const n = bytes[i + 1]
+    if (op === 1) total = n
+    else if (op === 2) total += n
+    else throw Error('Unknown operation')
+  }
+  return total
+}
+```
+
+That invented instruction format is **bytecode**: instructions for a machine defined in software. The physical CPU does not have to recognize our number `2` as ADD. It executes the machine code that implements the loop, including the comparison `op === 2` and the work required for `total += n`.
+
+<InlineCheck id="translate-loop" />
+
+## Where did the four bytes come from?
+
+Somebody had to translate the source `6 + 1` into `SET 6; ADD 1`. A **compiler** translates a program from one representation into another. Its output might be bytecode, another source language or instructions for a particular processor. It need not execute the result.
+
+Here are two possible designs for our calculator. Both start with the same source. Compare **what the CPU runs** in the last step of each path.
+
+<Walkthrough title="Two ways to run the same sum" steps={[
+  {label:'Common input',value:'Source: 6 + 1',detail:'Both implementations must recognize two numbers and an addition. They can choose different ways to perform it.'},
+  {label:'Bytecode path',value:'Source → [1, 6, 2, 1] → interpreter',detail:'A compiler produces our four bytes. The CPU runs the interpreter, which reads them as data and keeps a running total.'},
+  {label:'Native path',value:'Source → code for the target CPU',detail:'A compiler could produce instructions to put 6 in a register and add 1. When run, those instructions execute without our bytecode loop.'},
+  {label:'Optimized path',value:'6 + 1 → 7',detail:'If the addition cannot have any other observable effect, a compiler can compute it ahead of time. It may only need to load 7, or do nothing if the result is unused.'}
+]} />
+
+Translating ahead of time trades preparation work for less work later. Interpreting lets you reuse a relatively small engine for many programs. Neither choice guarantees speed. Translating an expensive function once might pay off after ten thousand calls; compiling a one-off function might take longer than just interpreting it.
+
+<InlineCheck id="translate-fold" />
+
+## What Node actually does
+
+V8 is the software that executes JavaScript in Node. It has an [interpreter called Ignition](https://v8.dev/docs/ignition) and [compilers that can generate machine code while the program runs](https://v8.dev/blog/maglev). That latter strategy is called **just-in-time compilation**, or JIT. Compiler and interpreter can be coworkers inside one engine.
+
+Our four-byte example is **not** V8's format. Even the meaning of `+` differs: in JavaScript, `"6" + 1` gives `"61"`. A real engine has to preserve that possibility unless it can establish that it is working with numbers.
+
+<ExerciseCard title="Find an addition in real V8 bytecode" difficulty="Foundation"
+  scenario="Use Node.js 24 in a terminal. These diagnostic flags belong to V8, not the JavaScript language. Their output may change between versions."
+  objective="Compare a function that needs an input with one that can return a constant. Predict which one needs an addition at run time."
+  steps={[
+    {step:1,description:'Print bytecode for just the named function. Ignore addresses. Look for a load, an addition such as AddSmi or Add, and Return.',command:`node --print-bytecode --print-bytecode-filter=increment -e "function increment(n){return n+1} console.log(increment(6))"`},
+    {step:2,description:'Compare the body with the constant case. Look for a load of 7 instead of a separate addition.',command:`node --print-bytecode --print-bytecode-filter=fixed -e "function fixed(){return 6+1} console.log(fixed())"`},
+    {step:3,description:'Call increment with the string 6 instead. Does the printed result change? Explain why the engine cannot always replace n + 1 with a single integer addition.',command:`node -e "function increment(n){return n+1} console.log(increment('6'))"`}
+  ]}>
+  <VerificationChecklist items={[
+    {id:'translate-print',label:'I compared both printed results with the bytecode and noted whether my version folded the constant.'},
+    {id:'translate-hardware',label:'I can explain why a V8 bytecode listing is not a list of my processor’s native instructions.'}
+  ]} />
+</ExerciseCard>
+
+Now put a TypeScript annotation in the function: `function increment(n: number)`. Does the engine need a new instruction for the colon? [Find out which tool reads it](/modules/00-origins/04-languages-and-hosts).
+
+export const quiz = [
+  {id:'translate-loop',question:'A calculator interprets the byte pair 2, 8 as ADD 8. How can this work on a CPU where 2 does not mean ADD?',options:['The interpreter reads 2 as data and performs the operation using its own code','The operating system rewires the CPU','The file must be native code','Every CPU reserves 2 for ADD'],correctIndex:0,explanation:'The interpreter implements the meaning of the invented instruction. The CPU runs the interpreter.'},
+  {id:'translate-fold',question:'A function returns the constant 6 + 1. Its compiled form just loads 7. Which explanation fits?',options:['Addition was skipped incorrectly','The processor lost an instruction','The compiler already calculated the constant','Source and machine instructions are always one to one'],correctIndex:2,explanation:'Constant folding computes a known result while translating the program.'},
+  {id:'translate-both',question:'One tool translates source into bytecode and another executes that bytecode. What are their respective jobs?',options:['Editor and operating system','Compiler and interpreter','Interpreter and compiler','Parser and storage device'],correctIndex:1,explanation:'Translation produces another representation; interpretation performs the actions represented.'},
+  {id:'translate-pairs',question:'SET replaces a total, ADD increases it. What does SET 4, ADD 3, SET 2 leave in the total?',options:['9','7','4','2'],correctIndex:3,explanation:'The final SET replaces the intermediate 7 with 2.'},
+  {id:'translate-delayed',question:'A server compiles a function to native code after thousands of interpreted calls. What would justify the extra work?',options:['Bytecode cannot implement a loop','Repeated calls may repay the cost of generating native instructions','Each call changes the CPU instruction set','All functions must eventually be compiled to run once'],correctIndex:1,explanation:'Repeated execution can make an up-front translation cost worthwhile. This is a tradeoff, not a speed guarantee.'}
+]

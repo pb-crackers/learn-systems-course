@@ -13,7 +13,7 @@ tags: ["permissions", "chmod", "chown", "users", "groups", "sticky-bit"]
 
 ## Overview
 
-A deploy failed because the application couldn't write to its log directory. The fix was one `chmod` command, but understanding WHY it failed requires knowing how Linux decides who can do what to every file. The permission check happens in the kernel — it's not optional and it's not configurable by user-space code.
+A deploy fails opening `/opt/webapp/config/app.conf`. Reading it as root works. Why does the service still get permission denied? Check the identity **doing the open**, not just the person who installed the file.
 
 This lesson explains the Linux permission model from first principles: how the kernel identifies processes by UID (not username), what each permission bit means for files versus directories, how to read and set permissions in both symbolic and numeric formats, and what setuid/setgid/sticky bits actually do at the kernel level.
 
@@ -26,7 +26,7 @@ The Linux kernel identifies users and groups by numbers, not names. Every proces
 - A **GID** (Group ID): the primary group of that user
 - A set of **supplementary group IDs**: additional groups the user belongs to
 
-When you log in as `alice`, the login process looks up `alice` in `/etc/passwd`, reads her UID (say, 1001), and sets the UID of all processes you start to 1001. The username `alice` is a human-readable label. The kernel only ever compares numbers.
+A login service looks up your account (often in `/etc/passwd`) and sets credentials inherited by your shell and its children. Linux distinguishes real, effective, saved and filesystem IDs. For ordinary file checks, the filesystem IDs normally match the effective IDs. Compare `id` with `grep -E '^(Uid|Gid|Groups):' /proc/$$/status`: on the Uid and Gid lines those four IDs appear in that order. Changing group membership does not retroactively refresh existing shells.
 
 **`/etc/passwd`** stores user accounts:
 ```
@@ -75,38 +75,23 @@ Each permission set has three bits:
 | **Write (w)** | 2 | Can modify the file's contents |
 | **Execute (x)** | 1 | Can run the file as a program |
 
-The kernel evaluates permissions in order: owner first, then group, then other. If the process's UID matches the file's owner UID, the owner permissions apply — group and other are ignored, even if they would grant more access.
+Assume an ordinary unprivileged process, a writable mount, and no extra access-control lists (ACLs) or security policies. For each object Linux picks **one** class: matching owner first, otherwise matching group (including supplementary groups), otherwise other. It does not add classes or fall back after a denial. Extra rules can matter in production.
 
 **Permissions mean different things for files vs directories:**
 
 | Permission | On a file | On a directory |
 |------------|-----------|----------------|
 | **read (r)** | Can read file contents | Can list directory contents (`ls`) |
-| **write (w)** | Can modify file contents | Can create, delete, rename files inside |
+| **write (w)** | Can modify file contents | With `x`, can change directory entries (create, delete, rename) |
 | **execute (x)** | Can run as a program | Can `cd` into the directory and access files by name |
 
 <Callout type="tip" title="Missing Execute on a Directory">
-The most common permission error: "Permission denied" when accessing a file inside a directory, even though you have read permission on the file itself. The issue is that `x` on the directory is required to traverse it. Without directory execute, you cannot access anything inside — not even if you know the exact filename. Run `ls -la` on the parent directory to check its `x` bit.
+A readable file behind a directory you cannot search is still inaccessible by that path. Inspect each directory itself with `ls -ld /opt /opt/webapp /opt/webapp/config`. Directory read permission lists names, but is not required to open a known name. Conversely, deleting a name generally requires write and search on the parent, not write on the file.
 </Callout>
 
 ### Reading Permission Strings
 
-The `ls -la` output shows permissions as a 10-character string:
-
-```
--rwxr-xr--
-^   ^   ^
-|   |   other permissions (r--)
-|   group permissions (r-x)
-owner permissions (rwx)
-
-^ first character: file type
-  - = regular file
-  d = directory
-  l = symbolic link
-  b = block device
-  c = character device
-```
+Read `-rwxr-xr--` as four pieces. First `-` is a regular file (`d` directory, `l` symlink, `b` block device, `c` character device). Then `rwx` belongs to the owner, `r-x` to the group, and `r--` to everyone else. A dash in a permission slot means that bit is absent. A trailing `+` can indicate additional access rules.
 
 **Examples:**
 
@@ -132,6 +117,19 @@ So `chmod 755` means: owner=7(rwx), group=5(r-x), other=5(r-x).
 
 <InlineCheck id="perm-q2" />
 
+Suppose the service is UID 33, group 33. Root owns the path, and the file already grants group read. Predict the **first** check that fails.
+
+<Walkthrough title="Can UID 33 read app.conf?" steps={[
+  {label: 'Reach webapp', value: '/opt/webapp   0:0   755', detail: 'Assume / and /opt are searchable. At webapp neither owner nor group matches, so other applies. Its 5 includes search (1).'},
+  {label: 'Search config', value: 'config   0:33   740', detail: 'Group matches. Its 4 allows listing but not search. The lookup stops before Linux tests app.conf.'},
+  {label: 'Grant search', value: 'chmod g+x config → 750', detail: 'From the webapp directory, the owner adds just the missing group bit. The service can now reach the name.'},
+  {label: 'Open', value: 'app.conf   0:33   640', detail: 'Group 4 allows reading but not writing. Other gets nothing. No ownership transfer or world-readable secret is needed.'}
+]} />
+
+If the same service owned a file with mode `040`, it would get the owner digit **0**, not group 4. Check identity before interpreting the bits.
+
+<InlineCheck id="perm-q3" />
+
 ### chmod: Changing Permissions
 
 **Symbolic mode** — human-readable, modifies specific bits:
@@ -152,7 +150,7 @@ chmod 777 shared/      # rwxrwxrwx — world-writable (avoid)
 ```
 
 <Callout type="warning" title="chmod 777 Is a Security Antipattern">
-Setting permissions to 777 (world-writable) is almost never correct. It means any process running as any user on the system can modify the file. For a web application's upload directory, this means any compromised process (a hacked PHP script, a container escape) can overwrite any file. The minimum permissions that solve a problem are always the right choice. Start with 644 or 755 and add only what is needed.
+A world-writable, searchable directory usually lets unrelated users replace names, even when the files themselves are read-only. Grant the service only the operations it needs. For secrets, start private rather than applying a world-readable default.
 </Callout>
 
 <InlineCheck id="perm-q4" />
@@ -174,17 +172,17 @@ chgrp developers project/
 chgrp -R www-data /var/www/html/
 ```
 
-**Why only root can chown**: If unprivileged users could change file ownership, a user could give a setuid binary to root, escalating privileges. The kernel enforces that only UID 0 (root) or a process with `CAP_CHOWN` capability can change file ownership.
+Changing the owner requires the relevant privilege (`CAP_CHOWN`). An ordinary owner can generally change a file’s group to one they belong to.
 
 ### Special Permission Bits
 
 Beyond the standard rwx bits, there are three special bits that modify execution behavior:
 
-**setuid (SUID, 4000)**: When set on an executable, it runs with the **owner's UID** rather than the caller's UID. `/usr/bin/passwd` is the canonical example — it needs to write to `/etc/shadow` (owned by root, mode 640) so it runs as root even when called by a normal user. Shown as `s` in the owner execute position: `-rwsr-xr-x`.
+**setuid (4000)**: On an eligible compiled executable, Linux sets the effective UID to the file owner at exec. A common example is `/usr/bin/passwd` updating protected password records. Look for `s` in the owner execute position. Linux ignores this bit on scripts; a `nosuid` mount or a no-new-privileges policy can also prevent elevation.
 
-**setgid (SGID, 2000)**: When set on an executable, it runs with the **owner's GID**. When set on a **directory**, new files created inside inherit the directory's group (instead of the creator's primary GID) — useful for shared project directories. Shown as `s` in the group execute position: `-rwxr-sr-x` (executable) or `drwxr-sr-x` (directory).
+**setgid (2000)**: An eligible executable sets the effective group to the file’s group. On a directory, new files inherit that directory’s group. This helps a shared project keep consistent ownership, but does not grant write permission. Look for `s` in the group execute position.
 
-**Sticky bit (1000)**: When set on a directory, only the file's **owner** (or root) can delete or rename files inside — other users cannot delete each other's files even if they have write permission on the directory. `/tmp` always has the sticky bit set. Shown as `t` in the other execute position: `drwxrwxrwt`.
+**Sticky bit (1000)**: On a directory this restricts removal and renaming to the entry owner, directory owner or appropriately privileged caller, subject to other permission checks. It does not protect writable contents from edits. A conventional `/tmp` has mode `1777` (`drwxrwxrwt`). Uppercase `T` means sticky without other-execute.
 
 <Callout type="deep-dive" title="Security Implications of SUID">
 SUID binaries are high-value attack targets. When a SUID binary has a vulnerability (buffer overflow, command injection), an attacker can exploit it to run arbitrary code as the owner (often root). This is why the number of SUID binaries on a system should be minimized and audited regularly.
@@ -207,7 +205,7 @@ When a new file or directory is created, its initial permissions are determined 
 
 - Default for files: `0666` (rw-rw-rw-)
 - Default for directories: `0777` (rwxrwxrwx)
-- The umask bits are **subtracted**: `permissions = default & ~umask`
+- Without a default directory ACL, bits set in the mask are **cleared** from the requested mode: `requested & ~umask`. This is not subtraction. For example `0666` with `0111` remains `0666`: no execute bits were requested.
 
 Common umask values:
 
@@ -222,9 +220,11 @@ umask          # show current umask
 umask 027      # set umask for current shell session
 ```
 
-The umask is set per-process and inherited by child processes. It is configured system-wide in `/etc/profile` or `/etc/login.defs`.
+Children inherit the mask. A service manager may set a different mask than a login shell. Existing files do not change when you change the mask.
 
 <InlineCheck id="perm-q8" />
+
+**Exit:** Before changing a file mode, identify the caller, requested operation and first directory or file that denies it. Next, find that caller in Linux’s process records.
 
 ## Hands-On Exercise
 
@@ -306,12 +306,12 @@ The umask is set per-process and inherited by child processes. It is configured 
     },
     {
       step: 6,
-      description: "Make the scripts directory executable by owner and group, but not writable by group. Use symbolic mode.",
-      command: "chmod 750 /opt/webapp/scripts && ls -la /opt/webapp/",
+      description: "Keep the script and config root-owned. Allow only the service group to read the config and run a harmless script.",
+      command: "cd /opt/webapp && printf '#!/bin/sh\\necho ready\\n' > scripts/check && chown root:www-data config/app.conf scripts scripts/check && chmod 640 config/app.conf && chmod 750 scripts scripts/check && ls -la /opt/webapp/",
       annotations: [
         { token: "chmod", description: "Changes the permission bits of a file or directory" },
         { token: "750", description: "Sets permissions to rwxr-x--- — owner gets full access, group gets read and execute only, other gets no access" },
-        { token: "/opt/webapp/scripts", description: "Specifies the scripts directory to restrict — allows the www-data group to execute scripts but not modify them" },
+        { token: "scripts/check", description: "The test executable must itself grant execute permission in addition to directory search." },
         { token: "&&", description: "Runs the next command only if the preceding command exited successfully" },
         { token: "ls", description: "Lists directory contents with detailed metadata" },
         { token: "-l", description: "Shows the full permission string for each entry so you can see the scripts directory changed" },
@@ -321,23 +321,23 @@ The umask is set per-process and inherited by child processes. It is configured 
     },
     {
       step: 7,
-      description: "Set the sticky bit on the logs directory so only the file owner can delete log files. This protects logs from being deleted by other processes.",
-      command: "chmod +t /opt/webapp/logs && ls -la /opt/webapp/",
+      description: "Grant the app group access to logs and the existing file. Add sticky to restrict removal of root-owned entries, not edits to writable contents.",
+      command: "chown root:www-data logs logs/app.log && chmod 770 logs && chmod 660 logs/app.log && chmod +t logs && ls -la /opt/webapp/",
       annotations: [
         { token: "chmod", description: "Changes the permission bits of a file or directory" },
-        { token: "+t", description: "Adds the sticky bit to the directory — only the file owner or root can delete or rename files inside" },
-        { token: "/opt/webapp/logs", description: "Specifies the logs directory to protect — prevents any process from deleting another process's log files" },
+        { token: "+t", description: "Restricts deletion and renaming by non-owners in a shared directory" },
+        { token: "logs", description: "The directory is root-owned with group www-data" },
         { token: "&&", description: "Runs the next command only if the preceding command exited successfully" },
         { token: "ls", description: "Lists directory contents with detailed metadata" },
-        { token: "-l", description: "Shows the full permission string so you can confirm the sticky bit appears as 't' in the other-execute position" },
+        { token: "-l", description: "Look for uppercase T: sticky is set and other has no execute bit" },
         { token: "-a", description: "Includes hidden entries in the listing" },
         { token: "/opt/webapp/", description: "Specifies the parent directory to list so all subdirectory permissions are visible at once" }
       ]
     },
     {
       step: 8,
-      description: "Verify the sticky bit is shown as 't' in the other-execute position.",
-      command: "stat /opt/webapp/logs | grep -E 'Access.*Uid'",
+      description: "Check for mode 1770 (uppercase T). Run as www-data: expect ready, a readable but not writable config, and a successful append.",
+      command: "stat /opt/webapp/logs | grep -E 'Access.*Uid'; su -s /bin/sh www-data -c 'cd /opt/webapp && test -r config/app.conf && test ! -w config/app.conf && scripts/check && echo started >> logs/app.log' && tail -1 logs/app.log",
       annotations: [
         { token: "stat", description: "Displays complete metadata for a file or directory including the octal permission value and owner information" },
         { token: "/opt/webapp/logs", description: "Specifies the logs directory to inspect — you will see the full permission string including the sticky bit" },
@@ -348,18 +348,14 @@ The umask is set per-process and inherited by child processes. It is configured 
     },
     {
       step: 9,
-      description: "Check your current UID and explore what the kernel would do: try to read the config as a different user. Add a test user and switch to it.",
-      command: "useradd -m testuser && su - testuser -c 'cat /opt/webapp/config/app.conf'",
+      description: "The image already includes testuser. Expect Permission denied for this unrelated account; a successful read would be a policy failure.",
+      command: "su - testuser -c 'cat /opt/webapp/config/app.conf'",
       annotations: [
-        { token: "useradd", description: "Creates a new user account on the system" },
-        { token: "-m", description: "Creates a home directory for the new user at /home/username" },
-        { token: "testuser", description: "Specifies the username for the new account — this user has no special privileges and no access to the config file" },
-        { token: "&&", description: "Runs the next command only if the preceding command exited successfully" },
-        { token: "su", description: "Switches to another user account for the following command" },
-        { token: "-", description: "Simulates a full login for the target user, loading their environment and starting in their home directory" },
-        { token: "testuser", description: "Specifies the user to switch to — the unprivileged test account just created" },
+        { token: "su", description: "Run a command as another user" },
+        { token: "-", description: "Use a login shell" },
+        { token: "testuser", description: "An existing user outside the service group" },
         { token: "-c", description: "Runs the specified command string as the target user instead of opening an interactive shell" },
-        { token: "'cat /opt/webapp/config/app.conf'", description: "Specifies the command to run as testuser — attempting to read the 600-permission config file to demonstrate the permission denial" }
+        { token: "'cat /opt/webapp/config/app.conf'", description: "The other class on the 640 config has no read permission" }
       ]
     },
     {
@@ -386,15 +382,15 @@ The umask is set per-process and inherited by child processes. It is configured 
   />
   <ScenarioQuestion
     question="A junior developer set the logs directory to chmod 777 so every process can write logs. What specific security risk does this create, and what permission would you use instead?"
-    answer="chmod 777 means any process running as any user can delete or rename log files inside the directory (write permission on a directory controls creating and deleting entries). If the application is compromised, an attacker could delete evidence of the intrusion by wiping logs. They could also plant false log entries. The sticky bit (chmod +t or 1777) is the correct solution: it preserves world-write so all processes can create log files, but only the file owner or root can delete or rename each file. This is exactly how /tmp works — world-writable but sticky."
+    answer="Unrelated users could replace or delete names. Use root:www-data and 0770 for a directory where only the service group needs to create files. Add sticky if group members should not remove one another’s entries. Restrict file content permissions separately; sticky alone does not prevent tampering."
   />
   <VerificationChecklist
     title="Verify Your Work"
     items={[
       {
         id: "config-600",
-        label: "secret.txt (or app.conf) has permissions 600 — owner read/write only",
-        hint: "Run: ls -la /opt/webapp/config/app.conf — should show -rw------- with owner as your user"
+        label: "You verified 600 before selectively granting service-group read access",
+        hint: "After step 6 expect root:www-data and 640, with www-data unable to write the file."
       },
       {
         id: "scripts-executable",
@@ -403,13 +399,13 @@ The umask is set per-process and inherited by child processes. It is configured 
       },
       {
         id: "sticky-bit",
-        label: "The logs/ directory has the sticky bit set (shown as 't')",
-        hint: "Run: ls -la /opt/webapp/ — the logs/ line should show drwxrwxrwt or similar with 't' at end"
+        label: "The logs directory has sticky set and excludes unrelated users",
+        hint: "Look for drwxrwx--T (1770)."
       },
       {
         id: "permission-denied",
-        label: "A non-owner user cannot read a 600 file even though they can see its directory listing",
-        hint: "The kernel checks the owner UID first — if it matches, only owner permissions apply. 600 means no access for group or other."
+        label: "The unrelated testuser cannot read the group-readable config",
+        hint: "Mode 640 gives the other class no access."
       },
       {
         id: "tmp-sticky",
@@ -542,19 +538,19 @@ export const quiz = [
   },
   {
     id: 'perm-q7',
-    question: 'What does the sticky bit (1000) do when set on a directory, and which well-known system directory always has it?',
+    question: 'What does sticky (1000) do on a directory, and where is it commonly used?',
     options: [
       'Prevents the directory from being deleted by anyone except root; /root always has it',
       'Makes files inside the directory executable by all users; /usr/bin always has it',
-      'Allows only the file owner (or root) to delete or rename files inside; /tmp always has it',
+      'Restricts removal and renaming to entry owners, directory owners and privileged callers; common on /tmp',
       'Makes all files in the directory inherit the directory\'s permissions; /etc always has it',
     ],
     correctIndex: 2,
-    explanation: 'The sticky bit on a directory restricts deletion and renaming: only the file\'s owner or root can remove or rename files inside, even if other users have write permission on the directory. /tmp is world-writable so anyone can create files there, but the sticky bit prevents users from deleting each other\'s temporary files.',
+    explanation: 'Sticky adds a restriction on changing directory entries. It does not prevent edits to writable files.'
   },
   {
     id: 'perm-q8',
-    question: 'A new file is created in a shell where umask is set to 022. What permissions will the file have?',
+    question: 'An application requests 0666 for a new file. With umask 022 and no default ACL, what mode results?',
     options: [
       '777 (rwxrwxrwx)',
       '644 (rw-r--r--)',
@@ -562,6 +558,6 @@ export const quiz = [
       '600 (rw-------)',
     ],
     correctIndex: 1,
-    explanation: 'The default for new files is 0666 (rw-rw-rw-). The umask bits are subtracted: 0666 & ~022 = 0644. So group and other lose their write bits, giving rw-r--r-- (644). This is the standard default that prevents group and other from writing to new files while keeping them readable.',
+    explanation: 'Clear the group and other write bits: 0666 & ~022 = 0644. This masks bits rather than subtracting numbers.'
   },
 ]

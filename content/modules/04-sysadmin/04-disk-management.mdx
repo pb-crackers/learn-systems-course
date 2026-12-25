@@ -13,13 +13,13 @@ tags: ["disk", "fdisk", "mount", "fstab", "lvm", "df", "du", "block-devices", "f
 
 ## Overview
 
-A production database is running slow. `df -h` shows the data volume at 97% capacity. You need to add storage, partition it, format it, and mount it without taking down the database. Do this wrong — a bad `/etc/fstab` entry — and the server will not boot. Understanding block devices, filesystems, and mount points from first principles is the difference between a clean maintenance window and an emergency recovery.
+Your deployment writes uploads to `/mnt/data`. After a reboot the directory still exists, but the uploads are gone and `/` is filling up. Before you restore anything, ask **which filesystem answers that path right now?** Knowing a path is not the same as knowing the device behind it. Start with inspection. Formatting is never a repair for a missing mount.
 
 ## How It Works
 
 ### Block Devices: The Kernel's Disk Abstraction
 
-The Linux kernel presents every storage device — hard drive, SSD, USB drive, cloud volume — as a **block device** file in `/dev/`. A block device is a file that you can read from and write to in fixed-size blocks (typically 512 bytes or 4KB).
+Linux presents many disks and virtual volumes as **block devices**. The driver can address numbered chunks called sectors (often 512 or 4096 bytes). A special file under `/dev/` lets user-space tools ask the kernel to read or write that device. Not every filesystem has a local disk: network filesystems and memory-backed storage are counterexamples.
 
 ```
 /dev/sda        # first SCSI/SATA disk
@@ -31,7 +31,7 @@ The Linux kernel presents every storage device — hard drive, SSD, USB drive, c
 ```
 
 <Callout type="deep-dive" title="Everything Is a File — Including Disks">
-In the Linux Fundamentals lesson on the filesystem, you learned that everything in Linux is a file — including devices. `/dev/sda` is a file that represents a disk. When you run `fdisk /dev/sda`, you are reading and writing that file's contents — which happen to be the partition table. When you run `dd if=/dev/zero of=/dev/sda`, you are overwriting the raw disk data byte-by-byte. The file abstraction makes every disk operation composable with standard Unix tools.
+Writing directly to a device bypasses the filesystem's rules about which blocks belong to which file. A disk without a mount point may already hold valuable data. Do not try partitioning or formatting commands on devices you discover. This lesson uses a new image file in a disposable VM.
 </Callout>
 
 Use `lsblk` to see the block device tree without modifying anything:
@@ -42,35 +42,18 @@ NAME   MAJ:MIN RM  SIZE RO TYPE MOUNTPOINT
 sda      8:0    0   20G  0 disk
 ├─sda1   8:1    0   19G  0 part /
 └─sda2   8:2    0    1G  0 part [SWAP]
-sdb      8:16   0  100G  0 disk    ← unpartitioned second disk
+sdb      8:16   0  100G  0 disk
 ```
 
-<InlineCheck id="disk-q1" />
+Here `sda1` holds `/`, `sda2` provides swap (backing storage for memory pages), and `sdb` shows no child partitions. `lsblk -f` also probes filesystem details. Neither view proves `sdb` is disposable.
 
 ### Partitions: Dividing a Disk
 
 A **partition** is a logically isolated region of a disk, defined by a start sector and end sector in the partition table. The partition table lives in the first sector(s) of the disk.
 
-Two partition table formats exist:
+Two common formats differ in how many sector numbers they can represent. With 512-byte logical sectors, the older **MBR** (Master Boot Record) uses 32 bits: `2^32 × 512 bytes = 2 TiB`. It has four primary entries; one can instead describe an extended partition containing logical partitions. **GPT** (GUID Partition Table) uses 64-bit addresses, normally reserves space for 128 entries and keeps a backup table near the disk's end. Prefer GPT for new disks.
 
-| Format | Max disk size | Max partitions | Notes |
-|--------|--------------|----------------|-------|
-| MBR (Master Boot Record) | 2TB | 4 primary (or 3 primary + extended) | Legacy, 1980s design |
-| GPT (GUID Partition Table) | 9.4ZB | 128 by default | Modern, required for disks > 2TB and UEFI boot |
-
-For new systems, always use GPT unless there is a specific reason to use MBR.
-
-`fdisk` is the classic partition editor (interactive or scriptable). `parted` and `gdisk` are alternatives that handle GPT better. Basic `fdisk` workflow:
-
-```bash
-fdisk /dev/sdb       # open interactive partition editor
-# Inside fdisk:
-# g  — create new GPT partition table (destroys all data)
-# n  — add new partition
-# p  — print current partition table
-# w  — write changes to disk and exit
-# q  — quit WITHOUT writing
-```
+In the interactive editor `fdisk`, `p` prints the table, `g` stages a new GPT, `n` stages a partition and `w` commits changes that can make old data inaccessible. `q` quits without writing. For inspection use `fdisk -l`, not the editor.
 
 <InlineCheck id="disk-q7" />
 
@@ -78,37 +61,26 @@ fdisk /dev/sdb       # open interactive partition editor
 
 A raw partition is just a sequence of blocks — no directories, no files, no names. A **filesystem** provides the structure: a way to organize blocks into files and directories, track free space, store metadata (permissions, timestamps, ownership).
 
-Creating a filesystem writes its metadata structures to the partition:
-
-```bash
-mkfs.ext4 /dev/sdb1        # create ext4 filesystem on first partition of sdb
-mkfs.xfs /dev/sdb1         # create XFS filesystem
-mkfs.vfat /dev/sdb1        # create FAT32 (for USB drives, cross-platform)
-```
-
-**ext4** is the standard Linux filesystem (Ubuntu default). **XFS** is used for large-scale deployments (databases, large files). Once created, the filesystem type is recorded in the partition and can be detected automatically.
+Formatting tools such as `mkfs.ext4`, `mkfs.xfs` and `mkfs.vfat` write a new filesystem's metadata to a chosen target. ext4 is common on Ubuntu, XFS on large data volumes, FAT on removable media. Creating a filesystem can destroy existing contents; it is neither a way to open an existing filesystem nor a secure erase. A whole volume can hold a filesystem without a partition table.
 
 <InlineCheck id="disk-q4" />
 
 ### The Mount Operation
 
-A filesystem becomes accessible by **mounting** it — attaching it at a directory in the existing filesystem tree. The directory it attaches to is called the **mount point**:
+**Mounting** means attaching a filesystem to a directory called a **mount point**. The user-space `mount` utility asks the kernel to change how it resolves paths in the current **mount namespace** (a set of visible mounts). A container may see different mounts from its host. Predict whether a file already in the directory will be copied or deleted.
 
-```bash
-mkdir /mnt/data              # create the mount point directory
-mount /dev/sdb1 /mnt/data    # attach the filesystem there
-```
+<Walkthrough title="Same pathname, different disk" steps={[
+  {label: 'Before', value: '/mnt/data/note → root disk', detail: 'The directory is ordinary. A write to note allocates space on the root filesystem.'},
+  {label: 'Attach', value: '/dev/sdb1 at /mnt/data', detail: 'The kernel now crosses into the attached filesystem at this directory. The previous note is hidden, not copied or deleted.'},
+  {label: 'Write', value: '/mnt/data/photo → sdb1', detail: 'A new open through this path now finds the data volume. Its free space decreases, not that of the root filesystem.'},
+  {label: 'Detach', value: '/mnt/data/note visible again', detail: 'After users close files and leave the directory, umount detaches the volume. Photo remains on sdb1 but is not reachable here until remount.'}
+]} />
 
-After mounting, everything in `/mnt/data/` reads from and writes to `/dev/sdb1`. The mount point directory acts as the entry point. Files written to `/mnt/data/` are stored on the `sdb1` partition.
-
-```bash
-umount /mnt/data     # detach the filesystem (must not be in use)
-mount | grep data    # list currently mounted filesystems (shows all mounts)
-```
+`findmnt -T /mnt/data` shows the filesystem serving the path; `findmnt -M /mnt/data` checks for a mount **at that exact directory**. If only `/` serves the path, stop writers before investigating. Mounting over new uploads would hide them, not migrate them.
 
 ### /etc/fstab: Persistent Mount Configuration
 
-`mount` mounts a filesystem for the current boot session only. To make it persistent across reboots, add it to `/etc/fstab`. The kernel reads this file at boot and mounts every entry.
+A manual mount doesn't persist across boots. `/etc/fstab` records desired mounts. **User-space tools** read it: on a systemd host a generator turns entries into mount units. The manager requests the mounts, the kernel performs them. Entries can be optional or excluded from automatic mounting.
 
 `/etc/fstab` has six whitespace-separated fields:
 
@@ -136,15 +108,12 @@ tmpfs             /tmp          tmpfs     defaults,noatime 0     0
 
 **Why UUIDs instead of device names:** Device names (`/dev/sda`, `/dev/sdb`) are assigned by the kernel in the order devices are detected at boot. If you add or remove a disk, the order can change — `/dev/sdb` might become `/dev/sda` on next boot. UUIDs are stable identifiers written into the filesystem at `mkfs` time. Get the UUID with `blkid /dev/sdb1`.
 
-<Callout type="warning" title="Test fstab Before Rebooting">
-Never add a new `/etc/fstab` entry without testing it first. A bad fstab entry causes the system to drop into emergency mode on the next boot — and recovering from emergency mode requires console access or a rescue disk.
+<InlineCheck id="disk-q1" />
 
-Test procedure:
-1. Add the fstab entry
-2. Run `mount -a` — this mounts all unmounted fstab entries and will fail immediately if there is a syntax error or bad device
-3. Only reboot after `mount -a` succeeds
+<Callout type="warning" title="Test the mount, not just the syntax">
+A required mount failure can drop a machine into emergency mode. Keep console recovery available. Review `findmnt --verify --verbose` and on systemd run `systemctl daemon-reload` after an approved change. For a **new unmounted** entry, test `mount /mnt/data` and verify the expected source with `findmnt -M /mnt/data`. `mount -a` attempts many eligible entries, skips already mounted filesystems and isn't a boot simulation. Don't unmount live data to run a test.
 
-Also use the `nofail` option for non-critical mounts (external drives, secondary data volumes). With `nofail`, if the device is absent at boot (disconnected drive, unattached cloud volume), the system boots normally instead of entering emergency mode.
+`nofail` lets boot proceed without an optional disk; it doesn't make app writes safe. A service that requires a configured mount can declare `RequiresMountsFor=/mnt/data` in `[Unit]`. Verify the expected filesystem before accepting uploads, including in a deployment health check.
 </Callout>
 
 <InlineCheck id="disk-q6" />
@@ -173,127 +142,107 @@ $ du -sh /var/log/*
 512K    /var/log/nginx
 ```
 
-Use `df -h` to identify which filesystem is full. Use `du -sh /some/directory/*` to find what is consuming the space within that filesystem.
+If `df -h /var` shows 45 GiB used, compare a scan of the **same filesystem**: on GNU/Linux, `du -xh --max-depth=1 /var` stays on one filesystem and includes hidden entries. If `/var` shares `/`, scanning only `/var` misses other consumers on `/`. Check permission errors and `df -i`: a filesystem can run out of inodes (file records) even with free data blocks.
+
+Recall the log writer holding an open file. Unlinking its last name removes it from `du`, but its blocks still count in `df` until the last open reference closes. `sudo lsof +L1` lists open files with no remaining links. Ask the owning program to reopen logs safely; don't blindly truncate a process's files.
+
+<InlineCheck id="disk-q3" />
 
 ### LVM Basics (Concept Overview)
 
-**LVM (Logical Volume Manager)** adds a virtualization layer between physical disks and filesystems:
+**LVM (Logical Volume Manager)** pools storage and presents adjustable block devices. Follow the capacity; ignore bookkeeping overhead for this example:
 
-```
-Physical disks (PV) → Volume Group (VG) → Logical Volumes (LV) → Filesystems
-   /dev/sdb           vg-data               lv-app    lv-db
-   /dev/sdc                                  100G       200G
-```
+1. Two **physical volumes** (PVs) contribute 100 GiB each to one **volume group** (VG), a 200 GiB pool.
+2. Allocate **logical volumes** (LVs) of 120 GiB for a database and 50 GiB for the app. That leaves 30 GiB free in the pool, invisible to `df` inside either filesystem.
+3. Extend the database LV by 20 GiB. Now the device is 140 GiB, the filesystem is still 120 GiB and the pool has 10 GiB left.
+4. Grow the filesystem too. Supported filesystems such as ext4 and XFS can grow while mounted. Shrinking is a different operation and not always supported.
 
-LVM allows:
-- **Online resize**: grow a logical volume and filesystem without unmounting
-- **Snapshots**: point-in-time copy of a volume for backups
-- **Spanning**: one logical volume can span multiple physical disks
-
-Full LVM administration (vgcreate, lvcreate, lvextend, pvmove) is a topic for advanced system administration. The key concept to understand now: when you see `/dev/mapper/ubuntu--vg-ubuntu--lv` as a root device, you are on an LVM system — the `vg-data` volume group contains `lv-ubuntu` which is the actual logical volume your filesystem lives on.
+`/dev/mapper/ubuntu--vg-ubuntu--lv` typically means VG `ubuntu-vg`, LV `ubuntu-lv` (doubled hyphens escape literal hyphens). Inspect with `pvs`, `vgs`, `lvs`. Spanning disks doesn't provide redundancy. A snapshot preserves a point-in-time view but isn't an independent backup if the pool fails.
 
 <InlineCheck id="disk-q8" />
 
 ## Hands-On Exercise
 
+Use a fresh disposable Ubuntu VM with sudo access, a free loop device and at least 1 GiB free in `/tmp`. A **loop device** lets the kernel treat an ordinary image file as a block device. No privileged Docker container, real disk formatting or editing the machine's boot settings. Keep one Bash session open; stop on any error. If interrupted, discard the VM.
+
 <ExerciseCard
-  title="Investigate Disk Usage and Set Up a Data Partition"
+  title="Investigate disk usage and mount a private filesystem image"
   difficulty="Intermediate"
-  scenario="Your server's root filesystem is at 80% capacity. Your application logs are growing rapidly. You need to identify what is consuming the space, then create and mount a dedicated partition for application data using a loopback device to simulate a real disk."
-  objective="By the end of this exercise, you will be able to use df and du to diagnose storage issues, create a filesystem on a loopback device, mount it, and write a correct fstab entry."
+  scenario="Prove which filesystem receives a write before accepting a deployment."
+  objective="Inspect usage, build an ext4 image, then detach and remount it using a private fstab file."
   steps={[
     {
       step: 1,
-      description: "Launch the lab container with privileged mode (required for losetup to create loopback devices).",
-      command: "docker run --rm -it --privileged ubuntu:22.04 bash"
+      description: "Check the VM layout, available space and tools. The Ubuntu packages are util-linux and e2fsprogs.",
+      command: "df -h /tmp && lsblk && du -xh --max-depth=1 /var | sort -rh | head && sudo -v && sudo mkfs.ext4 -V"
     },
     {
       step: 2,
-      description: "Install the tools needed for this exercise: util-linux (losetup, fdisk), e2fsprogs (mkfs.ext4), and procps (for reference).",
-      command: "apt-get update -qq && apt-get install -y util-linux e2fsprogs fdisk 2>/dev/null; echo 'Tools ready'"
+      description: "Create a new private directory and sparse image. Only written blocks consume backing space. Keep the printed path.",
+      command: "lab=$(mktemp -d /tmp/course-disk.XXXXXXXX) && echo \"$lab\" && mkdir \"$lab/data\" && truncate -s 512M \"$lab/disk.img\" && echo hidden > \"$lab/data/note\""
     },
     {
       step: 3,
-      description: "Check the current disk layout and filesystem usage. df -h shows human-readable sizes.",
-      command: "df -h && echo '---' && lsblk"
+      description: "Format only the new regular file as your unprivileged user. Confirm creation if prompted. Read its filesystem identifier.",
+      command: "test -f \"${lab:?}/disk.img\" && /usr/sbin/mkfs.ext4 \"$lab/disk.img\" && blkid -p \"$lab/disk.img\""
     },
     {
       step: 4,
-      description: "Identify the top disk consumers in /var. du -sh shows the size of each item, sorted by size with sort -rh.",
-      command: "du -sh /var/* 2>/dev/null | sort -rh | head -10"
+      description: "Write a private six-field entry. The loop option asks mount to allocate an available device for this file, not assume a particular loop number.",
+      command: "printf '%s %s ext4 loop,nodev,nosuid,noexec 0 0\\n' \"${lab:?}/disk.img\" \"$lab/data\" > \"$lab/fstab\" && cat \"$lab/fstab\""
     },
     {
       step: 5,
-      description: "Create a 512MB file to simulate a new disk. truncate creates a sparse file — it appears to be 512MB but does not actually consume that much space until written.",
-      command: "truncate -s 512M /tmp/disk.img && ls -lh /tmp/disk.img"
+      description: "Use only the private table. Check the exact mount, available size and absence of note. The new filesystem root is owned by root.",
+      command: "sudo mount -T \"${lab:?}/fstab\" \"$lab/data\" && findmnt -M \"$lab/data\" && df -h \"$lab/data\" && ls -la \"$lab/data\""
     },
     {
       step: 6,
-      description: "Associate the file with a loopback block device. This makes /dev/loop0 behave exactly like a real disk — you can partition it and create filesystems on it.",
-      command: "losetup /dev/loop0 /tmp/disk.img && losetup -l"
+      description: "Write a marker, detach and read the previously hidden note. No boot configuration was changed.",
+      command: "findmnt -M \"${lab:?}/data\" && echo stored | sudo tee \"$lab/data/test.txt\" && sudo umount \"$lab/data\" && cat \"$lab/data/note\""
     },
     {
       step: 7,
-      description: "Create an ext4 filesystem directly on the loopback device. In a real scenario you would partition first with fdisk, but for a single-use data volume, creating a filesystem on the whole device is acceptable.",
-      command: "mkfs.ext4 /dev/loop0 && echo 'Filesystem created'"
+      description: "Remount from the private table and prove the data survived. Complete the checklist now.",
+      command: "sudo mount -T \"${lab:?}/fstab\" \"$lab/data\" && findmnt -M \"$lab/data\" && cat \"$lab/data/test.txt\""
     },
     {
       step: 8,
-      description: "Create the mount point directory and mount the new filesystem.",
-      command: "mkdir -p /mnt/appdata && mount /dev/loop0 /mnt/appdata && df -h /mnt/appdata"
-    },
-    {
-      step: 9,
-      description: "Verify the mount by writing a test file and checking it persists.",
-      command: "echo 'Application data here' > /mnt/appdata/test.txt && cat /mnt/appdata/test.txt && ls -la /mnt/appdata/"
-    },
-    {
-      step: 10,
-      description: "Get the UUID of the new filesystem. In production you would use this UUID in /etc/fstab instead of the device name.",
-      command: "blkid /dev/loop0"
-    },
-    {
-      step: 11,
-      description: "Write the fstab entry. Using nofail ensures the system boots even if this device is absent (important for non-root volumes).",
-      command: "echo '/dev/loop0  /mnt/appdata  ext4  defaults,nofail  0  2' >> /etc/fstab && tail -3 /etc/fstab"
-    },
-    {
-      step: 12,
-      description: "Test the fstab entry by unmounting and remounting with mount -a (simulating what happens at boot).",
-      command: "umount /mnt/appdata && mount -a && df -h /mnt/appdata && cat /mnt/appdata/test.txt"
+      description: "Unmount before deleting the image and the lab files. An automatically allocated loop device is released on unmount.",
+      command: "sudo umount \"${lab:?}/data\" && rm \"$lab/data/note\" \"$lab/disk.img\" \"$lab/fstab\" && rmdir \"$lab/data\" \"$lab\" && unset lab"
     }
   ]}
 >
   <ScenarioQuestion
-    question="After mounting /mnt/appdata, you write files there. Then the system reboots and /mnt/appdata is empty — the mount point directory exists but the filesystem is not mounted. You open /etc/fstab and confirm the entry looks correct. What is the most likely cause, and how would you diagnose it?"
-    answer="The most likely cause is a missing nofail option combined with a device that is temporarily unavailable at boot — but with nofail in place, the symptom would be different. A more common cause is using a device name like /dev/loop0 that does not persist across reboots (loopback devices are not re-created automatically after reboot). In production, fstab entries should use the UUID obtained from blkid, not the device path — UUIDs are stable even if the device enumeration order changes. To diagnose, check journalctl -b for mount errors, verify the device exists with lsblk, and confirm the fstab UUID matches blkid output."
+    question="A volume didn't mount on reboot even though its directory exists. What evidence would distinguish a missing device from a bad entry?"
+    answer="Check findmnt -M on the exact path, journalctl -b for mount errors and lsblk -f for the expected UUID. A UUID identifies an available filesystem; it cannot attach a missing disk or recreate a loop mapping. The lab uses a file path and loop option for that reason."
   />
   <ScenarioQuestion
-    question="Your server's root filesystem is at 92% capacity. df -h shows / at 92%, but du -sh /* shows the top-level directories only consume 40GB of the 50GB total. How do you explain the gap, and what tool would reveal what is actually consuming the remaining space?"
-    answer="The gap usually means deleted files that are still held open by running processes. When a process opens a file, the filesystem does not release the blocks even after the file is deleted — the space is only freed when the process closes its file handle. This is common with application logs that were deleted but the application is still writing to the file descriptor. To find these, run lsof | grep deleted — it will show all files that have been deleted but still have open handles. To reclaim the space without restarting the process, you can truncate the file to zero bytes: truncate -s 0 /proc/PID/fd/FD where FD is the file descriptor number from lsof output."
+    question="df reports more used space than a directory scan. Is a deleted log definitely responsible?"
+    answer="No. Compare the same filesystem and check for unreadable or hidden directories, metadata overhead and mounts hiding older files. Use lsof +L1 to look for open unlinked files and compare their sizes with the gap."
   />
   <VerificationChecklist
     title="Verify Your Work"
     items={[
       {
         id: "df-shows-mount",
-        label: "df -h shows /mnt/appdata as a mounted 512MB filesystem",
-        hint: "Run: df -h /mnt/appdata — should show /dev/loop0 with ~476M size (512MB - filesystem overhead)"
+        label: "The private mount is backed by a loop device",
+        hint: "df -h $lab/data should show a little under 512 MiB after filesystem overhead."
       },
       {
         id: "fstab-entry",
-        label: "/etc/fstab contains the /mnt/appdata entry with nofail option",
-        hint: "Run: grep appdata /etc/fstab — should show the /dev/loop0 entry with defaults,nofail options"
+        label: "The private table names the image and loop option",
+        hint: "cat $lab/fstab — the first field is the image, not a fixed loop number."
       },
       {
         id: "mount-a-works",
-        label: "mount -a succeeds after umount (simulates boot behavior)",
-        hint: "Run: umount /mnt/appdata && mount -a — should complete without errors. If mount -a fails, there is an error in your fstab entry."
+        label: "The private entry successfully remounts the image",
+        hint: "findmnt -M $lab/data should show ext4 after step 7."
       },
       {
         id: "data-persists",
-        label: "Data written to /mnt/appdata persists after umount and remount",
-        hint: "Run: cat /mnt/appdata/test.txt — should show your test content after remounting"
+        label: "The marker survives a detach and remount",
+        hint: "cat $lab/data/test.txt should print stored. The underlying note is hidden again."
       }
     ]}
   />
@@ -314,30 +263,14 @@ Full LVM administration (vgcreate, lvcreate, lvextend, pvmove) is a topic for ad
       ]
     },
     {
-      title: "Partition and Format",
+      title: "Verify before changing storage",
       items: [
-        { command: "fdisk /dev/sdb", description: "Interactive partition editor — g creates GPT table, n adds partition, w writes and exits", example: "fdisk /dev/sdb" },
-        { command: "mkfs.ext4 /dev/sdb1", description: "Create ext4 filesystem on a partition", example: "mkfs.ext4 -L data /dev/sdb1" },
-        { command: "mkfs.xfs /dev/sdb1", description: "Create XFS filesystem (preferred for large data volumes)", example: "mkfs.xfs /dev/sdb1" },
-        { command: "e2label /dev/sdb1 data", description: "Set a label on an ext4 filesystem (use in fstab as LABEL=data)", example: "e2label /dev/sdb1 appdata" },
-      ]
-    },
-    {
-      title: "Mount Operations",
-      items: [
-        { command: "mount /dev/sdb1 /mnt/data", description: "Mount a filesystem at a directory", example: "mount /dev/sdb1 /mnt/data" },
-        { command: "mount -a", description: "Mount all entries in /etc/fstab that are not yet mounted — test fstab entries with this before rebooting", example: "mount -a" },
-        { command: "umount /mnt/data", description: "Unmount a filesystem (fails if any process has files open there)", example: "umount /mnt/data" },
-        { command: "fuser /mnt/data", description: "Find processes with files open on a mount (useful when umount says 'device is busy')", example: "fuser -vm /mnt/data" },
-      ]
-    },
-    {
-      title: "Loopback Devices (Lab Use)",
-      items: [
-        { command: "truncate -s 512M /tmp/disk.img", description: "Create a sparse 512MB file to use as a virtual disk", example: "truncate -s 1G /tmp/bigdisk.img" },
-        { command: "losetup /dev/loop0 /tmp/disk.img", description: "Associate a file with a loopback block device", example: "losetup /dev/loop0 /tmp/disk.img" },
-        { command: "losetup -d /dev/loop0", description: "Detach (release) a loopback device", example: "losetup -d /dev/loop0" },
-        { command: "losetup -l", description: "List all active loopback devices and their associated files", example: "losetup -l" },
+        { command: "fdisk -l", description: "Inspect partition tables without opening the editor", example: "sudo fdisk -l" },
+        { command: "lsblk -f", description: "Inspect filesystem types, identifiers and mount points", example: "lsblk -f" },
+        { command: "findmnt --verify --verbose", description: "Check fstab without trying to mount everything", example: "findmnt --verify --verbose" },
+        { command: "findmnt -M <path>", description: "Verify an exact mount point", example: "findmnt -M /mnt/data" },
+        { command: "fuser -vm <path>", description: "Find processes using a mounted filesystem", example: "fuser -vm /mnt/data" },
+        { command: "losetup -l", description: "List active loop devices and backing files", example: "losetup -l" },
       ]
     }
   ]}
@@ -350,23 +283,23 @@ export const quiz = [
     options: [
       "Use /dev/sdb in fstab — the kernel always preserves device names after the first boot",
       "Use UUID=<value> from blkid — UUIDs are written into the filesystem and remain stable regardless of device enumeration order",
-      "Use LABEL=data in fstab — labels are maintained by the kernel when device names change",
-      "Use /dev/disk/by-path/ — path-based names are stable because they reflect the physical bus address"
+      "Use LABEL=data even if no filesystem label was set",
+      "Refer to the disk by its row number in lsblk"
     ],
     correctIndex: 1,
     explanation: "Device names like /dev/sdb are assigned by the kernel based on the order devices are detected at boot, which can change when disks are added or removed. UUIDs are written into the filesystem metadata by mkfs and never change regardless of how the device is enumerated. Using UUID= in fstab ensures the correct filesystem is always mounted even after hardware changes.",
   },
   {
     id: "disk-q2",
-    question: "What is the critical step to take before rebooting after adding a new /etc/fstab entry?",
+    question: "Which test verifies that a new, unmounted fstab entry for /mnt/data actually attaches the expected filesystem before rebooting?",
     options: [
       "Run fsck on the new device to verify filesystem integrity before adding the entry",
-      "Run mount -a to test that the fstab entry mounts successfully before rebooting",
+      "After validation, run mount /mnt/data and check the source with findmnt -M /mnt/data",
       "Run blkid to confirm the device UUID matches the fstab entry",
       "Run lsblk to verify the partition is visible to the kernel"
     ],
     correctIndex: 1,
-    explanation: "A bad fstab entry causes the system to drop into emergency mode on the next boot, requiring console access or a rescue disk to fix. Running mount -a mounts all unmounted fstab entries and immediately fails if there is a syntax error or missing device — giving you a chance to fix it while the system is still running. This is the mandatory test before any reboot after editing fstab.",
+    explanation: "A targeted mount exercises the entry. Verify the source, not just the directory. A broad mount -a can skip mounted entries and affect unrelated filesystems.",
   },
   {
     id: "disk-q3",
@@ -385,16 +318,16 @@ export const quiz = [
     question: "You run 'mkfs.ext4 /dev/sdb1'. What does this command do and what irreversible consequence does it have?",
     options: [
       "It checks the ext4 filesystem on /dev/sdb1 for errors and repairs them",
-      "It writes filesystem metadata structures to /dev/sdb1, destroying all existing data on that partition",
+      "It writes new ext4 metadata and can destroy the existing filesystem",
       "It expands an existing ext4 filesystem on /dev/sdb1 to use any newly available space",
       "It creates a filesystem image file named ext4 in the /dev/sdb1 directory"
     ],
     correctIndex: 1,
-    explanation: "mkfs.ext4 (make filesystem) writes the ext4 metadata structures — superblock, inode tables, and block group descriptors — to the specified partition, overwriting whatever was there before. This is a destructive operation: all data on the partition is permanently lost. You should always double-check that you are targeting the correct device before running any mkfs command.",
+    explanation: "Formatting overwrites critical metadata, such as inode tables. Treat it as destructive, but not as a secure erase of every byte.",
   },
   {
     id: "disk-q5",
-    question: "What is the correct sequence of commands to make a new disk partition available at /mnt/data?",
+    question: "An empty test disk has no partition table. Which sequence creates a first partition, formats it and attaches it at a new directory?",
     options: [
       "mkfs.ext4 /dev/sdb1 → mount /dev/sdb1 /mnt/data → mkdir /mnt/data",
       "mkdir /mnt/data → mkfs.ext4 /dev/sdb1 → mount /dev/sdb1 /mnt/data",
@@ -418,15 +351,15 @@ export const quiz = [
   },
   {
     id: "disk-q7",
-    question: "The lesson mentions two partition table formats. Which should you use for a new disk larger than 2TB?",
+    question: "Which partition table should you choose for a 4 TiB disk with 512-byte logical sectors?",
     options: [
       "MBR (Master Boot Record), because it has broader hardware compatibility",
-      "GPT (GUID Partition Table), because MBR has a 2TB disk size limit",
+      "GPT (GUID Partition Table), because MBR addresses only 2 TiB with these sectors",
       "LVM, which replaces partition tables on disks larger than 2TB",
       "ext4, which includes its own partition table for large disks"
     ],
     correctIndex: 1,
-    explanation: "MBR (Master Boot Record) uses 32-bit addressing and can only address disks up to 2TB. GPT (GUID Partition Table) uses 64-bit addressing and supports disks up to 9.4 zettabytes with up to 128 partitions by default. For any disk larger than 2TB — or any new system using UEFI boot — you must use GPT. fdisk uses the 'g' command to create a new GPT partition table.",
+    explanation: "MBR uses 32-bit sector addresses. At 512 bytes per sector that spans 2 TiB. GPT uses 64-bit addresses.",
   },
   {
     id: "disk-q8",
@@ -438,6 +371,6 @@ export const quiz = [
       "LVM automatically compresses data to use disk space more efficiently"
     ],
     correctIndex: 1,
-    explanation: "LVM (Logical Volume Manager) interposes a virtualization layer between physical disks and filesystems. Its primary operational advantage is online resize — you can extend a logical volume and its filesystem while the database is running and the filesystem is mounted. With traditional fixed partitions, growing storage requires unmounting the filesystem, which means taking the database offline.",
+    explanation: "Free space in a volume group can extend a logical volume without moving a neighboring partition. You also need to grow the filesystem; online growth depends on filesystem support.",
   },
 ]

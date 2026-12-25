@@ -7,8 +7,6 @@
 
 set -euo pipefail
 
-# python3 is required for parsing docker compose ps JSON output
-command -v python3 >/dev/null || { echo "ERROR: python3 is required but not found in PATH"; exit 1; }
 
 PASS=0
 FAIL=0
@@ -30,30 +28,23 @@ echo "=== Foundation Capstone Verification ==="
 echo ""
 
 # ─── Check 1: web service is running ───────────────────────────────────────
-WEB_STATE=$(docker compose -f "$COMPOSE_FILE" ps --format json web 2>/dev/null | \
-  python3 -c "import sys,json; d=json.load(sys.stdin); print(d[0]['State'])" 2>/dev/null || echo "missing")
+running=$(docker compose -f "$COMPOSE_FILE" ps --services --status running)
 
-if [ "$WEB_STATE" = "running" ]; then
+if grep -qx web <<< "$running"; then
   check "web service is running" "pass"
 else
   check "web service is not running — run: bash docker/capstone/deploy.sh then re-run verify.sh" "fail"
 fi
 
 # ─── Check 2: api service is running ───────────────────────────────────────
-API_STATE=$(docker compose -f "$COMPOSE_FILE" ps --format json api 2>/dev/null | \
-  python3 -c "import sys,json; d=json.load(sys.stdin); print(d[0]['State'])" 2>/dev/null || echo "missing")
-
-if [ "$API_STATE" = "running" ]; then
+if grep -qx api <<< "$running"; then
   check "api service is running" "pass"
 else
   check "api service is not running — check: docker compose -f docker/capstone/compose.yml logs api" "fail"
 fi
 
 # ─── Check 3: db service is running ────────────────────────────────────────
-DB_STATE=$(docker compose -f "$COMPOSE_FILE" ps --format json db 2>/dev/null | \
-  python3 -c "import sys,json; d=json.load(sys.stdin); print(d[0]['State'])" 2>/dev/null || echo "missing")
-
-if [ "$DB_STATE" = "running" ]; then
+if grep -qx db <<< "$running"; then
   check "db service is running" "pass"
 else
   check "db service is not running — check: docker compose -f docker/capstone/compose.yml logs db" "fail"

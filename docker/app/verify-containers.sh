@@ -41,7 +41,7 @@ fi
 
 # Check 2: can exec into the running container
 if [ -n "$RUNNING_NAME" ]; then
-  EXEC_OUT=$(docker exec -T "$RUNNING_NAME" echo "exec works" 2>/dev/null || echo "")
+  EXEC_OUT=$(docker exec "$RUNNING_NAME" echo "exec works" 2>/dev/null || echo "")
   if [ "$EXEC_OUT" = "exec works" ]; then
     check "docker exec works on '$RUNNING_NAME'" "pass"
   else

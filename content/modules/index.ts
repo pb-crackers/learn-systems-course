@@ -7,7 +7,7 @@ export const MODULES: Omit<Module, 'lessons'>[] = [
   {
     slug: '00-origins',
     title: 'Origins',
-    description: 'Follow a line of code to the CPU, build a tiny language, and trace its access to files.',
+    description: 'Inspect the bytes in a file, follow one CPU instruction, then build a language that can read a setting.',
     order: 0,
     accentColor: 'networking',
   },

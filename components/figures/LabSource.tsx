@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-export function LabSource({ part }: { part: 1 | 2 | 3 }) {
+export function LabSource({ part }: { part: 1 | 2 | 3 | 4 }) {
   const source = readFileSync(join(process.cwd(), 'labs/origins.mts'), 'utf8')
-  const end = part === 3 ? source.length : source.indexOf(`// Part ${part + 1}:`)
+  const end = part === 4 ? source.length : source.indexOf(`// Part ${part + 1}:`)
   const cumulative = source.slice(0, end).trimEnd() + '\n'
   return (
     <details className="not-prose my-4 min-w-0 border-y border-border py-2">

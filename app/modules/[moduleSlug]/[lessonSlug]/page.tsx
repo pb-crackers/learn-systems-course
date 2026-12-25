@@ -1,9 +1,11 @@
 import { notFound } from 'next/navigation'
 import { getLessonContent } from '@/lib/mdx'
-import { getAllLessonPaths, getModuleBySlug } from '@/lib/modules'
+import { getAllModules } from '@/lib/modules'
 import { LessonLayout } from '@/components/lesson/LessonLayout'
 
 export const dynamicParams = false
+const lessons = getAllModules().flatMap(module => module.lessons)
+const titles = new Map(lessons.map(lesson => [lesson.id, lesson.frontmatter.title]))
 interface Props {
   params: Promise<{ moduleSlug: string; lessonSlug: string }>
 }
@@ -15,23 +17,18 @@ export default async function LessonPage({ params }: Props) {
 
   const { default: MDXContent, frontmatter, quiz } = lesson
 
-  const mod = getModuleBySlug(moduleSlug)
-  const lessons = mod?.lessons ?? []
-  const currentIdx = lessons.findIndex((l) => l.slug === lessonSlug)
-  const nextLesson = currentIdx >= 0 && currentIdx < lessons.length - 1
-    ? lessons[currentIdx + 1]
-    : null
-  const nextLessonHref = nextLesson
-    ? `/modules/${moduleSlug}/${nextLesson.slug}`
-    : `/modules/${moduleSlug}`
+  const currentIdx = lessons.findIndex(l => l.id === `${moduleSlug}/${lessonSlug}`)
+  const next = lessons[currentIdx + 1]
+  const prerequisites = frontmatter.prerequisites.map(id => ({ id, title: titles.get(id)! }))
 
   return (
-    <LessonLayout frontmatter={frontmatter} quiz={quiz} nextLessonHref={nextLessonHref}>
+    <LessonLayout frontmatter={frontmatter} quiz={quiz} prerequisites={prerequisites}
+      nextLesson={next && { id: next.id, title: next.frontmatter.title }}>
       <MDXContent />
     </LessonLayout>
   )
 }
 
 export async function generateStaticParams() {
-  return getAllLessonPaths()
+  return lessons.map(({ moduleSlug, slug }) => ({ moduleSlug, lessonSlug: slug }))
 }

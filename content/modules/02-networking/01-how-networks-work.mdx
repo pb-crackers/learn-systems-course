@@ -13,47 +13,42 @@ tags: ["networking", "physical-layer", "switches", "routers", "packets", "ethern
 
 ## Overview
 
-Your server is unreachable — is it the network cable, the switch, or a routing problem? Understanding the physical layer tells you where to look first. Before diving into TCP, HTTP, or DNS, you need to understand how bits actually travel from one machine to another — as electrical signals on copper, light pulses on fiber, or radio waves through the air.
+When Python sends a request to another machine, how does the first signal know where to go? It doesn’t. Your operating system writes addresses into bytes before sending anything. Different devices read different parts of those bytes.
 
-This lesson explains the physical foundations: how Ethernet frames carry data between devices, how switches learn which device lives on which port, how routers connect separate networks, and the critical distinction between frames (layer 2) and packets (layer 3).
+Picture two nested units. An **IP packet** names the destination across networks. An **Ethernet frame** carries that packet to the next device on one local network. The layer numbers below are names for jobs: Layer 1 carries signals, Layer 2 delivers frames locally, Layer 3 routes packets between networks.
 
 ## How It Works
 
 ### Physical Layer: Signals on the Wire
 
-All network communication reduces to bits — ones and zeros — encoded as physical signals:
+On a physical link, bits — ones and zeros — are encoded as signals. Traffic to `127.0.0.1` (loopback, this network environment itself) never needs to touch a cable.
 
 - **Copper (Ethernet cable):** Voltage differences represent bits. A standard Cat5e or Cat6 cable has 4 twisted pairs of copper wire. Twisting reduces electromagnetic interference between pairs and from external sources.
-- **Fiber optic:** Light pulses represent bits. Single-mode fiber (thin core, laser light) can carry signals kilometers without repeaters. Multi-mode fiber (wider core, LED light) works for shorter distances at lower cost.
-- **Wireless (Wi-Fi):** Radio waves carry bits encoded as variations in radio frequency amplitude or phase. Shared medium — every nearby device can hear every transmission.
+- **Fiber optic:** Light carries data. Single-mode fiber supports long distances; multi-mode fiber commonly serves shorter runs.
+- **Wireless (Wi-Fi):** Devices share radio airtime. Other receivers in range on that channel may detect a transmission without being able to decode its contents.
 
-**Bandwidth** is how many bits per second a medium can carry. **Latency** is how long a single bit takes to travel from source to destination. A high-bandwidth satellite link can still have high latency (500ms+) because the signal travels 35,000km to orbit and back.
-
-<InlineCheck id="net-q3" />
+**Bandwidth** measures capacity in bits per second. **Latency** measures delay; a round trip counts both directions. At 100 million bits per second, putting a 1,000-byte message on the link takes just 8,000 / 100,000,000 seconds (0.08 ms), ignoring headers. Doubling capacity saves 0.04 ms here. It won’t halve a 50 ms round trip dominated by distance.
 
 ### Ethernet Frames
 
-When two devices communicate on the same local network, they exchange **Ethernet frames**. A frame is the fundamental unit of data at the physical and data-link layers (Layers 1 and 2 of the network model).
+An **interface** is a connection point, such as a laptop’s Ethernet adapter or a virtual port in a container. Its **MAC address** is a six-byte local address, written in hexadecimal pairs like `02:00:00:00:00:0a`. A manufacturer may assign it (often with an organization prefix), but software can also choose or randomize it.
 
-```
-Ethernet Frame Structure
-┌──────────────┬──────────────┬───────────┬─────────────────────────────────┬──────────┐
-│  Dst MAC (6B)│  Src MAC (6B)│ EtherType │        Payload (46-1500B)       │  FCS (4B)│
-│ ff:ff:ff:ff: │ aa:bb:cc:dd: │   (2B)    │  (IP packet, ARP request, etc.) │ checksum │
-│ ff:ff        │ ee:ff        │  0x0800   │                                 │          │
-└──────────────┴──────────────┴───────────┴─────────────────────────────────┴──────────┘
+Read an ordinary untagged Ethernet II frame in transmission order. Which field tells the receiver how to interpret the bytes inside?
 
-EtherType values:
-  0x0800 = IPv4 packet
-  0x0806 = ARP request/reply
-  0x86DD = IPv6 packet
-```
+<Walkthrough title="Opening a frame at the gateway" steps={[
+  {label: 'Deliver locally', value: 'to …:01, from …:0a', detail: 'Destination and source take six bytes each. Here the laptop sends to the router. We show just the last byte of each address.'},
+  {label: 'Choose a decoder', value: 'EtherType: 0x0800', detail: 'This two-byte type says IPv4. The receiver would use a different decoder for IPv6 (0x86DD) or local address discovery via ARP (0x0806).'},
+  {label: 'Read the payload', value: 'IP destination: 10.0.0.10', detail: 'Inside is the packet for a remote machine. Standard Ethernet allows 46–1500 payload bytes including any padding.'},
+  {label: 'Detect damage', value: 'FCS: 4 bytes', detail: 'The receiver checks the frame before relying on its contents. A mismatch means discard it.'}
+]} />
 
-**MAC addresses** are 6-byte hardware identifiers burned into the network interface card (NIC) at manufacture. They are written as colon-separated hex pairs: `aa:bb:cc:dd:ee:ff`. The first 3 bytes identify the manufacturer (OUI — Organizationally Unique Identifier). The last 3 bytes are the device-specific identifier.
+The type selects a decoder, not a destination. The gateway can be the correct local receiver without being the IP destination.
 
 MAC addresses are **local** — they are only meaningful within a single network segment. They do not route across the internet. That is what IP addresses are for.
 
-**FCS (Frame Check Sequence)** is a CRC checksum over the frame contents. If a frame is corrupted in transit, the FCS will not match and the receiving device discards the frame silently.
+<InlineCheck id="net-q3" />
+
+**FCS (Frame Check Sequence)** uses a calculation called a cyclic redundancy check (CRC). The sender includes its result and the receiver recomputes it. This catches many accidental errors; it neither repairs bytes nor authenticates the sender.
 
 <InlineCheck id="net-q5" />
 
@@ -63,30 +58,20 @@ A **switch** is a layer-2 device that connects multiple devices on the same loca
 
 Switches learn which MAC address lives on which port by **inspecting the source MAC address** of every frame they receive. This builds a **MAC address table** (also called a CAM table):
 
-```
-Switch MAC Address Table
-┌─────────────────────┬──────┬─────────────┐
-│     MAC Address     │ Port │  Age (sec)  │
-├─────────────────────┼──────┼─────────────┤
-│ aa:bb:cc:dd:ee:01   │  1   │      4      │
-│ aa:bb:cc:dd:ee:02   │  2   │     12      │
-│ aa:bb:cc:dd:ee:03   │  4   │      1      │
-└─────────────────────┴──────┴─────────────┘
-```
+Suppose the table starts empty. Port here means a switch connection, not an application’s numbered network service. Predict which transmission needs to go out more than one port.
 
-**Forwarding decision logic:**
-1. Frame arrives on port 3 with src=`ee:01`, dst=`ee:02`
-2. Switch records: `ee:01` is on port 3 (learning)
-3. Switch looks up `ee:02` in the MAC table — found on port 2
-4. Switch forwards the frame out port 2 only (not all ports)
+<Walkthrough title="Two frames teach the switch" steps={[
+  {label: 'Learn A', value: 'A → port 3', detail: 'A frame from A to B arrives on port 3. The switch records where it just heard A.'},
+  {label: 'Look for B', value: 'B unknown: flood', detail: 'Send copies through the other forwarding ports on this local network. Other hosts normally discard frames not addressed to them.'},
+  {label: 'Learn B', value: 'B → port 2', detail: 'If B replies through port 2, its source address now teaches the switch a second entry.'},
+  {label: 'Deliver to A', value: 'A known: port 3 only', detail: 'The reply is for A. Its entry from the first frame tells the switch exactly where to send it.'}
+]} />
 
-**Unknown destination:** If the destination MAC is not in the table, the switch **floods** — sends the frame out every port except the one it arrived on. The correct device responds, and the switch learns its port.
-
-**Broadcast frames** (destination MAC `ff:ff:ff:ff:ff:ff`) are always flooded — every device on the network receives them. ARP requests are broadcast for this reason.
+An unknown individual destination causes **flooding** until learned. Entries expire if unused. A **broadcast** (`ff:ff:ff:ff:ff:ff`) deliberately addresses everyone in that local network and still floods even with a full table.
 
 **Collision domains and broadcast domains:**
-- Each port on a switch is its own **collision domain** — only one device per port, so no collisions. (Old hubs shared one collision domain for all ports.)
-- A switch defines a single **broadcast domain** — every port receives broadcasts. VLANs divide a switch into multiple broadcast domains.
+- A **collision domain** is where simultaneous transmissions could interfere. A switch separates ports; ordinary full-duplex links can send and receive simultaneously without collisions. Old hubs shared one collision domain.
+- A **broadcast domain** includes everyone reached by a broadcast. A basic switch has one; virtual LANs (VLANs) split it into separate groups, which can span multiple switches.
 
 <InlineCheck id="net-q2" />
 
@@ -94,34 +79,18 @@ Switch MAC Address Table
 
 A **router** is a layer-3 device that connects different IP networks and makes forwarding decisions based on IP addresses, not MAC addresses.
 
-```
-Two networks connected by a router
+A **subnet** is a range of addresses sharing leading bits. In `192.168.1.0/24`, the first 24 bits (three numbers) are fixed. Assume an ordinary Ethernet network with a route for this subnet and one fallback, called the **default route**. Its next router is the **default gateway**.
 
-  Network A: 192.168.1.0/24          Network B: 10.0.0.0/24
-  ┌─────────────────────┐            ┌─────────────────────┐
-  │  Host A1            │            │  Host B1            │
-  │  192.168.1.10       │            │  10.0.0.10          │
-  │  GW: 192.168.1.1    │            │  GW: 10.0.0.1       │
-  └──────────┬──────────┘            └──────────┬──────────┘
-             │                                  │
-  ┌──────────┴──────────┐            ┌──────────┴──────────┐
-  │  Switch A           │            │  Switch B           │
-  └──────────┬──────────┘            └──────────┬──────────┘
-             │                                  │
-             └───────────┬──────────────────────┘
-                    ┌────┴────┐
-                    │ Router  │
-                    │ .1.1    │ eth0: 192.168.1.1
-                    │ .0.1    │ eth1: 10.0.0.1
-                    └─────────┘
-```
+A laptop `192.168.1.10` wants `10.0.0.10`. Which address belongs on the outside? Assume no address translation.
 
-The router has an interface in each network. When Host A1 wants to reach Host B1:
-1. Host A1 sees that B1's IP (`10.0.0.10`) is in a different subnet
-2. Host A1 sends the packet to its **default gateway** (`192.168.1.1`) — the router's eth0 interface
-3. The router reads the IP packet's destination (`10.0.0.10`) and looks it up in its **routing table**
-4. The routing table says: "10.0.0.0/24 is directly connected on eth1"
-5. The router sends the frame out eth1 toward B1
+<Walkthrough title="One packet, two Ethernet deliveries" steps={[
+  {label: 'Select next hop', value: 'via 192.168.1.1', detail: 'The destination does not start with 192.168.1. The laptop selects its default gateway, which is local.'},
+  {label: 'Send first frame', value: 'Laptop MAC → gateway MAC', detail: 'The laptop looks up the local address of 192.168.1.1. The switch delivers this frame. Inside, the packet still says 10.0.0.10.'},
+  {label: 'Route the packet', value: '10.0.0.0/24 via eth1', detail: 'The router removes the frame and looks up the destination IP. Its other interface, eth1, connects directly to that subnet.'},
+  {label: 'Send second frame', value: 'eth1 MAC → server MAC', detail: 'The router creates a new frame addressed to the server. The server recognizes its own destination IP inside.'}
+]} />
+
+If the destination were `192.168.1.20` instead, the laptop would address the frame directly to that neighbor. No router is needed.
 
 **Routing table** example:
 ```
@@ -131,7 +100,7 @@ Destination      Gateway         Interface
 0.0.0.0/0        203.0.113.1     eth2  ← default route (internet)
 ```
 
-The **default route** (`0.0.0.0/0`) matches any destination not explicitly listed — traffic is forwarded to the upstream router (your ISP's gateway).
+The router selects the matching route with the **longest prefix** in this table. Both `/0` (no required bits) and `10.0.0.0/24` match `10.0.0.10`, so `/24` wins. The `/0` entry covers the remaining destinations.
 
 <InlineCheck id="net-q6" />
 
@@ -139,34 +108,9 @@ The **default route** (`0.0.0.0/0`) matches any destination not explicitly liste
 
 The key distinction: **frames are layer 2** (use MAC addresses, live on one local network segment), **packets are layer 3** (use IP addresses, can cross multiple networks).
 
-A packet is encapsulated inside a frame for transmission across each network hop:
+**Encapsulation** means putting one unit inside another. Each Ethernet router hop removes one frame and builds another. The packet is not byte-for-byte identical: the router reduces IPv4’s **time to live** (TTL, a hop budget) and updates the IP header checksum. This bounds routing loops.
 
-```
-Encapsulation: Packet inside Frame
-
-┌─────────────────────────────────────────────────────────────────────┐
-│                        Ethernet Frame                               │
-│  ┌──────────┬──────────┬───────┐  ┌─────────────────────────┐  ┌───┐│
-│  │ Dst MAC  │ Src MAC  │ 0x0800│  │       IP Packet         │  │FCS││
-│  │ (6 bytes)│ (6 bytes)│       │  │  ┌──────────────────┐   │  │   ││
-│  └──────────┴──────────┴───────┘  │  │  IP Header       │   │  └───┘│
-│                                   │  │  src: 192.168.1.10│  │       │
-│                                   │  │  dst: 10.0.0.10   │  │       │
-│                                   │  ├──────────────────┤   │       │
-│                                   │  │  TCP Segment     │   │       │
-│                                   │  │  (or UDP, ICMP)  │   │       │
-│                                   │  └──────────────────┘   │       │
-│                                   └─────────────────────────┘       │
-└─────────────────────────────────────────────────────────────────────┘
-
-At each router hop:
-  - The outer Ethernet frame is stripped (consumed by the router)
-  - The IP packet is read to determine next hop
-  - A NEW Ethernet frame is created for the next network segment
-  - The IP packet (unchanged) goes inside the new frame
-```
-
-This is why the IP packet's source and destination don't change as it crosses routers — the MAC addresses in the frame change at every hop, but the IP addresses stay constant end-to-end.
+Try the arithmetic: a packet leaves with TTL 64, crosses two routers and three ordinary switches. It arrives with 62; switches do not route it. The endpoint addresses usually survive routing, but **network address translation** (NAT) can rewrite them, as when a Docker host sends traffic on behalf of a container.
 
 <Callout type="deep-dive" title="ARP: Mapping IP Addresses to MAC Addresses">
 Before a device can send an Ethernet frame to an IP address on the same subnet, it needs to know the destination's MAC address. This mapping is handled by **ARP (Address Resolution Protocol)**.
@@ -178,20 +122,28 @@ Before a device can send an Ethernet frame to an IP address on the same subnet, 
 4. Host A caches this mapping in its **ARP table** (also called the neighbor table in modern Linux)
 5. Host A can now send Ethernet frames directly to Host B's MAC address
 
-The ARP cache has a TTL (typically a few minutes). Entries expire and are re-resolved. You can see the ARP table with `ip neigh show` on Linux.
+The neighbor cache can mark entries stale and check them again when needed. `ip neigh show` displays this state on Linux. For a remote destination the mapping you expect is for the **gateway**, not the remote server. IPv6 uses Neighbor Discovery instead of ARP.
 
-**Gratuitous ARP:** A device announces its own IP-to-MAC mapping unsolicited. Used when a device boots, gets a new IP, or when a virtual machine migrates — ensures all neighbors update their caches.
+**Gratuitous ARP:** A device announces its own IP-to-MAC mapping unsolicited. Used when a device boots, gets a new IP, or when a virtual machine migrates — can help neighbors refresh their caches.
 </Callout>
 
 <Callout type="tip" title="Docker Bridge Networks ARE Virtual Switches">
 In Docker, when you create a bridge network (`docker network create mynet`), Docker creates a Linux bridge interface on the host. This bridge operates exactly like a physical switch — it has a MAC address table, it learns which container is on which virtual port, and it forwards frames between containers using the same logic described above.
 
-When you reach Phase 4 (Docker), you will run `ip link show` on the host and see `docker0` and `br-xxxxxxxx` interfaces. Those ARE the switches for your containers. The mental model is identical.
+On a typical Linux Docker Engine host, `ip link show` can reveal `docker0` and `br-…`. With Docker Desktop those bridges usually live inside a Linux virtual machine, not on the Mac itself.
 </Callout>
 
 <InlineCheck id="net-q10" />
 
 ## Hands-On Exercise
+
+From the course repository root, with Docker running, build the networking image once. Unlike the Linux shell image, it includes `ping` and `nc`.
+
+```bash
+docker build -t learn-systems-networking docker/networking
+```
+
+An empty neighbor list is a valid starting point. If the route reads `default via 172.17.0.1 dev eth0`, predict which IP will appear after contacting that gateway. Exit the disposable shell with `exit` when finished.
 
 <ExerciseCard
   title="Inspect Your Network Interfaces and ARP Table"
@@ -202,14 +154,14 @@ When you reach Phase 4 (Docker), you will run `ip link show` on the host and see
   steps={[
     {
       step: 1,
-      description: "Launch the lab container. We use the Linux lab image from Phase 2 which has iproute2 installed.",
-      command: "docker run --rm -it learn-systems-linux bash",
+      description: "Launch the networking container. All remaining commands run inside it, not on your laptop.",
+      command: "docker run --rm -it learn-systems-networking bash",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon and manage containers." },
         { token: "run", description: "Creates and starts a new container from the specified image." },
         { token: "--rm", description: "Automatically removes the container when it exits, keeping the system clean." },
         { token: "-it", description: "Allocates a pseudo-TTY and keeps stdin open so you can interact with the container shell." },
-        { token: "learn-systems-linux", description: "Specifies the image to use — the shared Linux lab image with networking tools pre-installed." },
+        { token: "learn-systems-networking", description: "Uses the networking image built above." },
         { token: "bash", description: "Overrides the default container command and starts an interactive Bash shell inside the container." }
       ]
     },
@@ -258,13 +210,13 @@ When you reach Phase 4 (Docker), you will run `ip link show` on the host and see
     {
       step: 6,
       description: "Trigger an ARP resolution by pinging the gateway. After the ping, the gateway's MAC should appear in the neighbor table.",
-      command: "ping -c 1 $(ip route show default | awk '{print $3}') && ip neigh show",
+      command: "ping -c 1 $(ip route show default | awk '{print $3}'); ip neigh show",
       annotations: [
         { token: "ping", description: "Sends ICMP echo request packets to a host and reports whether replies are received." },
         { token: "-c", description: "Limits the number of packets sent before ping stops automatically." },
         { token: "1", description: "Sends exactly one packet, causing ping to exit after the first reply or timeout." },
         { token: "$(ip route show default | awk '{print $3}')", description: "Substitutes the default gateway IP by extracting the third field from the default route entry." },
-        { token: "&&", description: "Runs the next command only if ping exits successfully, chaining the ping and neighbor table display." },
+        { token: ";", description: "Show neighbors even if the gateway ignores the echo request. Local address resolution may still have worked." },
         { token: "ip", description: "Runs the iproute2 tool to display updated network state after the ping." },
         { token: "neigh", description: "Selects the neighbor object to show the ARP cache, which should now contain the gateway entry." },
         { token: "show", description: "Displays the current ARP neighbor table entries after the gateway was resolved." }
@@ -274,11 +226,11 @@ When you reach Phase 4 (Docker), you will run `ip link show` on the host and see
 >
   <ScenarioQuestion
     question="After running ip addr show, you see eth0 has the IP 172.17.0.3/16 and ip neigh show returns no entries. You ping the gateway and then see '172.17.0.1 dev eth0 lladdr 02:42:a4:c1:bb:01 REACHABLE'. Why was the ARP table empty before the ping, and what does the REACHABLE state mean?"
-    answer="The ARP table was empty because this container was freshly started and had not yet communicated with any other host on the local subnet. ARP entries are learned lazily — only when the kernel actually needs to send an Ethernet frame to a particular IP does it broadcast an ARP request to discover the MAC address. The REACHABLE state means the kernel sent a probe (the ping triggered one) and received a reply within the neighbor reachability time. After the TTL expires without confirmation, the state transitions to STALE and eventually the entry is removed, forcing a fresh ARP when communication resumes."
+    answer="The container did not need a neighbor mapping yet. To send the ping, it resolved the gateway address on eth0. REACHABLE means the kernel recently confirmed reachability; STALE later means confirmation aged out, not necessarily that the gateway went offline."
   />
   <ScenarioQuestion
     question="You are troubleshooting a container that cannot reach the internet. ip addr show shows a valid IP on eth0, but ip route show returns only a host route and no default gateway line. Which layer of the network model is the problem at, and what command would you run to add the missing default route?"
-    answer="The problem is at Layer 3 (Network layer) — the container has a valid Layer 2 interface and IP address, but the routing table has no default route to forward packets whose destination is not on the local subnet. Without a default gateway entry, the kernel has no path for internet-bound traffic and drops those packets at the routing decision step. To add the missing route you would run: ip route add default via 172.17.0.1 dev eth0, replacing the gateway IP with the correct value from the network's configuration. After adding the route, ip route show would display a 'default via' line and internet connectivity would be restored."
+    answer="Layer 3: without a matching route, even a working interface cannot deliver this packet. In a managed container, repair the network attachment rather than changing host routes. An administrator in the affected namespace could use ip route add default via 172.17.0.1 dev eth0 if that is the configured on-link gateway. This requires network administration privileges and fixes route selection only."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -325,7 +277,7 @@ When you reach Phase 4 (Docker), you will run `ip link show` on the host and see
         { command: "ip route show", description: "Display the IP routing table — where packets go for each destination", example: "ip route show" },
         { command: "ip route get <ip>", description: "Show which route the kernel would use to reach a specific IP", example: "ip route get 8.8.8.8" },
         { command: "ip neigh show", description: "Display the ARP/neighbor table — IP to MAC mappings", example: "ip neigh show" },
-        { command: "ip neigh flush all", description: "Clear the ARP cache (requires root) — forces fresh ARP resolution", example: "sudo ip neigh flush all" },
+        { command: "ip neigh show dev eth0", description: "Inspect only neighbors on this interface" },
       ]
     },
     {
@@ -338,12 +290,14 @@ When you reach Phase 4 (Docker), you will run `ip link show` on the host and see
         { command: "Default gateway", description: "The router IP a host sends packets to when the destination is not on the local subnet" },
         { command: "ARP", description: "Address Resolution Protocol — maps IP addresses to MAC addresses on the local subnet" },
         { command: "Broadcast domain", description: "The set of devices that receive a broadcast frame — one per switch (or VLAN)" },
-        { command: "Packet", description: "Layer 3 unit containing source and destination IP addresses — crosses router hops unchanged" },
+        { command: "Packet", description: "Layer 3 unit containing source and destination IP addresses — routers decrement the hop budget" },
         { command: "Frame", description: "Layer 2 unit wrapping a packet for one network hop — MAC addresses change at each router" },
       ]
     }
   ]}
 />
+
+Before moving up to TCP, name the unit the switch forwards. Next you’ll see how the receiving machine chooses a program once the packet arrives.
 
 <InlineCheck id="net-q1" />
 
@@ -357,17 +311,17 @@ export const quiz = [
   },
   {
     id: 'net-q2',
-    question: 'A switch receives a frame destined for a MAC address that is not in its MAC address table. What does the switch do?',
+    question: 'A basic single-VLAN switch with all ports forwarding receives a frame destined for a MAC address that is not in its MAC address table. What does the switch do?',
     options: ['Drops the frame silently', 'Sends the frame back to the source', 'Floods the frame out every port except the incoming port', 'Asks the router for the correct port'],
     correctIndex: 2,
-    explanation: 'When a destination MAC is unknown, the switch floods the frame out every port except the one it arrived on. The correct device responds, and the switch learns its port by inspecting the source MAC of the reply. This is how the MAC address table is built over time.',
+    explanation: 'When a destination MAC is unknown, the switch floods the frame out every port except the one it arrived on. If the device responds, the switch learns its port by inspecting the source MAC of the reply. This is how the MAC address table is built over time.',
   },
   {
     id: 'net-q3',
     question: 'What makes MAC addresses different from IP addresses in terms of their scope?',
     options: ['MAC addresses are 4 bytes; IP addresses are 6 bytes', 'MAC addresses are only meaningful within a single network segment and do not route across the internet', 'MAC addresses are assigned by the ISP; IP addresses are burned into hardware', 'MAC addresses change at every router hop; IP addresses stay constant per segment'],
     correctIndex: 1,
-    explanation: 'MAC addresses are local identifiers — they are only meaningful within a single network segment and never traverse router boundaries. IP addresses are what identify a host globally and travel unchanged across multiple networks. This is why the IP packet stays intact while the Ethernet frame is rebuilt at every router hop.',
+    explanation: 'Ethernet carries a frame to a local next hop. Routers consult IP addresses to reach other networks, replacing Ethernet headers as they go.',
   },
   {
     id: 'net-q4',
@@ -385,14 +339,14 @@ export const quiz = [
   },
   {
     id: 'net-q6',
-    question: 'When Host A wants to send a packet to Host B on a different subnet, what does Host A use as the destination MAC address in the Ethernet frame?',
+    question: 'When Host A wants to send a packet to Host B on a different subnet via its default route, what does Host A use as the destination MAC address in the Ethernet frame?',
     options: ['Host B MAC address', 'The broadcast MAC ff:ff:ff:ff:ff:ff', 'The default gateway (router) MAC address', 'Host A own MAC address'],
     correctIndex: 2,
     explanation: 'When the destination IP is on a different subnet, Host A cannot reach it directly via Layer 2. Host A sets the frame destination MAC to its default gateway (router), which receives the frame, strips it, reads the IP packet, and forwards it toward the destination. The IP destination address remains Host B throughout.',
   },
   {
     id: 'net-q7',
-    question: 'What protocol does a host use to discover the MAC address of another host on the same subnet?',
+    question: 'What protocol does a host use to discover the MAC address of another IPv4 host on the same subnet?',
     options: ['ICMP', 'DNS', 'ARP', 'DHCP'],
     correctIndex: 2,
     explanation: 'ARP (Address Resolution Protocol) maps IP addresses to MAC addresses on the local subnet. A host broadcasts an ARP request asking "who has this IP?" and the target responds with a unicast ARP reply containing its MAC address. The result is cached in the ARP table for a short TTL.',
@@ -406,16 +360,16 @@ export const quiz = [
   },
   {
     id: 'net-q9',
-    question: 'What is the key difference between a collision domain and a broadcast domain on a switch?',
+    question: 'What is the key difference between a collision domain and a broadcast domain on a basic single-VLAN switch?',
     options: ['Each port on a switch is its own collision domain, but the entire switch is one broadcast domain', 'The entire switch is one collision domain, but each port is its own broadcast domain', 'A switch has one collision domain and one broadcast domain per VLAN', 'Collision domains and broadcast domains are the same concept on modern switches'],
     correctIndex: 0,
     explanation: 'Each port on a switch is its own collision domain because only one device connects per port, eliminating collisions. However, the entire switch forms a single broadcast domain — all ports receive any frame with a broadcast destination MAC (ff:ff:ff:ff:ff:ff). VLANs can further divide a switch into multiple broadcast domains.',
   },
   {
     id: 'net-q10',
-    question: 'When a packet travels from Host A through two routers to reach Host B, what changes at each router hop?',
+    question: 'When a packet travels from Host A through two ordinary Ethernet routers without NAT to reach Host B, what changes at each router hop?',
     options: ['Both the source/destination MAC addresses and the source/destination IP addresses change', 'The source and destination MAC addresses change, but the source and destination IP addresses stay the same', 'The source and destination IP addresses change, but the MAC addresses stay the same', 'Only the TTL field changes; MAC and IP addresses remain constant throughout'],
     correctIndex: 1,
-    explanation: 'At each router hop, the old Ethernet frame is stripped and a new one is created for the next network segment — so the MAC addresses change at every hop to reflect the local next-hop. The IP packet inside is forwarded unchanged; the source and destination IP addresses remain the same end-to-end. Only the TTL decrements alongside the frame replacement.',
+    explanation: 'Each router rebuilds the Ethernet frame for the next link. Without address translation the IP endpoints stay the same, but IPv4 TTL decreases and the header checksum is updated.',
   },
 ]

@@ -1,0 +1,95 @@
+---
+title: "How does a tree become a value?"
+description: "Walk a calculation by hand. Change one lookup, catch a missing name and prove which parts ran."
+module: "Origins"
+moduleSlug: "00-origins"
+lessonSlug: "08-evaluation"
+order: 8
+difficulty: "Foundation"
+estimatedMinutes: 5
+prerequisites: ["00-origins/02-why-fourteen"]
+tags: ["evaluator", "AST", "lookup", "recursion", "interpreter"]
+---
+
+import { LabSource } from '@/components/figures/LabSource'
+
+The parser accepts `n + 1` without knowing `n`. It builds a description of the calculation. We can reuse that description for a hundred different values of `n`. **Where does the actual number enter?**
+
+## Answer the smallest question first
+
+Write the tree as `Add(Name(n), Number(1))`. This is shorthand for an object representing addition with two children. The inner names describe **data**, not JavaScript functions that have already run.
+
+- A number leaf carries the spelling `1`. Convert the spelling into the number 1.
+- A name leaf carries the spelling `n`. Ask a lookup function for its value.
+- An operator needs two results. Ask the same evaluator to solve its left and right children. Then combine their answers.
+
+That last rule is **recursion**. Each call handles a smaller part of the tree. It stops descending when it reaches a leaf. A waiting call keeps its place and any value it already has. The collection of unfinished calls is the *call stack*.
+
+Follow `n + 1` with `n` set to 6. Watch which call is waiting and which one supplies a value.
+
+<Walkthrough title="A waiting addition" steps={[
+  {label:'Enter Add',value:'Add( ?, ? )',detail:'The root describes the final operation. Neither input is ready. Start the left call and remember that the right child still needs a visit.'},
+  {label:'Resolve n',value:'lookup("n") → 6',detail:'The left call sees a name leaf. The lookup table associates n with 6. Return 6 to the waiting addition.'},
+  {label:'Read 1',value:'Add(6, ?) → Add(6, 1)',detail:'The right call sees a numeric leaf. It converts the spelling to a number. No name lookup is needed.'},
+  {label:'Return',value:'6 + 1 → 7',detail:'The waiting call now has two numbers. It performs addition and returns 7 to whoever asked for the value.'}
+]} />
+
+Now replace the table entry with `n = 0`. The right input is still 1. The answer is 1. **Delete** the entry instead and the left call has no number to return. Our policy is to report the missing name rather than guess.
+
+<InlineCheck id="eval-zero" />
+
+## Grouping is not a schedule
+
+Consider `missing + price * count`. Multiplication groups more tightly, so the tree is `Add(Name(missing), Multiply(Name(price), Name(count)))`. That tells you what the addition needs. It does not tell you which input the implementation visits first.
+
+Our evaluator goes left first. Predict the list of names it asks for if the lookup cannot resolve `missing`.
+
+<Walkthrough title="Where does the evaluation stop?" steps={[
+  {label:'Root',value:'Add(missing, price × count)',detail:'The addition has two inputs. Its second input is a complete multiplication, but we have not entered it.'},
+  {label:'Left input',value:'lookups: ["missing"]',detail:'The lookup returns undefined. Our evaluator throws a ReferenceError before it can return from the left call normally.'},
+  {label:'Unwind',value:'No price, no count, no product',detail:'The waiting addition exits with the same error. Its line for the right input never runs. No numeric answer exists.'}
+]} />
+
+<InlineCheck id="eval-order" />
+
+## From the drawing to TypeScript
+
+The parser returns either a leaf with a token, or an operator with two subtrees. The heart of the operator case is three lines:
+
+```ts
+const a = evaluate(tree.left, lookup)
+const b = evaluate(tree.right, lookup)
+return tree.op === '+' ? a + b : a * b
+```
+
+If the first line throws, the second never starts. An equally short but wrong implementation of the name case would be `if (!value) throw ...`. JavaScript treats both zero and `undefined` as false in that condition. Test `value === undefined` instead.
+
+The tree is data **to this interpreter**. While your TypeScript evaluator walks it, the actual processor is already running machine instructions for the surrounding runtime. There is no additional phase where the CPU finally wakes up and reads our drawing.
+
+<ExerciseCard title="Prove the order of evaluation" difficulty="Foundation"
+  scenario="Calculator part 3 of 4. Continue origins.mts with Node.js 24 or newer. You can start from the cumulative part 2 download in the parser lesson."
+  objective="Reuse one parsed tree with three name tables and collect evidence of which names were visited before an error."
+  steps={[
+    {step:1,description:'Implement evaluate(tree, lookup). For a leaf, return Number(text) if numeric. Otherwise call lookup(text). Throw ReferenceError for undefined and include the token span.'},
+    {step:2,description:'Implement the operator case using the three lines shown here. Parse n + 1 once. Evaluate that same tree with callbacks returning 6, then 0, then undefined.'},
+    {step:3,description:'Record each requested name in an array before returning undefined. Evaluate missing + tax and catch the expected error. Inspect the array. Would reversing the two calls change the reported name?'},
+    {step:4,description:'Add the part 3 assertions. Check both parser precedence settings using the same evaluator.',command:'node origins.mts'}
+  ]}>
+  <VerificationChecklist items={[
+    {id:'evaluate-lookup',label:'The same tree produced 7, then 1, then an unknown-name error at [0,1).'},
+    {id:'evaluate-order',label:'The trace for missing + tax contained only missing.'},
+    {id:'evaluate-result',label:'I obtained 14 and 20 by changing the parser rule without changing the evaluator.'}
+  ]} />
+</ExerciseCard>
+
+<LabSource part={3} />
+
+Our lookup function has been answering from a table. What if `size` comes from a settings file that could be missing or unreadable? [Decide who gets to read it](/modules/00-origins/03-permission-to-read).
+
+export const quiz = [
+  {id:'eval-zero',question:'A lookup returns a number or undefined for a missing key. Which check rejects only missing names while accepting zero?',options:['if (!value)','if (value < 1)','if (value === undefined)','if (value === 0)'],correctIndex:2,explanation:'Zero is a valid number, even though it is falsy. The missing sentinel is undefined.'},
+  {id:'eval-order',question:'An evaluator visits the left input first and stops on errors. What does it look up in missing + price * count if missing is absent?',options:['Only missing','Price and count first','All three names','No names because the parser calculates the result'],correctIndex:0,explanation:'The root is addition. Its left lookup throws before the evaluator enters the multiplication on the right.'},
+  {id:'eval-reuse',question:'A parser stores name leaves rather than their values. To run n + 1 for a second customer with a different n, what must change?',options:['The spelling of plus','The grouping rule','The CPU architecture','The answer supplied by lookup'],correctIndex:3,explanation:'The same tree asks the supplied lookup for n each time.'},
+  {id:'eval-leaf',question:'Why does recursive evaluation of a finite expression tree terminate when all lookups return normally?',options:['Every operator evaluates itself again','Each recursive call handles a smaller subtree and leaves need no more calls','The scanner inserts a timer','Only one operator is allowed'],correctIndex:1,explanation:'Each descent approaches a leaf. Very deep trees can still hit an implementation stack limit.'},
+  {id:'eval-delayed',question:'Two implementations compute x + y correctly for numbers. Both names are missing and the implementations report different first errors. What could account for that?',options:['The position of spaces','An editor preference','They evaluate the two inputs in different orders','Addition is associative'],correctIndex:2,explanation:'The first failing lookup depends on traversal order even when the grouping and numeric answer would agree.'}
+]

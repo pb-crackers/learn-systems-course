@@ -13,7 +13,7 @@ tags: ["github-actions", "workflows", "yaml", "triggers", "jobs", "steps", "secr
 
 ## Overview
 
-GitHub Actions is CI/CD infrastructure built into GitHub. When you push code, GitHub Actions can automatically run your pipeline — no external CI server to configure, no separate service to pay for and maintain. The pipeline is defined as YAML files in your repository, version-controlled alongside the code it builds.
+Think of two actors. **GitHub** receives events, reads a workflow file and decides which jobs may start. A **runner** is the machine that executes one job's commands and reports their exit statuses. GitHub can provide runners, or a team can maintain its own. The configuration file uses YAML, a text format where indentation groups related settings.
 
 This lesson traces the complete YAML hierarchy: a **workflow** contains **triggers** (when to run) and **jobs** (what to run). Each job contains **steps** that either call reusable **actions** or run shell commands. Understanding this hierarchy unlocks the ability to read any existing workflow and write new ones.
 
@@ -31,16 +31,16 @@ GitHub Actions workflows are YAML files in `.github/workflows/` at the root of y
     └── nightly.yml     ← runs on a schedule
 ```
 
-You can have multiple workflows. They run independently and can be triggered by different events.
+The filenames above are conventions. A file named `nightly.yml` doesn't run nightly unless its contents say so. Multiple workflows can respond independently to the same event.
 
 <InlineCheck id="gha-q1" />
 
 ### The YAML Hierarchy
 
-Every GitHub Actions workflow follows this structure:
+Read left to right by **indentation**. `jobs:` contains a mapping of names to job definitions, like a Python dictionary. Each dash under `steps:` begins another item in an ordered list. `[main]` is a one-item list. This example only checks that checkout put a Git repository on disk:
 
 ```yaml
-name: [workflow name]
+name: Inspect checkout
 
 on:                    # triggers — when this workflow runs
   push:
@@ -51,7 +51,7 @@ jobs:                  # what to run — top level map of job IDs
     runs-on: ubuntu-latest   # runner — the machine type
     steps:             # ordered list of tasks within this job
       - uses: actions/checkout@v6   # call a reusable action
-      - run: npm test               # run a shell command
+      - run: git rev-parse HEAD     # print checked-out commit
 ```
 
 The hierarchy is:
@@ -63,7 +63,7 @@ The hierarchy is:
 
 ### Triggers (`on:`)
 
-The `on:` key defines what events start the workflow. You can combine multiple triggers.
+The `on:` key defines which events start a workflow **run** (one execution). The following examples are separate snippets, not sections to paste together. A **context** is a dictionary of run data. GitHub Actions evaluates expressions inside `${{ ... }}` and supplies their values before the shell runs.
 
 **Push and Pull Request triggers:**
 
@@ -79,7 +79,7 @@ The `on:` key defines what events start the workflow. You can combine multiple t
     types: [opened, synchronize, reopened]`}
 </CodeBlock>
 
-`push` triggers on direct commits to the branch. `pull_request` triggers when a PR is opened or updated. Both can be scoped to specific branches and file paths — if only documentation changed, you can skip the build.
+Predict which runs for a docs-only PR targeting `main`. The `paths` filter is nested under `push`, so the PR still triggers a run. Merging it updates `main` (a push), but that event fails the path filter. On `push`, both branch **and** paths must match. On `pull_request`, `branches` means the destination branch; `synchronize` means new commits reached the PR. Avoid narrow path filters for required checks: a skipped workflow can leave a merge waiting.
 
 **Manual trigger with inputs (`workflow_dispatch`):**
 
@@ -100,10 +100,15 @@ jobs:
     environment: \${{ inputs.environment }}
     steps:
       - uses: actions/checkout@v6
-      - run: echo "Deploying to \${{ inputs.environment }}"`}
+      - name: Preview target
+        env:
+          TARGET: \${{ inputs.environment }}
+        run: echo "Selected $TARGET"`}
 </CodeBlock>
 
-`workflow_dispatch` adds a "Run workflow" button in the GitHub Actions UI. Inputs let users select options before triggering. This is used for manual deployments where you want human confirmation before pushing to production.
+`workflow_dispatch` enables **Run workflow** for users with write access when the workflow exists on the default branch. Here the input selects a GitHub environment, a named target that can have approval rules and secrets. The command only prints the choice; a real deployment needs a command or action that changes the target. Passing inputs through `env` and quoting shell variables keeps data out of shell source.
+
+<InlineCheck id="gha-q6" />
 
 **Schedule trigger (cron syntax):**
 
@@ -117,16 +122,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci
       - run: npm run test:integration`}
 </CodeBlock>
 
-Schedule uses standard cron syntax (minute, hour, day-of-month, month, day-of-week). Useful for nightly builds, security scans, or performance benchmarks that would slow down per-commit pipelines.
-
-<InlineCheck id="gha-q6" />
+Cron fields here are minute, hour, day of month, month and day of week. `*` means any value. Scheduled workflows run on the default branch and may queue past the scheduled time. This job assumes a committed npm lockfile and a `test:integration` script at the repository root.
 
 ### Jobs: Running on Machines
 
-Each job runs on a fresh **runner** — a virtual machine spun up by GitHub. The runner is discarded after the job completes. This guarantees a clean environment every time.
+Each job here gets a fresh standard GitHub-hosted Ubuntu machine. It has tools but **does not yet have your source files**. GitHub discards the machine after the job. Self-hosted runners can retain state, and even a fresh hosted image changes over time. Specify the runtime version and check in dependency lockfiles rather than relying on whatever is preinstalled.
 
 **`runs-on`** specifies the runner type:
 - `ubuntu-latest` — Ubuntu Linux (most common; use this unless you need something specific)
@@ -135,7 +142,7 @@ Each job runs on a fresh **runner** — a virtual machine spun up by GitHub. The
 
 **Job parallelism:** By default, jobs run in parallel. This speeds up pipelines — lint and test can run simultaneously if they're independent.
 
-**Job dependencies with `needs`:**
+**Job dependencies with `needs`:** Assume a Node project at the repository root with `lint` and `test` scripts, a lockfile and a `Dockerfile`. Before reading on, count how many times the source must be fetched.
 
 <CodeBlock language="yaml" title="Sequential jobs using needs">
 {`jobs:
@@ -143,6 +150,10 @@ Each job runs on a fresh **runner** — a virtual machine spun up by GitHub. The
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci
       - run: npm run lint
 
   test:
@@ -150,6 +161,10 @@ Each job runs on a fresh **runner** — a virtual machine spun up by GitHub. The
     needs: lint         # test only runs if lint passes
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci
       - run: npm test
 
   build:
@@ -160,28 +175,30 @@ Each job runs on a fresh **runner** — a virtual machine spun up by GitHub. The
       - run: docker build .`}
 </CodeBlock>
 
-`needs: lint` means the `test` job will not start until `lint` completes successfully. This creates the pipeline chain: lint → test → build.
+Three checkouts if all jobs run. `needs: lint` means test waits for lint to succeed **by default**. If lint fails, test and its dependent build are skipped. Independent jobs can continue. `needs` carries the dependency, not a disk snapshot. Even the image built by `docker build .` disappears with the last runner unless you store it.
+
+<InlineCheck id="gha-q3" />
 
 **Matrix strategy — test across multiple versions:**
 
-<CodeBlock language="yaml" title="Matrix: test against Node.js 18, 20, and 22">
+A **matrix** is a list of settings to vary across copies of a job. Here `matrix.node-version` selects one runtime per copy.
+
+<CodeBlock language="yaml" title="Matrix: test against Node.js 22, 24 and 26">
 {`jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [18, 20, 22]
+        node-version: [22, 24, 26]
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: \${{ matrix.node-version }}
       - run: npm ci && npm test`}
 </CodeBlock>
 
-The matrix runs one job per combination. With three Node.js versions, you get three parallel test jobs. If the `node-version: 20` job fails but `18` and `22` pass, you know exactly which version has a compatibility issue.
-
-<InlineCheck id="gha-q3" />
+Three versions create three jobs eligible to run in parallel, subject to runner availability. Adding two operating systems as a second dimension would make six combinations. By default a failure can cancel siblings. Set `fail-fast: false` under `strategy` alongside `matrix` to collect results across versions.
 
 ### Steps: Actions vs Shell Commands
 
@@ -193,9 +210,9 @@ Each step is either:
 <CodeBlock language="yaml" title="Steps using both uses and run">
 {`steps:
   - uses: actions/checkout@v6          # reusable action: clone the repo
-  - uses: actions/setup-node@v4        # reusable action: install Node.js
+  - uses: actions/setup-node@v6        # reusable action: install Node.js
     with:
-      node-version: '20'
+      node-version: '24'
       cache: 'npm'                      # with: passes input parameters to the action
   - run: npm ci                         # shell: clean install
   - run: npm test                       # shell: run tests
@@ -205,23 +222,23 @@ Each step is either:
 
 Reusable actions handle boilerplate that would otherwise require many shell commands: `actions/checkout@v6` clones the repository into the right directory, handles authentication, and sets up git configuration. Without it, you'd need to write all of that yourself.
 
-The `with:` key passes input parameters to actions (like function arguments). `actions/setup-node@v4` accepts `node-version` and `cache` inputs.
+The `with:` key passes input parameters to actions (like function arguments). `actions/setup-node@v6` accepts `node-version` and `cache` inputs.
 
-<Callout type="warning" title="YAML is whitespace-sensitive — tabs are not allowed">
-YAML uses spaces for indentation, never tabs. A single tab character anywhere in your workflow file will cause a cryptic parse error: `mapping values are not allowed here` or `unexpected character`. Use 2-space indentation consistently throughout the file. Most code editors can be configured to insert spaces when you press Tab in YAML files.
+Each `run` step starts a new shell. A file written by one step remains on the job's disk, but `cd` or `export` in that shell does not change the next shell. Set `working-directory` or `env` where needed. To pass a value to later steps in the same job, append a line such as `echo "MODE=test" >> "$GITHUB_ENV"`.
 
-If your workflow fails to parse, the first thing to check is whether any lines have tab characters. Run: `cat -A .github/workflows/ci.yml | grep $'\t'` to find them.
+<Callout type="warning" title="Indent with spaces">
+Tabs cannot indent YAML. A misaligned line can also parse but belong to the wrong object: `with` must align with `uses`, and `steps` with `runs-on`. Use two spaces per level. A YAML parser checks syntax, not GitHub's rules for job names or action inputs.
 </Callout>
 
 ### GITHUB_TOKEN and Secrets
 
 **GITHUB_TOKEN** is an automatic authentication token available in every workflow run. GitHub creates it before the job starts and revokes it when the job ends. No manual configuration required.
 
-It has repository-scoped permissions: read access to the repo contents, write access to packages (for ghcr.io pushes), and ability to create comments on issues and PRs. For most CI tasks, GITHUB_TOKEN is all you need.
+Reference it as `${{ secrets.GITHUB_TOKEN }}`. Having a credential proves identity (**authentication**); what the credential may do (**authorization**) depends on repository and organization policy, event type and `permissions`. Specify `contents: read` for checkout and add `packages: write` only to a trusted job publishing an image. A login can succeed and an upload still be denied.
 
-Reference it as `${{ secrets.GITHUB_TOKEN }}` in your workflow YAML.
+**Custom secrets** for external services go in Settings → Secrets and variables → Actions, or in a protected environment. Ordinary fork PR workflows normally receive no custom secrets and a read-only token. Never log credentials: masking can miss transformed values. Only run trusted code and reviewed actions with credentials. Major action tags are readable here; pin reviewed actions to full commit SHAs when you need immutable references.
 
-**Custom secrets** for external services (database passwords, API keys, deploy credentials) are stored in the repository's Settings → Secrets and variables → Actions. They are never exposed in logs and are only available to workflows from the same repository.
+This fragment assumes a trusted job with the permissions above, a checked-out executable `deploy.sh` that reads `DEPLOY_KEY`, and an existing deployment secret:
 
 <CodeBlock language="yaml" title="Using GITHUB_TOKEN and a custom secret">
 {`steps:
@@ -252,39 +269,55 @@ GitHub Actions provides **context objects** that give access to metadata about t
 | `${{ github.repository }}` | `owner/repo` format (e.g., `myorg/myapp`) |
 | `${{ github.run_number }}` | Sequential run number for this workflow |
 
+For a typical open PR, `github.sha` identifies the proposed merge commit, not necessarily the tip of the contributor's branch. `github.ref` might be `refs/pull/42/merge` even when the PR targets `main`. That distinction matters when deciding what to publish.
+
 ### Artifacts: Passing Files Between Jobs
 
-Jobs run on separate machines. A file created in the `build` job is not automatically available in the `deploy` job. **Artifacts** bridge this gap.
+You need to send `dist/index.html` from a build job to a second job. Predict what `test -s dist/index.html` (check for a nonempty file) would return in the second job with **only** `needs: build`. Follow the path of the bytes.
 
-<CodeBlock language="yaml" title="Upload artifact in build job, download in deploy job">
-{`jobs:
+<Walkthrough title="Where is index.html right now?" steps={[
+  {label: 'Write', value: 'Runner A: dist/index.html', detail: 'A shell creates the file. The next step in this same job can read it without another checkout.'},
+  {label: 'Upload', value: 'GitHub: build-output', detail: 'The upload action takes the contents of dist/ and stores them under an artifact name. The file inside is index.html.'},
+  {label: 'Schedule', value: 'Runner B: no dist/ yet', detail: 'Build succeeded, so GitHub schedules the dependent job. The new machine has neither the original directory nor its files.'},
+  {label: 'Download', value: 'Runner B: dist/index.html', detail: 'The download action looks up build-output in this run and extracts it into the requested path. Now the file check succeeds.'}
+]} />
+
+`needs` alone would leave the file missing and the command would exit nonzero. The two `name` inputs below must agree; the second `path` chooses where to recreate the directory. This runnable workflow uses a tiny generated page so it needs no npm project or deploy script.
+
+<CodeBlock language="yaml" title=".github/workflows/files.yml — pass an actual file">
+{`name: Pass a page
+on: push
+permissions: {}
+jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - run: npm run build           # creates dist/ directory
-      - uses: actions/upload-artifact@v4
+      - run: |
+          mkdir dist
+          echo '<h1>Ready</h1>' > dist/index.html
+      - uses: actions/upload-artifact@v6
         with:
           name: build-output
           path: dist/
 
-  deploy:
+  verify:
     runs-on: ubuntu-latest
     needs: build
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
-          name: build-output         # downloads dist/ back into workspace
-      - run: ./deploy.sh dist/`}
+          name: build-output
+          path: dist/
+      - run: test -s dist/index.html && cat dist/index.html`}
 </CodeBlock>
 
-Artifacts are stored by GitHub for 90 days by default. They appear in the workflow run UI and can be downloaded manually. For Docker pipelines, you push the image to a registry instead of uploading it as an artifact — the registry is the artifact store.
+A deployment job could now send `dist/` to its host. If it needs a script from the repo, grant `contents: read` and check out the code **before** downloading. Artifacts expire according to retention settings. Use a registry for Docker images; use a cache for optional speedups that can safely be lost.
 
 <InlineCheck id="gha-q9" />
 
 ### A Minimal "Hello World" Workflow
 
-Before writing real pipelines, start with this — it will run immediately on any push to main:
+For the exercise, use a disposable GitHub repository with Actions enabled, a clean local clone on `main` tracking `origin/main`, and permission to push. Standard hosted runners are free for public repositories; private quotas and billing depend on your plan. The lab needs no custom secrets. If reading only, predict the branch and event printed after a push to `main`: `main` and `push`.
 
 <CodeBlock language="yaml" title=".github/workflows/hello.yml">
 {`name: Hello World
@@ -337,7 +370,7 @@ This workflow has all the essential pieces: trigger, job, steps mixing `uses` an
     },
     {
       step: 3,
-      description: "Validate the YAML structure locally before pushing. Python's yaml module parses it without running the workflow. This catches indentation errors immediately.",
+      description: "Optional if Python 3 and PyYAML are installed: parse the YAML. A missing yaml module is a local dependency issue, not a workflow error. GitHub still validates the workflow itself.",
       command: `python3 -c "import yaml, sys; yaml.safe_load(open('.github/workflows/hello.yml')); print('YAML valid')"`,
       annotations: [
         { token: "python3", description: "Runs the Python 3 interpreter." },
@@ -379,14 +412,14 @@ This workflow has all the essential pieces: trigger, job, steps mixing `uses` an
   />
   <ScenarioQuestion
     question="You pushed the workflow and navigated to the GitHub Actions tab, but no run appeared. You checked and the YAML is valid. The file is at .github/workflows/hello.yml. What are the two most likely causes, and how would you check each one?"
-    answer="The first likely cause is that the push was not to the main branch. The trigger is 'on: push: branches: [main]' — a push to any other branch is silently ignored. Check with 'git branch' to confirm you pushed to main, or look at the repository's default branch in GitHub settings. The second likely cause is a subtle path error: GitHub requires the directory to be .github/workflows (note the dot prefix and correct spelling). A file at github/workflows/ (missing the dot) or .github/workflow/ (missing the s) will not be detected. Check with 'ls -la .github/workflows/' to confirm both the directory structure and that hello.yml is present inside it."
+    answer="First compare git rev-parse HEAD with the commit shown on GitHub for main. A different branch or remote may have received the push. Next check Settings → Actions → General: the repository or organization may disable Actions. If a run exists but is queued, the trigger already worked; inspect runner availability instead."
   />
   <VerificationChecklist
     title="Verify Your Work"
     items={[
       {
         id: "yaml-valid",
-        label: "The YAML parses without error (python3 yaml.safe_load returns no exception)",
+        label: "GitHub accepts the YAML as a workflow (optional local syntax check with PyYAML)",
         hint: `Run: python3 -c "import yaml; yaml.safe_load(open('.github/workflows/hello.yml')); print('valid')". A YAML error will show the line number and character where it failed.`
       },
       {
@@ -408,9 +441,7 @@ This workflow has all the essential pieces: trigger, job, steps mixing `uses` an
   />
 </ExerciseCard>
 
-<Callout type="tip" title="GitHub Actions requires a remote repository">
-The workflow file must be pushed to a GitHub repository — GitHub Actions does not run locally. Copy this YAML into a real GitHub repo to see it run. If you don't have a GitHub account, create one at github.com (free). The Actions free tier gives 2,000 minutes per month for public repositories and 2,000 minutes for private repositories.
-</Callout>
+Compare the printed SHA with the commit on GitHub. Next, **Building and Testing** uses it to name an image. The release will need more than a name: it needs an authorized upload and a recorded digest.
 
 ## Quick Reference
 
@@ -419,10 +450,10 @@ The workflow file must be pushed to a GitHub repository — GitHub Actions does 
     {
       title: "Trigger Types",
       items: [
-        { command: "on: push: branches: [main]", description: "Trigger on push to main branch" },
-        { command: "on: pull_request: branches: [main]", description: "Trigger when a PR targeting main is opened or updated" },
-        { command: "on: workflow_dispatch:", description: "Add a manual 'Run workflow' button in the GitHub Actions UI" },
-        { command: "on: schedule: - cron: '0 2 * * *'", description: "Run on a schedule — daily at 2 AM UTC" },
+        { command: "on:\n  push:\n    branches: [main]", description: "Trigger on push to main branch" },
+        { command: "on:\n  pull_request:\n    branches: [main]", description: "Trigger on PRs targeting main" },
+        { command: "on: workflow_dispatch", description: "Enable manual runs on a workflow on the default branch" },
+        { command: "on:\n  schedule:\n    - cron: '0 2 * * *'", description: "Request daily run at 2 AM UTC" },
       ]
     },
     {
@@ -430,7 +461,7 @@ The workflow file must be pushed to a GitHub repository — GitHub Actions does 
       items: [
         { command: "runs-on: ubuntu-latest", description: "Use the latest Ubuntu runner (most common choice)" },
         { command: "needs: [lint, test]", description: "This job only runs after lint and test jobs succeed" },
-        { command: "strategy: matrix: node-version: [18, 20, 22]", description: "Run this job once per matrix entry (3 parallel jobs)" },
+        { command: "strategy:\n  matrix:\n    node-version: [22, 24, 26]", description: "Run this job once per matrix entry" },
         { command: "if: github.ref == 'refs/heads/main'", description: "Only run this job when on the main branch" },
       ]
     },
@@ -438,7 +469,7 @@ The workflow file must be pushed to a GitHub repository — GitHub Actions does 
       title: "Step Types",
       items: [
         { command: "- uses: actions/checkout@v6", description: "Clone the repository into the runner workspace" },
-        { command: "- uses: actions/setup-node@v4\n  with:\n    node-version: '20'\n    cache: 'npm'", description: "Install Node.js 20 with npm caching" },
+        { command: "- uses: actions/setup-node@v6\n  with:\n    node-version: '24'\n    cache: 'npm'", description: "Select Node.js 24 and cache npm downloads" },
         { command: "- run: npm ci", description: "Run a shell command (bash on Linux runners)" },
         { command: "- name: My step\n  run: echo 'hello'", description: "Named step — label appears in the GitHub Actions UI" },
       ]
@@ -532,31 +563,31 @@ export const quiz = [
   },
   {
     id: "gha-q7",
-    question: "In a matrix strategy with `node-version: [18, 20, 22]`, how many jobs does GitHub Actions create?",
+    question: "With `node-version: [22, 24, 26]` as the only matrix dimension, how many jobs does GitHub Actions create?",
     options: [
       "One job that runs sequentially with each Node.js version",
-      "Three parallel jobs, one per Node.js version",
+      "Three jobs eligible to run in parallel, one per Node.js version",
       "One job that tests the first version; only runs others if the first fails",
       "One job that installs all three versions and tests against each in sequence"
     ],
     correctIndex: 1,
-    explanation: "The matrix strategy creates one job per combination of matrix values, all running in parallel. With three Node.js versions, three parallel test jobs are created — each identical except for the node-version variable injected via matrix.node-version.",
+    explanation: "Each combination creates a job. Three versions create three jobs, although a shortage of runners could make some wait.",
   },
   {
     id: "gha-q8",
-    question: "Why do jobs in GitHub Actions run on fresh runner machines rather than persistent machines?",
+    question: "What is an advantage of a fresh standard GitHub-hosted Ubuntu runner for each job?",
     options: [
       "Fresh machines are faster because they have no running processes consuming CPU",
-      "Fresh machines guarantee a clean environment — the build runs with exactly the dependencies specified, not whatever is left over from a previous run",
+      "The job does not accidentally pick up files left on disk by a previous job",
       "GitHub does not have enough servers to keep machines running between jobs",
       "Persistent machines would accumulate log files that would eventually fill the disk"
     ],
     correctIndex: 1,
-    explanation: "Each job runs on a fresh runner — a virtual machine spun up by GitHub and discarded after the job completes. This guarantees a clean environment every time: the build runs with exactly the dependencies specified in the repository, solving the works-on-my-machine problem.",
+    explanation: "A fresh runner isolates workspaces. Tool images may still change; declare runtime versions, lock dependencies and explicitly download any required artifacts.",
   },
   {
     id: "gha-q9",
-    question: "What does `actions/upload-artifact` and `actions/download-artifact` solve in a multi-job workflow?",
+    question: "What problem do `actions/upload-artifact` and `actions/download-artifact` solve in a multi-job workflow?",
     options: [
       "They allow secrets to be passed securely between jobs",
       "They share the runner environment between jobs so dependencies only install once",

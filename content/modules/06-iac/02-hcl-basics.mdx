@@ -13,9 +13,9 @@ tags: ["hcl", "providers", "resources", "variables", "outputs", "opentofu", "ter
 
 ## Overview
 
-HCL (HashiCorp Configuration Language) is the language you write OpenTofu configurations in. It looks like a cross between JSON and a programming language — structured enough for machines to parse, readable enough for humans to review in pull requests. This lesson teaches you how each piece of HCL works: where providers come from, what a resource block means, how variables flow through configurations, and how outputs expose values to callers.
+How can OpenTofu plan a container before it knows the ID of its image? Read HashiCorp Configuration Language (**HCL**) as a set of expressions connected by references. Unlike statements in a Python function, these blocks don't execute from top to bottom.
 
-By the end you will write a complete configuration: three files (`main.tf`, `variables.tf`, `outputs.tf`) that provision a real Docker container running nginx.
+We'll follow a real Docker provider from installation to an HTTP request. Recall the three inputs to a plan: desired configuration, saved object identities and what the provider can observe now. No cloud credentials are needed.
 
 ## How It Works
 
@@ -34,9 +34,9 @@ OpenTofu processes all three files together. A variable declared in `variables.t
 
 <InlineCheck id="hcl-q1" />
 
-### The terraform{} Block: Required Providers
+### The `terraform` block: selecting plugins
 
-Every configuration starts with a `terraform {}` block that declares which providers it needs:
+A **provider** is an executable plugin. It supplies a **schema** (the allowed arguments, types and computed results for each resource) and code that calls the target API. `required_providers` tells OpenTofu which plugin the local name `docker` means:
 
 ```hcl
 terraform {
@@ -49,15 +49,13 @@ terraform {
 }
 ```
 
-**Source:** Tells OpenTofu where to download the provider. The format is `registry/namespace/type`. `registry.opentofu.org` is the OpenTofu provider registry — use this instead of `registry.terraform.io` for the Docker provider (see warning callout below).
+**Source** has three parts: registry host, publisher namespace and provider type. `tofu init` resolves this address and installs the plugin. `terraform` here is a settings block read by OpenTofu, not a request to install the Terraform CLI.
 
-**Version:** Pins the provider to an exact version. `3.9.0` means exactly that version, not newer. This matters because `v4.0.0-beta2` of the Docker provider was released with breaking changes — a loose constraint like `~> 3.0` should be safe under SemVer, but explicit pinning removes all ambiguity and is the right practice for learners and production configs alike.
-
-**Note on `terraform {}` vs `opentofu {}`:** OpenTofu 1.x accepts both `terraform {}` and `opentofu {}` as the root block name. Use `terraform {}` — it works in both tools and is what you will see in every codebase and job posting.
+**Version** `3.9.0` selects exactly that plugin release. It says nothing about which version of nginx to run. The dependency lock file `.terraform.lock.hcl` records provider selections and checksums. Review and commit it with the configuration so other installs can verify the same packages. Only initialize code and providers you trust: plugins execute locally.
 
 <InlineCheck id="hcl-q2" />
 
-### The provider{} Block: Configuring the Provider
+### The `provider` block: choosing the target
 
 After declaring required providers, you configure the provider with a `provider` block:
 
@@ -65,9 +63,7 @@ After declaring required providers, you configure the provider with a `provider`
 provider "docker" {}
 ```
 
-This minimal form uses all defaults — the Docker provider connects to the Docker daemon at `/var/run/docker.sock`. For most Docker Desktop installations on macOS and Linux, this is correct and no further configuration is needed.
-
-If you use a different Docker runtime, you may need to specify the socket path (see warning callout below).
+This uses the plugin's defaults and environment. The Docker **daemon** is the process that actually starts containers. On Linux it often listens on a **Unix socket**, a local communication endpoint named `/var/run/docker.sock`. A cloud provider instead might send authenticated HTTPS requests. The plugin source tells you whose code runs; the provider configuration tells you which system it can change. They are separate decisions.
 
 ### Resource Blocks: Declaring Infrastructure
 
@@ -107,7 +103,19 @@ resource "docker_container" "web" {
 }
 ```
 
-Notice `docker_image.nginx.image_id` — this is a **resource reference**. It refers to the `image_id` attribute of the `docker_image` resource named `nginx`. OpenTofu uses these references to determine dependency order: it creates the image resource before the container because the container depends on the image's ID.
+`web` is the label used in HCL; the actual Docker name comes from the input `var.container_name`. The line `image = docker_image.nginx.image_id` reads the `image_id` attribute on the image resource labeled `nginx`. Quoting the whole expression would pass literal text instead.
+
+A **dependency graph** is a set of tasks with links saying which task needs a result from which other task. Predict whether putting the container in the first file and the image in the last file would change the order. Follow the link from the consumer back to its producer.
+
+<Walkthrough title="An image ID that does not exist yet" steps={[
+  {label: 'Parse', value: 'web needs nginx.image_id', detail: 'OpenTofu finds the reference before asking Docker for anything. It can order the work even without knowing the value.'},
+  {label: 'Plan', value: 'image = (known after apply)', detail: 'The first plan proposes two creates. Unknown means a result is pending, not that the input is missing or an empty string.'},
+  {label: 'Get image', value: 'image_id = sha256:ab12…', detail: 'After approval the plugin ensures nginx:1.25 is present in Docker, pulling it if needed. Docker supplies the local image ID.'},
+  {label: 'Create web', value: 'image = sha256:ab12…', detail: 'The waiting expression now has a value. The plugin asks Docker to create and start a container using that image and the requested port binding.'},
+  {label: 'Return ID', value: 'container_id = c31d…', detail: 'Docker assigned a different ID to the new container. OpenTofu records it in state and can print it as an output.'}
+]} />
+
+File order changes nothing. Two containers referencing that image could proceed in parallel once it's ready. A cycle, where each requires the other's ID first, has no starting point and fails planning. On teardown the dependent container goes first; `keep_locally` lets the image stay cached even after its state entry goes away.
 
 <InlineCheck id="hcl-q3" />
 
@@ -134,15 +142,16 @@ variable "external_port" {
 }
 ```
 
-The `validation` block runs before `tofu apply` and rejects invalid inputs with the `error_message`. If you try to use port 80 (a privileged port requiring root), the validation catches it before any infrastructure is touched.
+`var.external_port` reads the supplied number. The range check rejects `80` during planning because the lab excludes low ports. It does **not** test whether 8080 is free, or even require a whole number. Add `&& floor(var.external_port) == var.external_port` to the condition to enforce whole numbers too.
 
-You reference variables with `var.name` syntax: `var.container_name`, `var.external_port`.
+**Which port wins?** Start at the lowest priority and overwrite the number each time a higher source supplies it:
 
-**Setting variable values** (in priority order, highest first):
-1. `-var` flag: `tofu apply -var="external_port=9090"`
-2. `.tfvars` file: `terraform.tfvars` in the working directory is loaded automatically
-3. Environment variable: `TF_VAR_external_port=9090`
-4. Default value in the `variable` block
+1. The declaration defaults to `8080`.
+2. An environment setting `TF_VAR_external_port=8085` overrides the default.
+3. `terraform.tfvars` can supply `external_port = 9000`. Automatically loaded `*.auto.tfvars` files can override it in filename order.
+4. Explicit `-var` and `-var-file` arguments are processed in command-line order. A final `-var='external_port=9090'` wins.
+
+So `tofu plan -var='external_port=9090'` previews **9090**. That flag doesn't edit the files. A later plain `tofu apply` with those same file and environment settings would plan **9000**, not 9090.
 
 <InlineCheck id="hcl-q5" />
 
@@ -162,46 +171,42 @@ output "container_name" {
 }
 ```
 
-After `tofu apply`, outputs are printed to the terminal. You can also query them explicitly: `tofu output container_name`.
+After apply, `tofu output container_name` reads the saved value `"learn-iac-web"` from state. It doesn't check that the container is running. Compare `tofu output -raw container_id` with the full ID in `docker ps --no-trunc` to connect the saved record to a running container. Only an HTTP request tests the path from the published port to nginx.
 
 <InlineCheck id="hcl-q9" />
 
 ### The Complete Workflow
 
-Every OpenTofu workflow follows the same sequence:
+Read these as separate decisions, not a script to paste. The first three prepare or check configuration, the next two involve the live target, and the last is a separate teardown.
 
 ```bash
-tofu init      # Download providers declared in required_providers
-tofu fmt       # Format .tf files to canonical style (modifies files in place)
-tofu validate  # Check syntax and schema validity (does not access infrastructure)
-tofu plan      # Preview changes (safe, read-only, shows diff)
-tofu apply     # Execute the plan (creates/modifies/destroys infrastructure)
-tofu destroy   # Destroy all managed resources
+tofu init      # Prepare backend, modules and plugins
+tofu fmt       # Rewrite formatting; use fmt -check to avoid edits
+tofu validate  # Check syntax, references and provider schema
+tofu plan      # Preview operations; may query APIs
+tofu apply     # Re-plan and ask before making changes
+tofu destroy   # Review removal of this state's managed objects
 ```
 
-`tofu init` must run before any other command in a new directory — it downloads the provider binaries into a `.terraform/` directory. This directory should be added to `.gitignore` (the provider binaries are large and platform-specific).
-
-<Callout type="warning" title="Docker Socket Path for Non-Docker-Desktop Users">
-The Docker provider connects to your Docker daemon via `/var/run/docker.sock`. If you use Rancher Desktop or Podman Desktop instead of Docker Desktop, the socket path may differ. Configure the provider explicitly:
-
-```hcl
-provider "docker" {
-  host = "unix:///Users/yourusername/.rd/docker.sock"
-}
-```
-
-For Rancher Desktop: `~/.rd/docker.sock`. For OrbStack: `/var/run/docker.sock` (same as Docker Desktop). If `tofu init` succeeds but `tofu plan` fails with "Cannot connect to the Docker daemon," this is the issue.
-</Callout>
-
-<Callout type="warning" title="Use registry.opentofu.org, Not registry.terraform.io">
-Use `registry.opentofu.org/kreuzwerker/docker` as the source in your `required_providers` block — not `registry.terraform.io/kreuzwerker/docker`. The Terraform registry has had GPG key verification issues with the kreuzwerker Docker provider since v3.7.0. The OpenTofu registry resolves these cleanly. This is the correct source for OpenTofu configurations.
-</Callout>
+`tofu fmt` works before initialization. For this project initialize before validation or planning. Ignore the downloaded `.terraform/` directory, local `*.tfstate*` and saved plans in Git. The lock file `.terraform.lock.hcl` is separate.
 
 <InlineCheck id="hcl-q8" />
 
+<Callout type="warning" title="Confirm the Docker endpoint">
+Before using the lab, run `docker context inspect` and `docker info`. Check that the endpoint is your disposable local daemon. The provider may not use the same context as your Docker CLI; check `DOCKER_HOST` too. If in doubt, set `host` in the existing provider block to the verified local endpoint. For example, only if your socket really is here:
+
+```hcl
+provider "docker" {
+  host = "unix:///var/run/docker.sock"
+}
+```
+
+`init` can succeed even if the daemon isn't running. Don't expose a Docker socket over an unsecured network to fix a connection error.
+</Callout>
+
 ### Complete Example: main.tf, variables.tf, outputs.tf
 
-Here is the complete configuration from the exercise directory `docker/iac/01-basics/`:
+Here are the three files from `docker/iac/01-basics/` together. They are already provided; don't append a second copy. Trace `external_port` from its default to the `ports` block, and compare the two distinct IDs used for the image and the output.
 
 ```hcl
 # docker/iac/01-basics/main.tf
@@ -272,6 +277,10 @@ output "container_name" {
 
 ## Hands-On Exercise
 
+Use OpenTofu, a local Docker daemon, `curl`, and internet access for downloads. Start from the course repository root with port 8080 and the name `learn-iac-web` unused. These training files use an older nginx image. **Before planning**, add `ip = "127.0.0.1"` inside the existing `ports` block of `main.tf` in your practice copy. Otherwise Docker may publish on every interface. Don't use a shared or production host.
+
+If you're reading without Docker, predict the first and second plan summaries. With empty state the image and container each count as one create. After a successful apply with no other changes, expect no changes. If HTTP then fails, check the host binding and application, not just the plan.
+
 <ExerciseCard
   title="Provision an Nginx Web Server with OpenTofu"
   difficulty="Foundation"
@@ -292,7 +301,7 @@ output "container_name" {
     },
     {
       step: 2,
-      description: "Read the main.tf to understand what will be created: a docker_image resource (nginx:1.25) and a docker_container resource (learn-iac-web on port 8080).",
+      description: "Check for the local-only ip setting in ports before continuing. Expect nginx:1.25 and a single web container.",
       command: "cat main.tf",
       annotations: [
         { token: "cat", description: "Reads a file and prints its entire contents to standard output so you can review it." },
@@ -319,7 +328,7 @@ output "container_name" {
     },
     {
       step: 5,
-      description: "Apply the plan. OpenTofu will ask 'Do you want to perform these actions?' — type 'yes'. After applying, it prints the output values.",
+      description: "Review the new plan. Confirm with yes only for the two expected creates, the local binding and no deletions. Note the ID in the outputs.",
       command: "tofu apply",
       annotations: [
         { token: "tofu", description: "Runs the OpenTofu CLI." },
@@ -328,7 +337,7 @@ output "container_name" {
     },
     {
       step: 6,
-      description: "Verify the container is running. You should see learn-iac-web in the container list with port 0.0.0.0:8080->80/tcp.",
+      description: "Look for learn-iac-web with 127.0.0.1:8080->80/tcp.",
       command: "docker ps",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to interact with the Docker daemon." },
@@ -346,11 +355,12 @@ output "container_name" {
     },
     {
       step: 8,
-      description: "Inspect the state file OpenTofu created. Find the docker_container resource entry and notice the 'id' field — this is the real Docker container ID.",
-      command: "cat terraform.tfstate",
+      description: "Read just the recorded container ID. Compare its prefix with docker ps, then run tofu plan again. Expect no changes. Complete the checklist before teardown.",
+      command: "tofu output -raw container_id",
       annotations: [
-        { token: "cat", description: "Reads a file and prints its entire contents to standard output." },
-        { token: "terraform.tfstate", description: "Specifies the OpenTofu state file that records every resource OpenTofu manages, including the real Docker container ID and all attributes." }
+        { token: "output", description: "Read a root output from saved state, rather than dumping potentially private state." },
+        { token: "-raw", description: "Print the string without extra quotation marks." },
+        { token: "container_id", description: "The output derived from docker_container.web.id." }
       ]
     },
     {
@@ -365,12 +375,12 @@ output "container_name" {
   ]}
 >
   <ScenarioQuestion
-    question="After running tofu apply, you open terraform.tfstate and find the docker_container entry. Inside attributes you see an 'id' field like 'a1b2c3d4e5f6...'. What is this ID, how is it different from the container name you set in HCL, and why does OpenTofu need it?"
-    answer="The id field is the actual Docker container ID assigned by the Docker daemon when the container was created — a SHA256-derived hash that uniquely identifies the container in Docker's internal registry. Your HCL specified the name (learn-iac-web) as a human-readable label, but Docker also assigns this opaque ID. OpenTofu stores this real ID in the state file because it needs to reference the actual infrastructure object on future plan and apply runs. When you next run tofu plan, OpenTofu calls the Docker API with this container ID to inspect its current state, detecting whether it still exists, whether its configuration has drifted, or whether it needs to be replaced. Without the state file storing this real ID, OpenTofu would have no way to look up the container it previously created."
+    question="Docker shows a new container called learn-iac-web, but its ID differs from the saved container_id. Is it the same managed object?"
+    answer="No. A name can be reused. The provider looks up the recorded ID. Check who created the new container before approving another create: Docker may reject the name collision."
   />
   <ScenarioQuestion
-    question="You want to provision a second nginx container on port 9090 using the same main.tf. Your first instinct is to run tofu apply -var='external_port=9090'. What will actually happen, and what is the correct approach?"
-    answer="Running tofu apply -var='external_port=9090' will not create a second container — it will modify the existing one. OpenTofu reads the HCL (which declares one docker_container resource), compares it to the state file (which tracks the existing container on port 8080), and plans to update the existing resource to use port 9090 instead of creating a new one. OpenTofu manages exactly what your configuration declares. To run two containers, you need two resource blocks in main.tf (or use modules, covered in lesson 4) — one for each container with its own name and port. This is a key difference from imperative scripts: adding another docker run command creates another container, but adding another variable value to a single resource block changes the existing resource."
+    question="A container is already published on 8080. Does tofu apply -var='external_port=9090' add a second one?"
+    answer="No. The address is still docker_container.web. A changed port can force replacement, so read the plan for downtime. Two concurrent containers need distinct addresses, Docker names and host ports. The modules lesson shows how to express both."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -388,7 +398,7 @@ output "container_name" {
       {
         id: "container-running",
         label: "docker ps shows the learn-iac-web container running",
-        hint: "Run: docker ps | grep learn-iac-web — should show port 0.0.0.0:8080->80/tcp"
+        hint: "Run: docker ps | grep learn-iac-web — look for 127.0.0.1:8080->80/tcp"
       },
       {
         id: "curl-works",
@@ -398,7 +408,7 @@ output "container_name" {
       {
         id: "state-file",
         label: "terraform.tfstate exists in the exercise directory",
-        hint: "Run: ls -la terraform.tfstate — file should exist with a non-zero size. Inspect it with cat or jq ."
+        hint: "Check ls -l terraform.tfstate, then read the specific ID with tofu output -raw container_id."
       }
     ]}
   />
@@ -411,20 +421,20 @@ output "container_name" {
     {
       title: "HCL Block Types",
       items: [
-        { command: "terraform { required_providers {} }", description: "Declares which providers are needed and their versions/sources", example: "terraform { required_providers { docker = { source = \"registry.opentofu.org/kreuzwerker/docker\", version = \"3.9.0\" } } }" },
+        { command: "required_providers", description: "Inside terraform, declare each provider source and version constraint." },
         { command: "provider \"TYPE\" {}", description: "Configures a provider (credentials, endpoints, socket paths)", example: "provider \"docker\" { host = \"unix:///var/run/docker.sock\" }" },
-        { command: "resource \"TYPE\" \"NAME\" {}", description: "Declares infrastructure to manage. TYPE from provider, NAME is local label.", example: "resource \"docker_container\" \"web\" { name = \"learn-iac\" }" },
-        { command: "variable \"NAME\" {}", description: "Declares an input variable with type, description, default, and optional validation", example: "variable \"port\" { type = number, default = 8080 }" },
+        { command: "resource \"TYPE\" \"NAME\" {}", description: "Declares infrastructure to manage. TYPE from provider, NAME is local label.", example: "resource \"docker_image\" \"nginx\" { name = \"nginx:1.25\" }" },
+        { command: "variable \"NAME\" {}", description: "Declares an input with optional constraints and default", example: "variable \"port\" {\n  type = number\n  default = 8080\n}" },
         { command: "output \"NAME\" {}", description: "Exposes a value after apply. Printed to console, accessible via 'tofu output'", example: "output \"container_name\" { value = docker_container.web.name }" },
       ]
     },
     {
       title: "OpenTofu CLI Workflow",
       items: [
-        { command: "tofu init", description: "Download providers. Must run first in any new directory.", example: "tofu init" },
+        { command: "tofu init", description: "Prepare providers before validation or planning.", example: "tofu init" },
         { command: "tofu fmt", description: "Format .tf files to canonical HCL style. Run before committing.", example: "tofu fmt" },
         { command: "tofu validate", description: "Check syntax and resource schema validity. Catches typos before plan.", example: "tofu validate" },
-        { command: "tofu plan", description: "Preview changes. Safe and read-only. Review before apply.", example: "tofu plan" },
+        { command: "tofu plan", description: "Read current objects and preview changes. Review before apply.", example: "tofu plan" },
         { command: "tofu apply", description: "Execute plan. Prompts for 'yes' confirmation by default.", example: "tofu apply" },
         { command: "tofu output", description: "Print output values after apply", example: "tofu output container_name" },
         { command: "tofu destroy", description: "Destroy all managed resources. Prompts for confirmation.", example: "tofu destroy" },
@@ -441,6 +451,8 @@ output "container_name" {
   ]}
 />
 
+**Before moving on:** if `tofu output` still prints an ID after someone deletes the container, which system supplied that answer? The state lesson separates the last saved observation from a new API read.
+
 export const quiz = [
   {
     id: "hcl-q1",
@@ -456,10 +468,10 @@ export const quiz = [
   },
   {
     id: "hcl-q2",
-    question: "What is the purpose of the terraform {} block in a configuration?",
+    question: "What does required_providers inside the terraform block specify?",
     options: [
       "It declares the variables the configuration accepts",
-      "It declares which providers are required and pins their versions and sources",
+      "It declares provider requirements, including source addresses and version constraints",
       "It configures the remote backend for state storage",
       "It defines the output values the configuration exposes"
     ],
@@ -512,7 +524,7 @@ export const quiz = [
       "The -var flag on the command line"
     ],
     correctIndex: 3,
-    explanation: "The -var flag on the command line has the highest priority and overrides all other sources. The priority order from highest to lowest is: -var flag, .tfvars file, TF_VAR_ environment variable, then the default value in the variable block.",
+    explanation: "Of these sources the explicit command-line argument wins. If several -var or -var-file arguments set the same input, the last one wins.",
   },
   {
     id: "hcl-q7",
@@ -552,7 +564,7 @@ export const quiz = [
   },
   {
     id: "hcl-q10",
-    question: "Why does the docker_container resource set keep_locally = true on the docker_image resource it depends on?",
+    question: "Why set keep_locally = true in a docker_image resource?",
     options: [
       "It prevents tofu plan from querying Docker Hub for the image digest",
       "It caches the image in the state file for faster future applies",

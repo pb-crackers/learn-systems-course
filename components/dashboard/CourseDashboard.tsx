@@ -7,10 +7,11 @@ import { dueCount } from '@/lib/review'
 import type { Lesson, Module } from '@/types/content'
 import type { Study } from '@/types/study'
 import { EvaluationPlate } from './EvaluationPlate'
+import { SourceBytes } from '@/components/figures/Origins'
 import { CourseMap } from './CourseMap'
 import { currentQuestion } from './questions'
 
-const firstLesson = '00-origins/01-from-source-to-silicon'
+const firstLesson = '00-origins/01-what-is-a-program'
 
 function nextReading(lessons: Lesson[], study: Study) {
   const cursor = lessons.findIndex(lesson => lesson.id === study.cursor?.lessonId)
@@ -74,16 +75,16 @@ export function CourseDashboard({ modules }: { modules: Module[] }) {
       <section className="desk-hero grid items-center gap-9 py-8 md:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)] md:py-12 xl:gap-14">
         <div>
           <h1 className={`font-serif leading-[1.03] tracking-[-0.04em] ${question.length > 36 ? 'text-4xl sm:text-5xl xl:text-6xl' : 'text-5xl sm:text-6xl xl:text-7xl'}`}>
-            {lesson?.id === firstLesson ? <>How does <em>code</em> run?</> : question}
+            {lesson?.id === firstLesson ? <>What is a <em>program?</em></> : question}
           </h1>
           <p className="mt-5 max-w-[42ch] text-[1.075rem] leading-relaxed text-muted-foreground sm:text-lg">
-            {lesson?.id === firstLesson ? 'Follow a line of TypeScript from source text to CPU instructions. Then build a tiny interpreter of your own.' : lesson ? lesson.frontmatter.description : 'You’ve read every published lesson. Revisit a question or put a saved experiment to work.'}
+            {lesson ? lesson.frontmatter.description : 'You’ve read every published lesson. Revisit a question or put a saved experiment to work.'}
           </p>
           <Link href={href} prefetch={false} className="mt-7 inline-flex min-h-12 max-w-full items-center gap-4 rounded-md bg-primary px-5 py-3 font-medium text-primary-foreground hover:bg-primary/90">
             <span>{lesson ? checking ? 'Finish exit check' : resume ? 'Resume lesson' : 'Begin lesson' : openLabs ? 'Continue saved labs' : 'Open review'}</span><ArrowRight size={18} className="shrink-0" />
           </Link>
         </div>
-        <EvaluationPlate />
+        {lesson?.moduleSlug === '00-origins' && lesson.frontmatter.order < 7 ? <SourceBytes /> : <EvaluationPlate />}
       </section>
       {evidence && (
         <Link href={evidence.href} className="flex items-center gap-3 border-t py-5 hover:text-primary">

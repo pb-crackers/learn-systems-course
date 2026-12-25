@@ -1,0 +1,96 @@
+---
+title: "What can a CPU understand?"
+description: "Follow a single addition from instruction bits to a changed register. Distinguish the instruction from the data it operates on."
+module: "Origins"
+moduleSlug: "00-origins"
+lessonSlug: "02-machine-instructions"
+order: 2
+difficulty: "Foundation"
+estimatedMinutes: 5
+prerequisites: ["00-origins/01-what-is-a-program"]
+tags: ["instructions", "CPU", "registers", "RISC-V", "binary"]
+---
+
+A saved plus sign is the byte `43` in UTF-8. If the processor added numbers whenever it encountered that byte, just opening `6 + 1` in an editor could trigger an addition. **How does the processor know when bits are instructions?**
+
+## Start with a place to keep the six
+
+A CPU core has small storage locations called **registers**. Physically, circuits hold patterns of high and low electrical signals. Architecturally, you can think of a register as a named slot of a fixed width. An instruction can specify which slots to read and which one to change.
+
+We'll use **RV32I**, the base 32-bit integer instruction set of RISC-V. An *instruction set* is the agreement between the people building processors and the people building software for them. Your laptop might use Arm or x86-64 instead. The following is a worked example, not a recording of your laptop.
+
+Suppose register `x5` holds 6 and `x6` holds 99. We want a third piece of information: the instruction that says what to do. In human-readable assembly notation it looks like this:
+
+```text
+addi x6, x5, 1
+```
+
+Read it **destination first**: write `x6` with the contents of `x5` plus the constant `1`. The `i` means *immediate*: the constant is encoded right inside the instruction. `x5` means “read register number five,” not “use the number five.”
+
+<InlineCheck id="cpu-source" />
+
+## One instruction, before and after
+
+Another CPU state value, the **program counter** (PC), tells us the address of the instruction to execute. An address is a number identifying a location in memory. Suppose the PC is 100, and the four bytes starting there encode that `addi`.
+
+Step through the example. Predict which of `x5`, `x6` and the PC will be different when the instruction finishes.
+
+<Walkthrough title="Execute addi x6, x5, 1" steps={[
+  {label: 'Fetch', value: 'PC = 100   x5 = 6   x6 = 99', detail: 'The instruction fetch path obtains the bits at addresses 100 through 103, often from a fast local copy called a cache.'},
+  {label: 'Decode', value: 'x6 ← x5 + 1', detail: 'Circuits identify the operation and register numbers from fields in the bits. They select x5 as the source. They do not read the letters a-d-d-i.'},
+  {label: 'Add', value: '0110 + 0001 = 0111', detail: 'The adder combines the value read from x5 with the embedded constant. Only the low four bits are shown; the higher bits here are all zero.'},
+  {label: 'Commit', value: 'PC = 104   x5 = 6   x6 = 7', detail: 'The new result becomes visible in x6. The source survives. This instruction occupies four bytes and does not branch, so execution continues at 104.'}
+]} />
+
+The old 99 was replaced. Nothing in this instruction wrote a file, printed the result or changed `x5`. Real processors can overlap work on many instructions. The trace describes the changes software is entitled to observe, not four clock ticks.
+
+<InlineCheck id="cpu-pc" />
+
+## Who taught the circuit to add?
+
+Consider just the rightmost bit of `7 + 1`. Both inputs are 1. One output wire must say **0** for that column and another must carry **1** to the next column. A circuit called a half adder does this with two gates: XOR produces a one when the inputs differ, AND produces a one when both inputs are one. A gate is a small circuit built from transistors, electrically controlled switches.
+
+Other columns also have to accept a carry from the column to their right. A full adder handles all three inputs. Try tracing the carries: `0111 + 0001` becomes `1000`. Faster adders can compute groups of carries in parallel. The same arithmetic rule still applies.
+
+<details>
+<summary>Inspect the real instruction bits</summary>
+
+The four-byte instruction word is `0x00128313`. Hexadecimal groups four bits per digit. Here it is split into the fields the decoder uses, with the highest bits on the left:
+
+```text
+000000000001   immediate: 1
+00101          source: x5
+000            function: addition here
+00110          destination: x6
+0010011        class: integer immediate
+```
+
+The last field together with the function field selects this operation. In a little-endian memory dump the bytes appear lowest first: `13 83 12 00` in hex. Compare the [RISC-V base instruction formats and integer operations](https://docs.riscv.org/reference/isa/unpriv/rv32.html).
+
+</details>
+
+## Test your model without a RISC-V computer
+
+<ExerciseCard title="Decode two register fields" difficulty="Foundation"
+  scenario="Use Node.js 24 or newer. You are examining an instruction word as data, not running native RISC-V code."
+  objective="Recover x5 and x6 from a number. Change only the destination and predict what stays put."
+  steps={[
+    {step:1, description:'Run this decoder. The unsigned right shift moves a field to the low end. AND with 31 keeps the last five bits, because 31 is binary 11111.', command:`node -e "const w=0x00128313; console.log({source:(w>>>15)&31,destination:(w>>>7)&31,constant:w>>20})"`},
+    {step:2, description:'Change the word to 0x00128393 and rerun. This adds 128, flipping bit 7 from zero to one. Predict the new destination before you run it.'},
+    {step:3, description:'With x5 still equal to 6, write down which register receives 7 in each case. Explain why the decoder itself never needed to know the contents of x5.'}
+  ]}>
+  <VerificationChecklist items={[
+    {id:'cpu-registers',label:'I decoded source 5, destination 6 and constant 1.'},
+    {id:'cpu-swap',label:'The second word selected destination 7 without changing the source or constant.'}
+  ]} />
+</ExerciseCard>
+
+The PC chose instruction bytes. The register fields chose input data. We still haven't explained who gets from a string like `n + 1` to work that hardware can perform. [Meet the translator and the interpreter](/modules/00-origins/03-from-text-to-execution).
+
+export const quiz = [
+  {id:'cpu-source',question:'In addi x6, x5, 1, x5 holds 20. What value should be written into x6?',options:['6','7','21','The old value of x6 plus 1'],correctIndex:2,explanation:'x5 selects a register. The value in it is 20. The constant is 1.'},
+  {id:'cpu-pc',question:'A four-byte instruction begins at byte address 200. It completes normally and does not branch. Where does sequential execution continue?',options:['201','204','208','At the destination register number'],correctIndex:1,explanation:'Bytes 200 through 203 belong to this instruction. The next begins at 204.'},
+  {id:'cpu-immediate',question:'What makes the 1 in addi x6, x5, 1 an immediate rather than a second register operand?',options:['Its value is encoded in the instruction','It runs in less than one cycle','It is loaded from the file named 1','It is the address of the next instruction'],correctIndex:0,explanation:'The instruction supplies the constant itself, not a register number from which to read it.'},
+  {id:'cpu-bit',question:'For the low column of the binary sum 1 + 1, what are the written bit and carry?',options:['1 and 0','1 and 1','0 and 0','0 and 1'],correctIndex:3,explanation:'Two in binary is 10. The rightmost bit is zero and the one carries left.'},
+  {id:'cpu-delayed',question:'A debugger displays the bytes of an instruction in memory. Why does displaying them not necessarily execute that instruction?',options:['A debugger converts the CPU into an editor','The debugger reads those bytes as data; the CPU fetches its instructions elsewhere','All instruction bytes are also text','The processor only executes decimal numbers'],correctIndex:1,explanation:'Reading a location as data is different from putting its address on the instruction execution path.'}
+]

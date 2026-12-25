@@ -51,7 +51,7 @@ else
 fi
 
 # Check 4: PID inside container (should be 1) differs from host PID
-CONTAINER_PID1=$(docker exec -T mybox cat /proc/1/status 2>/dev/null | grep "^Pid:" | awk '{print $2}' || echo "")
+CONTAINER_PID1=$(docker exec mybox cat /proc/1/status 2>/dev/null | grep "^Pid:" | awk '{print $2}' || echo "")
 if [ -n "$CONTAINER_PID1" ] && [ "$CONTAINER_PID1" = "1" ] && [ "$HOST_PID" -gt 1 ]; then
   check "PID inside container is 1, host sees it as PID $HOST_PID (namespace isolation confirmed)" "pass"
 elif [ -n "$CONTAINER_PID1" ]; then

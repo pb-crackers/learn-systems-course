@@ -3,8 +3,20 @@ import { getAllModules, getModuleBySlug, getAllLessonPaths } from '../modules'
 describe('getAllModules', () => {
   it('starts with the interactive introduction before Linux', () => {
     const modules = getAllModules()
-    expect(modules[0].lessons[0].id).toBe('00-origins/01-from-source-to-silicon')
+    expect(modules[0].lessons[0].id).toBe('00-origins/01-what-is-a-program')
     expect(modules[1].slug).toBe('01-linux-fundamentals')
+  })
+
+  it('presents prerequisites before the lessons that use them, even for retained URLs', () => {
+    const visited = new Set<string>()
+    for (const mod of getAllModules()) {
+      for (const lesson of mod.lessons) {
+        for (const prerequisite of lesson.frontmatter.prerequisites) {
+          expect(visited.has(prerequisite), `${lesson.id} requires ${prerequisite}`).toBe(true)
+        }
+        visited.add(lesson.id)
+      }
+    }
   })
 
   it('each module has required fields', () => {

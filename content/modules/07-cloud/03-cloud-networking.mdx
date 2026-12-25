@@ -1,6 +1,6 @@
 ---
 title: "Cloud Networking: VPCs, Subnets, and Load Balancers"
-description: "Map VPCs to Docker bridge networks, subnets to --subnet flags, and load balancers to nginx reverse proxy"
+description: "Trace a request through AWS subnets, load balancing and firewall rules, then compare Google Cloud and Azure."
 module: "Cloud Fundamentals"
 moduleSlug: "07-cloud"
 lessonSlug: "03-cloud-networking"
@@ -13,140 +13,93 @@ tags: ["vpc", "subnets", "load-balancer", "security-groups", "cloud-networking",
 
 ## Overview
 
-When you created a Docker bridge network with `docker network create appnet`, you built an isolated private network where containers can find each other by name. Cloud networking is the same concept at infrastructure scale — but because it spans physical data centers across multiple availability zones, the pieces are exposed individually rather than hidden behind a single command.
-
-Every cloud networking concept maps directly to something you already configured in the networking fundamentals module or the Docker networking lesson. This lesson makes those mappings explicit.
+Your browser connects to `shop.example:443`, Node listens on `:80`, and PostgreSQL listens on `:5432`. How can checkout work without publishing the last two ports? For each hop, ask **who opens the connection, which route carries it, and what permits it**. We'll use IPv4 and ordinary AWS networking; other providers draw different boundaries.
 
 ## How It Works
 
-### VPC = docker network create
+### What a VPC isolates
 
-A **VPC (Virtual Private Cloud)** is an isolated network, just like a Docker bridge network. Resources inside a VPC can communicate with each other. Traffic from outside must be explicitly allowed. You define the IP address range (CIDR block), and cloud resources launched into the VPC get private IPs from that range.
+A **Virtual Private Cloud (VPC)** defines a logical network. On one Docker host you might run:
 
 ```bash
 # Docker: create an isolated bridge network
 docker network create --subnet 10.0.0.0/16 appnet
-
-# Cloud equivalent (conceptual — what AWS does internally when you create a VPC):
-# Create VPC with CIDR 10.0.0.0/16
-# Result: an isolated network where your EC2/ECS resources get IPs in 10.0.x.x
 ```
 
-When you ran `docker network create appnet`, Docker created a Linux bridge interface on your host (`br-xxxxxxxx`) and assigned it a subnet from the `172.18.0.0/16` range. Cloud VPCs do the same thing — they are software-defined network boundaries. Containers (or VMs) in the same VPC can talk to each other. Containers in different VPCs cannot, by default.
+That creates a local software switch (bridge) and an address pool. An AWS VPC instead spans hosts and zones. A VM sends packets through a virtual network interface. The provider's networking hardware and software use the network identity and destination address to forward packets over physical links to the correct interface. Two unrelated VPCs can both contain `10.0.10.8` without delivering packets to each other. Joining overlapping networks later is difficult.
 
-| Provider | VPC Service | Default Behavior |
-|----------|------------|-----------------|
-| AWS | VPC (Virtual Private Cloud) | Each account gets a default VPC per region |
-| GCP | VPC Network | Global — one VPC spans all regions |
-| Azure | Virtual Network (VNet) | Regional — one VNet per region |
+A **route** maps a destination range to a next hop. A **firewall** decides whether traffic may pass. Having a route is not permission. Even on the same network you still need a listening process and permitted traffic.
 
-<Callout type="deep-dive" title="DNS Resolution in Cloud VPCs">
-Remember the DNS resolution chain from the networking module? Cloud providers have their own DNS services (Route 53 on AWS, Cloud DNS on GCP, Azure DNS) that work the same way — authoritative nameservers responding to queries. The only difference is you manage records via API instead of zone files.
+- AWS VPC: regional, potentially many per region. A default VPC may already exist.
+- Google Cloud VPC: global, with regional subnets.
+- Azure Virtual Network (VNet): regional, with regional subnets.
 
-Inside a VPC, cloud providers also run an embedded resolver (similar to Docker's `127.0.0.11`). On AWS, it sits at the base of your VPC CIDR + 2 (e.g., `10.0.0.2` for a `10.0.0.0/16` VPC). When an EC2 instance looks up `api.internal`, the VPC resolver handles it. This is the cloud equivalent of the Docker embedded DNS you observed in `docker exec web cat /etc/resolv.conf`.
+<Callout type="deep-dive" title="Name lookup comes before the connection">
+An authoritative DNS service publishes records. A resolver looks up answers for clients. With Amazon-provided DNS enabled, a VPC whose primary range is `10.0.0.0/16` can reach its resolver at the base plus two (`10.0.0.2`) or `169.254.169.253`. To resolve `api.internal`, you still need a record visible to that resolver, for example in an associated Route 53 private hosted zone. Successful lookup proves nothing about port 80.
 </Callout>
 
 <InlineCheck id="cnet-q1" />
 
-### Subnets = Docker Network --subnet
+### Which route wins?
 
-In the networking module, you learned that subnets partition an IP range — a `/24` subnet gives you 256 addresses, a `/16` gives you 65,536. Cloud subnets do the same partitioning, but with two additional properties that Docker network subnets do not have:
+CIDR notation writes the fixed bits of an address as a prefix length. A `/16` leaves 16 variable bits (65,536 addresses); a `/24` leaves eight (256). AWS normally reserves five addresses per IPv4 subnet. Each AWS subnet belongs to one zone and uses an associated route table.
 
-1. **Each subnet is tied to a specific availability zone.** A subnet in `us-east-1a` is physically separate from a subnet in `us-east-1b`.
-2. **Subnets are either public or private**, depending on whether they have a route to an internet gateway.
+Inside `10.0.0.0/16`, allocate public `10.0.1.0/24` in A and `10.0.2.0/24` in B for the load balancer. Put app servers in private `10.0.10.0/24` and `10.0.11.0/24` respectively. The numbers don't make a subnet public. **Public** means a direct route to an attached internet gateway. Direct inbound IPv4 also requires a public address mapping and permitted traffic.
 
-```
-VPC: 10.0.0.0/16
-├── Public Subnet: 10.0.1.0/24  (AZ: us-east-1a)  ← Has internet gateway route
-│   Resources here get public IPs, can receive inbound internet traffic
-│   Use for: load balancers, bastion hosts
-│
-├── Public Subnet: 10.0.2.0/24  (AZ: us-east-1b)  ← Has internet gateway route
-│   Second AZ — if 1a fails, 1b continues serving
-│
-├── Private Subnet: 10.0.10.0/24 (AZ: us-east-1a) ← No internet gateway route
-│   Resources here have private IPs only, cannot be reached from internet
-│   Use for: application servers, APIs
-│
-└── Private Subnet: 10.0.11.0/24 (AZ: us-east-1b) ← No internet gateway route
-    Use for: databases — never directly internet-accessible
-```
+Predict whether a database connection passes through the internet when the API also downloads updates. A NAT (network address translation) gateway rewrites addresses and tracks outbound flows so replies can get back.
 
-The public/private distinction is the primary security boundary for cloud networking. Your database should always be in a private subnet — it is never directly internet-accessible, only reachable from your application servers in the private subnet.
+<Walkthrough title="Two destinations from 10.0.10.8" steps={[
+  {label: 'Routes', value: '/16 local · /0 via NAT', detail: 'The private subnet table routes 10.0.0.0/16 locally. Its optional default route 0.0.0.0/0 matches every IPv4 destination and points to a public NAT gateway.'},
+  {label: 'Database', value: '10.0.11.9:5432', detail: 'Both ranges match. The most specific prefix wins: 16 fixed bits beat zero. The packet stays in the VPC and crosses a zone boundary, subject to firewall rules.'},
+  {label: 'Updates', value: 'External server :443', detail: 'Only the default route matches. The NAT gateway in a public subnet translates the source. Its subnet routes internet traffic to the internet gateway, which maps the gateway address to a public IP.'},
+  {label: 'Reply', value: 'Return to 10.0.10.8', detail: 'The gateways reverse the translation for replies. A stranger cannot initiate a new connection to the private API through that NAT mapping.'}
+]} />
 
-This mirrors the Docker network isolation pattern you practiced: containers on `backend-net` (the database) were only reachable from containers also on `backend-net` (the API), not from the frontend.
+Removing the default route can break updates without breaking database traffic. Without a NAT path, private endpoints can still provide access to selected services. For a database, avoid direct internet routes **and** restrict the allowed clients.
 
 <InlineCheck id="cnet-q3" />
 
-### Load Balancers = nginx Reverse Proxy
+### A load balancer opens a different connection
 
-In the Docker Compose lesson, you used nginx as a reverse proxy to distribute traffic across multiple app containers. Cloud load balancers do exactly this — at scale, across multiple availability zones, with health checks that automatically stop sending traffic to failing instances.
+An AWS **Application Load Balancer (ALB)** is a reverse proxy. A listener defines how it accepts connections; a target group lists possible backends. Like a configured nginx proxy, it can inspect HTTP paths (application layer, L7). A transport-layer (L4) balancer works with connections rather than HTTP paths. Google Cloud offers both application and network balancers, regional or global depending on product. Azure Application Gateway handles HTTP; Azure Load Balancer works at L4.
 
-```yaml
-# Docker Compose: nginx as reverse proxy across two app containers
-# This is your local equivalent of a cloud load balancer
-services:
-  loadbalancer:
-    image: nginx:1.25
-    ports:
-      - "8080:80"
-    depends_on:
-      - app1
-      - app2
+Here is the proxy behavior in nginx syntax, assuming `app1` and `app2` resolve on the Docker network. `expose` in Compose alone would not route traffic or filter clients.
 
-  app1:
-    image: myapp:latest
-    expose:
-      - "80"
-
-  app2:
-    image: myapp:latest
-    expose:
-      - "80"
-
-# Cloud equivalent mapping:
-# - nginx container         → Cloud Load Balancer (ALB/Cloud LB/Azure LB)
-# - "8080:80" port publish  → Public IP on the load balancer
-# - app1, app2              → EC2 instances or ECS tasks in different AZs
-# - Docker bridge network   → VPC private subnet
-# - expose: "80"            → Security group allowing port 80 from load balancer
+```nginx
+upstream api {
+    server app1:80;
+    server app2:80;
+}
+server {
+    listen 80;
+    location / { proxy_pass http://api; }
+}
 ```
 
-The cloud load balancer receives traffic on a public IP, performs health checks on your app instances (equivalent to nginx checking if an upstream is alive), and distributes requests only to healthy instances. If an instance in one AZ fails, the load balancer automatically stops routing traffic to it and sends all traffic to healthy instances in other AZs.
-
-| Provider | Load Balancer Service | Layer |
-|----------|----------------------|-------|
-| AWS | ALB (Application Load Balancer) | Layer 7 (HTTP/HTTPS) |
-| GCP | Cloud Load Balancing | Layer 7 (global) |
-| Azure | Azure Load Balancer / Application Gateway | L4/L7 |
+For a public ALB, configure public subnets in at least two zones, an HTTPS listener with a certificate, and target checks such as `GET /ready` on port 80. After repeated failures a target normally leaves rotation while others remain healthy. Detection takes time; if **all** registered targets fail, ALB can fail open and send traffic to unhealthy targets. Open-source nginx typically infers failures from real requests rather than running identical probes.
 
 <InlineCheck id="cnet-q4" />
 
-### Security Groups = iptables / ufw Rules
+### Security groups: follow the initiator
 
-In the firewall lesson, you wrote `iptables` rules to control inbound and outbound traffic. Cloud security groups are the same concept — a stateful firewall attached to each instance (or service) that controls which traffic is allowed.
+An AWS **security group** (SG) is a set of allow rules applied to network interfaces outside the guest OS. Rules across attached groups combine; a broad allow isn't canceled by attaching a narrower group. Groups are **stateful**: return packets for an allowed connection are permitted automatically. Linux `iptables` can track connections too. AWS subnet network ACLs, if customized, are stateless filters and must permit both directions.
 
-Key difference from `iptables`: security groups are **stateful**. If an inbound connection is allowed (e.g., a request from the load balancer on port 80), the response is automatically allowed back out. You do not need a separate outbound rule for the response — the connection state is tracked. This matches the `ufw` default behavior but differs from raw `iptables` where you must explicitly allow `ESTABLISHED,RELATED` return traffic.
+Which source should the database allow: the browser, the ALB, or the API? Assume direct private paths, no other allow rules and HTTP inside this example network. Each step below starts a **new TCP connection**, even though the user placed just one order.
 
-```
-Security Group: sg-api
-  Inbound Rules:
-    - Port 80, Source: sg-loadbalancer   ← Allow HTTP from load balancer only
-    - Port 22, Source: 10.0.100.0/24     ← Allow SSH from bastion host subnet only
-  Outbound Rules:
-    - All traffic, Destination: 0.0.0.0/0  ← Allow all outbound (responses auto-allowed by state)
+<Walkthrough title="Three connections for one checkout" steps={[
+  {label: 'Browser', value: 'client → ALB:443', detail: 'Allow TCP 443 inbound to sg-lb from 0.0.0.0/0 for a public IPv4 site. The ALB decrypts HTTPS using its certificate and selects a healthy target.'},
+  {label: 'Proxy', value: 'sg-lb → sg-app:80', detail: 'Allow outbound TCP 80 to sg-app on the balancer and inbound TCP 80 from sg-lb on the app. The app sees a connection from the balancer. The original client IP can travel in an HTTP header.'},
+  {label: 'Query', value: 'sg-app → sg-db:5432', detail: 'Allow outbound TCP 5432 to sg-db on the app and inbound TCP 5432 from sg-app on the database. PostgreSQL still checks the database user and permissions.'},
+  {label: 'Return', value: 'DB → app → ALB → browser', detail: 'Each server writes back on its existing connection. Connection tracking permits these replies without separate reverse security group rules.'}
+]} />
 
-Security Group: sg-database
-  Inbound Rules:
-    - Port 5432, Source: sg-api          ← Allow PostgreSQL from API only
-    # No SSH, no HTTP — database is not accessible from internet or load balancer
-  Outbound Rules:
-    - All traffic, Destination: 0.0.0.0/0
-```
-
-The security group for the database references `sg-api` as the source — not an IP range. This means "allow traffic from anything that has the `sg-api` security group attached." If you add more API instances, they automatically get database access because they attach the same security group. No IP management needed.
+A new app interface with `sg-app` matches the database source rule without editing a list of private IPs. This grants network reachability, not permission to read orders. A separate outbound call to a payment provider is **not** a reply: it needs its own outbound rule and route. In production consider HTTPS to targets as well.
 
 <InlineCheck id="cnet-q5" />
+
+If DNS returns the right address but TCP times out, inspect routes, firewall rules and flow logs (records of network traffic and accept/reject decisions). A PostgreSQL authentication error means the connection reached a database server. Changing a subnet won't fix a bad password.
+
+<InlineCheck id="cnet-q6" />
 
 ## Hands-On Exercise
 
@@ -163,8 +116,8 @@ The security group for the database references `sg-api` as the source — not an
     },
     {
       step: 2,
-      description: "Map the Docker Compose architecture to cloud components. Which Docker Compose service maps to the VPC? To the load balancer? To the app containers? To the exposed ports?",
-      command: "# Docker network → VPC | nginx container → ALB | app1/app2 → EC2/ECS tasks in different AZs | port '8080:80' → ALB public IP:443"
+      description: "Compare a Docker bridge and nginx proxy with an AWS VPC and ALB. What must be configured separately from a port declaration?",
+      command: "# VPC routes and SGs; ALB HTTPS listener, certificate, target group and health check; app servers across zones",
     },
     {
       step: 3,
@@ -180,11 +133,11 @@ The security group for the database references `sg-api` as the source — not an
 >
   <ScenarioQuestion
     question="You are placing the load balancer in a public subnet and the application servers in a private subnet. A new engineer asks why the application servers cannot also be in a public subnet — it would simplify debugging because they could be SSH-ed into directly from the internet. What is the security argument for private subnets, and how does the load balancer model preserve debuggability without exposing app servers?"
-    answer="Placing application servers in a public subnet means every server is directly reachable from the internet on any open port, which dramatically increases the attack surface. Any misconfigured security group rule or unpatched port becomes an entry point with no additional barrier. Private subnets ensure that even if a security group rule is wrong, the application server has no public IP to reach — an attacker on the internet cannot establish a direct connection at all. Debuggability is preserved through a bastion host: a small VM in a public subnet that accepts SSH only from specific IPs (your office CIDR or VPN range), and from which engineers can SSH into private subnet servers using the bastion as a jump host. This gives controlled access without opening every application server to the internet."
+    answer="A public subnet alone does not expose a server: a public address and permissive rules would also be needed. Removing the direct internet route adds an independent barrier. Use a managed session service with authorized access and private endpoints, or a restricted jump host for SSH. The ALB is not the administrative channel."
   />
   <ScenarioQuestion
     question="Your security group for the database uses sg-app as the inbound source rather than listing IP addresses. Three months later, the team scales from two to five application servers. How does the security group model handle the new instances, and what would the equivalent iptables approach require instead?"
-    answer="Because the database security group allows traffic from any resource that carries the sg-app security group — not from specific IP addresses — the three new application servers automatically get database access the moment they are launched with sg-app attached. No security group rule changes are needed. The equivalent iptables approach would require adding a specific ACCEPT rule for each new server's private IP address, which means a manual configuration change per server and an updated firewall configuration in version control. At five servers this is manageable; at fifty it becomes a maintenance problem. The security group model scales automatically because it tracks identity (which security group is attached) rather than location (which IP address the server was assigned), and cloud instances frequently change IPs when stopped and restarted."
+    answer="For direct private connections, the three new interfaces match the existing source rule. They still need outbound access and database credentials. A static per-IP firewall list would need updating; Linux can also automate this with address sets. Limit who may attach sg-app because membership affects reachability."
   />
   <VerificationChecklist
     title="Verify Your Understanding"
@@ -192,28 +145,27 @@ The security group for the database references `sg-api` as the source — not an
       {
         id: "cld-03-vpc",
         label: "Can explain a VPC as an isolated network analogous to a Docker bridge network",
-        hint: "A VPC is a software-defined isolated network. Resources inside can talk to each other. Traffic from outside must be explicitly allowed. Same isolation model as docker network create."
+        hint: "A VPC isolates address spaces across machines. Routing, permission and name resolution are separate questions."
       },
       {
         id: "cld-03-subnets",
         label: "Can explain the difference between public and private subnets and why databases go in private subnets",
-        hint: "Public subnet has a route to an internet gateway — resources can receive inbound internet traffic. Private subnet has no such route — only reachable from within the VPC. Databases in private subnets are never directly internet-accessible."
+        hint: "A public AWS subnet routes directly to an internet gateway. Keep the database private and separately restrict which interfaces can reach it."
       },
       {
         id: "cld-03-lb",
         label: "Can map the nginx reverse proxy in Docker Compose to a cloud load balancer",
-        hint: "nginx in Compose: receives traffic on a port, forwards to app containers, health checks upstreams. Cloud LB: receives traffic on a public IP, routes to EC2/ECS instances across AZs, health checks targets. Same function, different scale."
+        hint: "Both proxy requests. Compare passive nginx failure detection with configured ALB probes."
       },
       {
         id: "cld-03-security-groups",
-        label: "Can explain why cloud security groups are stateful (unlike raw iptables) and what that means for rule design",
-        hint: "Stateful = if inbound connection is allowed, return traffic is automatically allowed. You only write inbound rules for services — no separate ESTABLISHED outbound rule needed. This matches ufw default behavior."
+        label: "Can distinguish a reply from a new outbound connection",
+        hint: "Security groups track replies. Opening a separate database connection requires outbound permission."
       }
     ]}
   />
 </ExerciseCard>
 
-<InlineCheck id="cnet-q6" />
 
 ## Quick Reference
 
@@ -222,17 +174,17 @@ The security group for the database references `sg-api` as the source — not an
     {
       title: "Cloud Networking Concepts",
       items: [
-        { command: "VPC", description: "Isolated network. CIDR block defines IP range. AWS VPC, GCP VPC Network, Azure Virtual Network. Equivalent: docker network create." },
-        { command: "Public Subnet", description: "Subnet with internet gateway route. Resources can receive inbound internet traffic. Use for: load balancers, bastion hosts." },
-        { command: "Private Subnet", description: "Subnet without internet gateway. Resources only reachable within VPC. Use for: app servers, databases." },
-        { command: "Availability Zone", description: "Physical location of subnet. One subnet = one AZ. Deploy across 2+ AZs for high availability." }
+        { command: "VPC", description: "Logical network. Regional on AWS, global on Google Cloud. Azure VNets are regional." },
+        { command: "AWS public subnet", description: "Direct internet gateway route. Direct inbound IPv4 also needs a public address and allowed traffic." },
+        { command: "AWS private subnet", description: "No direct internet gateway route. Outbound IPv4 can use NAT." },
+        { command: "Zone", description: "AWS subnet: one AZ. Google Cloud and Azure subnets: regional." }
       ]
     },
     {
       title: "Load Balancers",
       items: [
         { command: "ALB (AWS)", description: "Application Load Balancer — Layer 7 HTTP/HTTPS routing. Terminates SSL, routes by path/header." },
-        { command: "Cloud Load Balancing (GCP)", description: "Global layer 7 load balancer. Single IP serves all regions — traffic routed to nearest healthy instance." },
+        { command: "Cloud Load Balancing (GCP)", description: "Choose application or network balancing and check regional versus global scope." },
         { command: "Application Gateway (Azure)", description: "Layer 7 HTTP load balancer with WAF option. Azure Load Balancer is Layer 4." }
       ]
     },
@@ -250,7 +202,7 @@ The security group for the database references `sg-api` as the source — not an
         { command: "docker network create", description: "Cloud equivalent: creating a VPC with a CIDR block" },
         { command: "nginx reverse proxy", description: "Cloud equivalent: Application Load Balancer (ALB, Cloud LB, Application Gateway)" },
         { command: "Docker bridge network isolation", description: "Cloud equivalent: private subnets with security group rules" },
-        { command: "expose: '80'", description: "Cloud equivalent: security group inbound rule allowing port 80 from the load balancer SG" }
+        { command: "expose: '80'", description: "Port metadata, not access control. Configure listeners and security groups separately." }
       ]
     }
   ]}
@@ -267,11 +219,11 @@ export const quiz = [
       "A Dockerfile defining the image build steps",
     ],
     correctIndex: 1,
-    explanation: "A VPC is an isolated private network where resources can communicate internally and external traffic must be explicitly allowed. This maps directly to a Docker bridge network: when you run docker network create appnet, Docker creates an isolated network where containers on it can reach each other by name, and containers outside cannot reach in. Cloud VPCs apply the same isolation model at infrastructure scale.",
+    explanation: "Both give workloads a distinct network. A Docker bridge is local to a host; an AWS VPC routes between subnets across hosts and zones subject to firewall rules.",
   },
   {
     id: "cnet-q2",
-    question: "You are designing a production web application. Where should the PostgreSQL database be placed?",
+    question: "Only your application servers should connect to PostgreSQL over your AWS VPC. Which design avoids a direct internet route to the database and limits clients?",
     options: [
       "In a public subnet so developers can connect directly for debugging",
       "In a private subnet, reachable only from the application servers within the VPC",
@@ -279,11 +231,11 @@ export const quiz = [
       "Outside the VPC entirely, using a managed database service",
     ],
     correctIndex: 1,
-    explanation: "Databases must go in private subnets. A private subnet has no route to an internet gateway, meaning resources in it have no public IP and cannot receive inbound connections from the internet regardless of security group configuration. Placing the database in a private subnet ensures it is only reachable from application servers within the VPC, eliminating the entire category of internet-facing database attacks.",
+    explanation: "Use a private subnet to remove the direct internet path, then allow only the app group on TCP 5432. A private subnet alone does not restrict all other internal clients.",
   },
   {
     id: "cnet-q3",
-    question: "Given a VPC with CIDR 10.0.0.0/16, which subnet has a route to the internet gateway and can receive inbound internet traffic?",
+    question: "Which AWS subnet is public, even if no VM in it currently has a public IPv4 address?",
     options: [
       "10.0.10.0/24 in us-east-1a with no internet gateway route",
       "10.0.11.0/24 in us-east-1b with no internet gateway route",
@@ -291,7 +243,7 @@ export const quiz = [
       "All subnets in the VPC share the same internet gateway route",
     ],
     correctIndex: 2,
-    explanation: "A public subnet is defined by having a route to an internet gateway in its route table. Resources in a public subnet can receive public IPs and are reachable from the internet. Subnets 10.0.10.0/24 and 10.0.11.0/24 without internet gateway routes are private subnets. The distinction is the route table entry, not the CIDR range itself.",
+    explanation: "A direct internet gateway route defines the public subnet. Address mapping, firewall rules and a listener still determine reachability.",
   },
   {
     id: "cnet-q4",
@@ -303,7 +255,7 @@ export const quiz = [
       "docker network connect attaches the healthy instance to an additional network",
     ],
     correctIndex: 1,
-    explanation: "The nginx upstream module in Docker Compose checks whether each backend is alive and stops routing requests to unhealthy ones. A cloud load balancer does the same thing at infrastructure scale across availability zones. The key difference is that cloud load balancers operate across multiple physical machines in different AZs, not just multiple containers on one host.",
+    explanation: "A configured reverse proxy can avoid failed upstreams. Compose itself does not probe and reroute. An ALB actively checks registered targets; default open-source nginx typically detects failures while forwarding requests.",
   },
   {
     id: "cnet-q5",
@@ -315,23 +267,23 @@ export const quiz = [
       "No, all outbound traffic is always allowed regardless of rules",
     ],
     correctIndex: 2,
-    explanation: "Cloud security groups are stateful. When an inbound connection is allowed, the return traffic for that connection is automatically permitted without a separate outbound rule. This matches the ufw default behavior but differs from raw iptables where you must explicitly allow ESTABLISHED,RELATED return traffic. Statefulness simplifies rule design: you only write inbound rules for services you want to expose.",
+    explanation: "AWS security groups track connections. A response on this connection is allowed automatically, but a new connection to another service still needs outbound permission.",
   },
   {
     id: "cnet-q6",
     question: "The database security group allows inbound port 5432 from sg-app instead of from a specific IP range. Three new app servers are launched with sg-app attached. What happens to their database access?",
     options: [
       "You must manually add the new servers' IP addresses to the database security group",
-      "The new servers automatically have database access because they carry sg-app",
+      "Direct traffic from the new app interfaces matches the database inbound rule; credentials are still required",
       "The new servers are blocked until you update the security group rule",
       "You must create a new security group for the additional servers",
     ],
     correctIndex: 1,
-    explanation: "Security group chaining references identity (which security group is attached) rather than location (which IP address). Any resource with sg-app attached is automatically covered by the database rule. When new app servers launch with sg-app, they immediately have port 5432 access with no rule changes required. This is more maintainable than IP-based rules, which break whenever instances are stopped and restarted with new IPs.",
+    explanation: "The rule matches the private addresses of interfaces carrying sg-app on this direct path. It does not grant SQL privileges or bypass outbound rules.",
   },
   {
     id: "cnet-q7",
-    question: "Which subnet placement is correct for a load balancer that receives HTTPS traffic from the internet?",
+    question: "Which subnet type should you select across two AWS zones for an internet-facing Application Load Balancer?",
     options: [
       "Private subnet, to prevent direct exposure of the load balancer",
       "Public subnet, because it must receive inbound internet traffic and needs a public IP",
@@ -348,7 +300,7 @@ export const quiz = [
       "At 10.0.0.1, the network gateway address",
       "At 10.0.0.2, the base of the VPC CIDR plus two",
       "At 127.0.0.53, the loopback DNS resolver address",
-      "At 169.254.169.253, the link-local metadata address",
+      "At 10.0.0.53, because DNS uses port 53",
     ],
     correctIndex: 1,
     explanation: "AWS places the VPC DNS resolver at the base of the VPC CIDR block plus 2. For a 10.0.0.0/16 VPC, the resolver is at 10.0.0.2. This is the cloud equivalent of Docker's embedded DNS resolver at 127.0.0.11 inside containers. When an EC2 instance resolves internal hostnames, it queries this VPC resolver automatically.",
@@ -363,6 +315,6 @@ export const quiz = [
       "All three providers support both regional and global VPC configurations",
     ],
     correctIndex: 2,
-    explanation: "GCP's VPC Network is global by default: a single VPC spans all regions, and subnets within it are regional. AWS VPCs are regional (one VPC per region, and cross-region communication requires VPC peering or Transit Gateway). Azure Virtual Networks are also regional. This is a meaningful architectural difference when designing multi-region deployments.",
+    explanation: "Google Cloud VPCs are global and contain regional subnets. AWS VPCs and Azure VNets are regional. Multiple networks may exist in one region.",
   },
 ]

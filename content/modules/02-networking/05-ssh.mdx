@@ -13,25 +13,27 @@ tags: ["ssh", "ssh-keygen", "authorized-keys", "tunneling", "ssh-config", "agent
 
 ## Overview
 
-You need to access a database server that's behind a firewall and only reachable from a bastion host. SSH tunneling lets you create a secure path through the bastion without exposing the database to the internet. SSH (Secure Shell) is the protocol that replaced telnet, rsh, and rlogin — every one of those sent credentials in plaintext. SSH encrypts the entire session, authenticates the server so you can't be redirected to an impostor, and provides multiple mechanisms to authenticate the client.
-
-This lesson covers the full SSH model: how the protocol works, why key-based authentication is more secure than passwords, how to configure `~/.ssh/config` for convenience, the three flavors of SSH tunneling, and when agent forwarding is useful (and dangerous).
+SSH (Secure Shell) lets you run commands over an authenticated, encrypted connection, usually TCP port 22. There are two identities to verify. If you recognize the server but it doesn’t recognize your account, which machine needs a new public key?
 
 ## How It Works
 
 ### How SSH Works
 
-SSH operates on port 22 by default. When you run `ssh user@server`, here is what happens in order:
+A **key pair** consists of a secret private key that can sign data and a public key that others use to verify that signature. A **fingerprint** is a short digest used to compare public keys. There are two different key pairs in a typical SSH login. Track who checks each proof.
 
-1. **TCP connection**: Your client opens a TCP connection to port 22 on the server.
-2. **Protocol negotiation**: Client and server agree on the SSH protocol version (2 is current) and algorithm preferences.
-3. **Server authentication**: The server presents its **host key** (a long-lived key pair unique to this server). If you've connected before, your `~/.ssh/known_hosts` file has the expected public key fingerprint — if it matches, you proceed. If it doesn't match, SSH warns you about a potential MITM attack.
-4. **Key exchange**: Client and server use Diffie-Hellman (or ECDH) to derive a shared session key without either side transmitting the key over the wire. All subsequent communication is encrypted with this key.
-5. **Client authentication**: With the encrypted channel established, the client proves its identity. This is either password authentication (the password is sent over the already-encrypted channel) or public key authentication (preferred).
+<Walkthrough title="Logging in as student" steps={[
+  {label: 'Negotiate', value: 'ssh student@sshd-server', detail: 'After name lookup and TCP connection, the client and server agree on protocol and algorithms, then exchange temporary key material.'},
+  {label: 'Verify server', value: 'Client: known_hosts', detail: 'The server signs the exchange with its host key. The client checks the signature and compares the public key with a trusted one. On first contact compare its fingerprint through a separate trusted channel.'},
+  {label: 'Protect channel', value: 'Session traffic keys', detail: 'Both ends derive keys from their agreed secret. Subsequent login messages travel inside this encrypted, integrity-protected channel.'},
+  {label: 'Verify user', value: 'Server: authorized_keys', detail: 'The client signs a session-specific authentication request for student. The server checks that the key is allowed for this account and verifies the signature.'},
+  {label: 'Run command', value: 'whoami → student', detail: 'After authentication the server may open a shell or execute the requested command with the permissions of that account.'}
+]} />
+
+A changed host key warning comes before user login. `Permission denied (publickey)` after successful server verification means investigate the account, offered key and server authorization. Deleting a trusted server key cannot authorize your user.
 
 ### Key-Based Authentication
 
-Password authentication has two problems: passwords can be guessed, and servers get hammered by brute-force attempts. Key-based authentication uses asymmetric cryptography: you hold a private key; the server has your public key. Only the holder of the private key can authenticate, and the private key never leaves your machine.
+With password login a verified SSH server receives your password over the encrypted channel. Public-key login lets you prove possession without sending a reusable secret. Protect real keys with a passphrase and never overwrite an existing key. The examples below describe the files; use the disposable exercise for practice.
 
 **Generating a key pair:**
 ```bash
@@ -43,46 +45,15 @@ ssh-keygen -t ed25519 -C "your@email.com"
 # ~/.ssh/id_ed25519.pub  — public key (safe to share; goes on servers)
 ```
 
-**Copying the public key to a server:**
-```bash
-# ssh-copy-id appends your public key to ~/.ssh/authorized_keys on the remote
-ssh-copy-id user@server
+**Installing a public key:** After verifying the host, `ssh-copy-id -i ~/.ssh/id_ed25519.pub user@server` uses an already permitted login method to append your public key to the remote account’s `~/.ssh/authorized_keys`. The server must trust the ownership and permissions: a typical account owns `.ssh` (mode `700`) and `authorized_keys` (`600`), neither writable by other users.
 
-# Or manually — paste the public key content into ~/.ssh/authorized_keys on the server
-cat ~/.ssh/id_ed25519.pub
-# Copy the output, then on the server:
-echo "ssh-ed25519 AAAAC3Nza..." >> ~/.ssh/authorized_keys
-```
-
-**How the authentication exchange works:**
-
-```
-Client                                     Server
-  │                                           │
-  │──── "I have key: ed25519-sha2 AAAA..." ► │
-  │     (sends public key fingerprint)        │
-  │                                           │
-  │     (server checks ~/.ssh/authorized_keys)│
-  │     (finds matching public key)           │
-  │                                           │
-  │  ◄── Challenge (random bytes encrypted ── │
-  │       with your public key)               │
-  │                                           │
-  │──── Response (challenge decrypted with ► │
-  │      your private key, re-signed)         │
-  │                                           │
-  │  ◄── Authentication successful ─────────  │
-  │                                           │
-  │  ════ Encrypted shell session ═══════════ │
-```
-
-Only the holder of the private key can decrypt the server's challenge and produce the correct response. This proves identity without the private key ever leaving the client.
+The client may first ask if a key is acceptable before signing. A signature covers the session identifier and authentication request, so recording it does not produce a reusable password. Nothing is decrypted with the user key. Removing that public key from the authorized list stops future logins via that entry, not existing sessions.
 
 <InlineCheck id="ssh-q6" />
 
 ### SSH Config File
 
-Repeatedly typing `ssh -i ~/.ssh/my_key -p 2222 deploy@long.hostname.example.com` is error-prone. `~/.ssh/config` lets you define named hosts with their settings:
+A **bastion** is an approved entry server with access to a private network. In this example configuration, `Host` gives a local nickname and `HostName` is the actual destination. Use these patterns only for systems you administer.
 
 ```
 # ~/.ssh/config
@@ -109,66 +80,57 @@ Host dev
     IdentityFile ~/.ssh/dev_key
 ```
 
-With this config, `ssh app-server` automatically connects through the bastion with the correct key — no flags needed. The `ProxyJump` directive tells SSH to first connect to `bastion`, then from there SSH to the internal address.
+With `ssh app-server`, `ProxyJump` (also `-J`) asks the bastion for a TCP path to `10.0.1.50:22`. Your **local client** still establishes and verifies the inner SSH session with the app server. You may have two different host keys and two different account credentials. No user private key needs to live on the bastion.
 
 <InlineCheck id="ssh-q3" />
 
 ### SSH Tunneling
 
-SSH tunneling creates an encrypted TCP forwarding path between your machine and a remote network. There are three kinds:
+A **forward** carries a TCP connection through an authorized SSH session. First identify which machine listens. Then identify which machine opens the final connection. The SSH encryption only covers the interval between SSH peers. Use the examples below as diagrams in command form, not commands to run against external systems.
 
 **Local port forwarding (`-L`)**: A port on your local machine is forwarded to a port on (or reachable from) the remote server. Use case: access a remote database that's not publicly exposed.
 
 ```bash
 # Forward localhost:5432 to the database server behind the firewall
-ssh -L 5432:db.internal:5432 user@bastion
+ssh -N -L 127.0.0.1:5432:db.internal:5432 user@bastion
 
 # Now in another terminal — connect as if the DB is local
-psql -h localhost -p 5432 -U dbuser mydb
+psql -h 127.0.0.1 -p 5432 -U dbuser mydb
 ```
 
-```
-You           Bastion          DB Server
-localhost:5432 ──SSH tunnel──► :22   ──TCP──► db.internal:5432
-```
+Which machine needs to resolve `db.internal`? Follow the connection from the program making the database request.
+
+<Walkthrough title="Local forwarding, one connection at a time" steps={[
+  {label: 'Listen locally', value: '127.0.0.1:5432', detail: 'SSH binds a free local port. The -N option skips the remote shell. Keep the SSH process running.'},
+  {label: 'Accept locally', value: 'psql → local SSH client', detail: 'The database client opens a normal TCP connection to loopback. The SSH client carries the bytes inside an encrypted channel.'},
+  {label: 'Connect remotely', value: 'bastion → db.internal:5432', detail: 'The bastion resolves the database name and opens the final connection. Database permissions and database TLS requirements still apply.'}
+]} />
+
+If local 5432 is already taken, change only the local port to 15432 and tell `psql` to use 15432. The database port stays 5432.
+
+<InlineCheck id="ssh-q2" />
 
 **Remote port forwarding (`-R`)**: A port on the remote server is forwarded back to a port on your local machine. Use case: expose a local dev server to a remote tester.
 
 ```bash
-# Anyone connecting to port 8080 on the remote server gets forwarded to your local :3000
-ssh -R 8080:localhost:3000 user@server
+# Request a loopback listener on the SSH server
+ssh -N -R 127.0.0.1:8080:localhost:3000 user@server
 
 # Now someone at the remote server can test your local app:
 # curl http://localhost:8080/ (run on the remote server) → your localhost:3000
 ```
 
-```
-You           Remote Server
-localhost:3000 ◄──SSH tunnel── :22
-                                ▲
-                         :8080 ─┘
-```
+Now it’s the server listening on 8080. The client machine connects to its own port 3000. With normal SSH server defaults the listener is not public, but other users on the server could reach it. Check forwarding policy before sharing any service.
 
 <Callout type="deep-dive" title="Dynamic Port Forwarding: SSH as a SOCKS Proxy">
-`ssh -D 1080 user@server` creates a SOCKS proxy on localhost port 1080. Your applications can send TCP traffic of any kind through this proxy, and it exits at the remote server. This is useful for routing browser traffic through a remote machine (essentially a VPN-lite). Configure your browser's proxy settings to use SOCKS5 at `127.0.0.1:1080` and your browsing traffic exits from the SSH server's IP address.
+With `-D`, applications that understand SOCKS ask the SSH client for different destinations rather than one fixed host and port. Only traffic sent to that proxy uses it. Do not assume other apps or DNS lookups also use the tunnel.
 </Callout>
 
-<InlineCheck id="ssh-q2" />
+A forward gives a path to a service, not permission to log into it.
 
 ### Agent Forwarding
 
-When you're on a bastion host and need to SSH further to an internal server, you have two options: copy your private key to the bastion (bad — exposes your key on a shared machine), or use agent forwarding.
-
-SSH agent forwarding (`-A`) makes your local SSH agent available on the remote machine. When the bastion needs to authenticate to an internal server, it asks your local machine's SSH agent to handle the authentication — your private key never leaves your laptop.
-
-```bash
-# Connect to bastion with agent forwarding enabled
-ssh -A user@bastion
-
-# Now from the bastion, SSH to an internal server
-# The bastion's SSH client asks your local agent for the key
-ssh user@internal-server    # Works! Your local key authenticates.
-```
+An **SSH agent** is a local process that holds keys and signs authentication requests. A forwarded agent (`-A`) exposes that signing service through a socket on the remote machine. A second SSH client there can request signatures without receiving the private key. Prefer `ProxyJump` when you only need a route through a bastion.
 
 <Callout type="warning" title="Agent Forwarding Security Risk">
 Never use agent forwarding (`-A`) to servers you don't fully trust. When agent forwarding is enabled, the remote machine's root user can use your forwarded agent to authenticate as you to any server that has your public key. An attacker who compromises root on the bastion can SSH anywhere your key has access, without ever seeing your private key. Use `ProxyJump` instead of agent forwarding — it proxies the connection through the bastion without exposing your agent to it.
@@ -186,7 +148,7 @@ ED25519 key fingerprint is SHA256:AAAA...
 Are you sure you want to continue connecting (yes/no/[fingerprint])?
 ```
 
-After you accept, the fingerprint is stored in `~/.ssh/known_hosts`. On all future connections, SSH checks the server presents the same key. If it doesn't:
+After you accept, the host public key is stored in `~/.ssh/known_hosts`. On all future connections, SSH checks the server presents the same key. If it doesn't:
 
 ```
 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
@@ -194,15 +156,22 @@ After you accept, the fingerprint is stored in `~/.ssh/known_hosts`. On all futu
 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
 ```
 
-This is a security warning — it means either:
-1. The server was rebuilt and has new host keys (legitimate)
-2. Someone is performing a man-in-the-middle attack (malicious)
-
-For containers that get recreated frequently, this is a nuisance. You can remove the old entry: `ssh-keygen -R server.example.com`. In production, treat this warning seriously and verify through a separate channel before proceeding.
+Stop before offering credentials. This could be a rebuild, a changed DNS destination or an impostor. Obtain the expected **new** fingerprint independently, for example through the provider console. Only after confirming the change remove the stale entry with `ssh-keygen -R server.example.com`. Compare again when reconnecting. Never discard unrelated trusted keys.
 
 <InlineCheck id="ssh-q1" />
 
 ## Hands-On Exercise
+
+Use a fresh local Compose project from the repository root. The client is a disposable container, **not** your laptop. Never mount a real `.ssh` directory or publish the lab server. Its password and image-generated host keys are for this isolated exercise only.
+
+After step 1, obtain the expected fingerprint directly from the server via the trusted Docker control channel on the host:
+
+```bash
+docker compose -f docker/networking/05-ssh/compose.yml exec sshd-server \
+  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Keep the `SHA256:` value. At the first SSH prompt compare the **ED25519** fingerprint before typing `yes`. Stop on a mismatch. If the server is still starting, wait for it to be ready rather than changing trust settings.
 
 <ExerciseCard
   title="Set Up Key-Based SSH Authentication"
@@ -222,8 +191,8 @@ For containers that get recreated frequently, this is a nuisance. You can remove
     },
     {
       step: 3,
-      description: "Generate an Ed25519 SSH key pair. Accept the default location (~/.ssh/id_ed25519). Set an empty passphrase for the lab.",
-      command: "ssh-keygen -t ed25519 -C 'lab@learn-systems' -f ~/.ssh/id_ed25519 -N ''"
+      description: "Only in the fresh client: generate a throwaway key without a passphrase. The path is explicit; decline any overwrite prompt.",
+      command: "mkdir -p ~/.ssh && chmod 700 ~/.ssh && ssh-keygen -t ed25519 -C 'lab@learn-systems' -f ~/.ssh/id_ed25519 -N ''"
     },
     {
       step: 4,
@@ -232,18 +201,18 @@ For containers that get recreated frequently, this is a nuisance. You can remove
     },
     {
       step: 5,
-      description: "Copy the public key to the server's authorized_keys. The lab server runs sshd on port 22 with hostname 'sshd-server'. Initial password is 'labpass'.",
+      description: "Compare the host fingerprint with the Docker console value above. Only if it matches, accept and enter the one-time setup password changeme when prompted. This installs only the public key.",
       command: "ssh-copy-id -i ~/.ssh/id_ed25519.pub student@sshd-server"
     },
     {
       step: 6,
-      description: "Test key-based login. You should connect without being asked for a password.",
-      command: "ssh student@sshd-server 'whoami && hostname'"
+      description: "BatchMode prevents password fallback. Look for student, then the remote hostname.",
+      command: "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes student@sshd-server 'whoami && hostname'"
     },
     {
       step: 7,
-      description: "Create an SSH config entry for the server so you can connect with just 'ssh lab-server'.",
-      command: "mkdir -p ~/.ssh && cat > ~/.ssh/config << 'EOF'\nHost lab-server\n    HostName sshd-server\n    User student\n    IdentityFile ~/.ssh/id_ed25519\nEOF"
+      description: "Write a config only inside the fresh client. HostName uses the same server name you already verified.",
+      command: "cat > ~/.ssh/config <<'EOF'\nHost lab-server\n    HostName sshd-server\n    User student\n    IdentityFile ~/.ssh/id_ed25519\n    StrictHostKeyChecking yes\nEOF\nchmod 600 ~/.ssh/config"
     },
     {
       step: 8,
@@ -252,14 +221,14 @@ For containers that get recreated frequently, this is a nuisance. You can remove
     },
     {
       step: 9,
-      description: "Run the verification script to confirm all checks pass.",
+      description: "Run the lab verifier only after the strict login above. Its automated check relaxes host-key checking and cannot establish trust.",
       command: "bash /verify/05-ssh.sh"
     }
   ]}
 >
   <ScenarioQuestion
     question="You onboarded to a new project, generated an Ed25519 key pair, and ran ssh-copy-id to copy your public key to the lab server. Now ssh student@sshd-server 'whoami' connects without a password prompt. What exactly did ssh-copy-id do on the server, and why is key-based auth more secure than password auth for a team's shared bastion host?"
-    answer="ssh-copy-id appended your public key as a single line to ~/.ssh/authorized_keys on the server. That file is a list of public keys trusted to log in without a password — each line is one authorized public key. When you connect, the server sends a challenge encrypted with your public key, and only the holder of the corresponding private key can decrypt it and respond correctly. This is more secure than passwords for a shared bastion because passwords can be guessed, phished, or captured in logs, and every team member using the same password is a single point of failure. With key-based auth, each person has a unique key pair, access is granted by appending to authorized_keys and revoked by removing a line, and the private key never leaves the engineer's laptop — a compromised bastion cannot extract it."
+    answer="The public key now appears in authorized_keys for student. The client signs a fresh, session-bound request and the server verifies that signature with the allowed key. Each teammate can have a different key and revoke it independently without sharing a password."
   />
   <ScenarioQuestion
     question="Your SSH config has a ProxyJump directive pointing through the bastion to reach an internal app server at 10.0.1.50. A colleague suggests you use ssh -A (agent forwarding) instead because it's simpler. What is the security difference between ProxyJump and agent forwarding, and why does the security warning matter for a production bastion host?"
@@ -309,7 +278,7 @@ For containers that get recreated frequently, this is a nuisance. You can remove
       items: [
         { command: "ssh-keygen -t ed25519 -C '<comment>'", description: "Generate an Ed25519 key pair (current best practice)", example: "ssh-keygen -t ed25519 -C 'deploy@prod'" },
         { command: "ssh-keygen -t rsa -b 4096", description: "Generate RSA key (older, for legacy systems requiring RSA)", example: "ssh-keygen -t rsa -b 4096 -C 'ci@example.com'" },
-        { command: "ssh-keygen -R <hostname>", description: "Remove a host from known_hosts (after server rebuild)", example: "ssh-keygen -R myserver.example.com" },
+        { command: "ssh-keygen -R <hostname>", description: "Remove a host from known_hosts (only after independently verifying the new key)", example: "ssh-keygen -R myserver.example.com" },
         { command: "ssh-copy-id -i <pubkey> user@host", description: "Append public key to remote authorized_keys", example: "ssh-copy-id -i ~/.ssh/id_ed25519.pub user@server" },
         { command: "cat ~/.ssh/id_ed25519.pub", description: "Print public key to copy to a server manually" },
       ]
@@ -341,7 +310,7 @@ For containers that get recreated frequently, this is a nuisance. You can remove
         { command: "ssh -v / -vv / -vvv", description: "Verbose output — diagnose connection issues (-vvv is most detailed)", example: "ssh -vv user@server" },
         { command: "ssh -i <identity-file>", description: "Specify which private key to use", example: "ssh -i ~/.ssh/prod_key user@server" },
         { command: "ssh -p <port>", description: "Connect to non-standard port", example: "ssh -p 2222 user@server" },
-        { command: "ssh -o StrictHostKeyChecking=no", description: "Skip host key verification (lab use only — insecure)", example: "ssh -o StrictHostKeyChecking=no user@new-server" },
+        { command: "ssh -o StrictHostKeyChecking=yes", description: "Require an already trusted server key", example: "ssh -o StrictHostKeyChecking=yes student@sshd-server" },
       ]
     }
   ]}
@@ -350,10 +319,10 @@ For containers that get recreated frequently, this is a nuisance. You can remove
 export const quiz = [
   {
     id: 'ssh-q1',
-    question: 'You try to SSH to a server you rebuilt and see the warning "REMOTE HOST IDENTIFICATION HAS CHANGED". The server is known to have been rebuilt this week. Which command removes the stale known_hosts entry so you can reconnect?',
+    question: 'After a rebuild you independently confirm the new host fingerprint for server.example.com. Which command removes only its stale known_hosts entry?',
     options: ['ssh -R server.example.com', 'ssh-keygen -R server.example.com', 'rm ~/.ssh/known_hosts', 'ssh -o StrictHostKeyChecking=accept-new user@server'],
     correctIndex: 1,
-    explanation: 'ssh-keygen -R removes a specific hostname entry from ~/.ssh/known_hosts. The warning appears because the rebuilt server has new host keys that do not match the cached fingerprint. Removing just that one entry with -R is safer than deleting the entire known_hosts file, which would remove all previously verified server fingerprints.',
+    explanation: 'ssh-keygen -R removes entries for the specified host. Verify the replacement key before accepting it; a rebuild alone is not proof.',
   },
   {
     id: 'ssh-q2',
@@ -365,13 +334,13 @@ export const quiz = [
   {
     id: 'ssh-q3',
     question: 'Your ~/.ssh/config has a ProxyJump bastion directive for host app-server. What happens when you run ssh app-server?',
-    options: ['SSH connects directly to app-server, ignoring the ProxyJump since app-server is in the config', 'SSH first connects to bastion, then from bastion opens a new connection to app-server — your key authenticates both hops locally', 'SSH connects to bastion and copies your private key there to use for the second hop', 'SSH asks you which server to jump through interactively'],
+    options: ['SSH connects directly to app-server, ignoring the ProxyJump since app-server is in the config', 'Your local client establishes SSH to app-server through a TCP path provided by bastion', 'SSH connects to bastion and copies your private key there to use for the second hop', 'SSH asks you which server to jump through interactively'],
     correctIndex: 1,
-    explanation: 'ProxyJump causes your SSH client to first open a TCP connection through bastion, then establish the second SSH session to app-server through that forwarded connection. Critically, authentication for both hops is handled by your local SSH client — your private key never touches the bastion host, unlike agent forwarding.',
+    explanation: 'The local client handles both logins. ProxyJump needs no forwarded signing agent or private key on the bastion.',
   },
   {
     id: 'ssh-q4',
-    question: 'What files must exist and have correct permissions for key-based SSH authentication to work on the server side?',
+    question: 'Which server-side setup is appropriate for a standard OpenSSH account using the default authorized_keys file?',
     options: ['~/.ssh/id_ed25519 with permissions 644', '~/.ssh/authorized_keys containing the public key with permissions 600 or 644, and ~/.ssh/ with permissions 700', '~/.ssh/id_ed25519.pub copied to the server root directory', '/etc/ssh/sshd_config with PubkeyAuthentication set to no'],
     correctIndex: 1,
     explanation: 'The server needs ~/.ssh/authorized_keys to contain the public key, with permissions restrictive enough that sshd trusts them (600 recommended, 700 for the directory). If the permissions are too open, sshd refuses to use authorized_keys as a security measure. The public key in authorized_keys is what the server uses to issue the challenge during authentication.',
@@ -392,10 +361,10 @@ export const quiz = [
   },
   {
     id: 'ssh-q7',
-    question: 'A team member wants to expose their local development server (running on port 3000) so a remote colleague can test it via the team bastion at server.example.com. Which tunnel type and command achieves this?',
+    question: 'An authorized colleague logged into server.example.com needs to test your local development app on port 3000 from the server loopback. With default loopback binding and forwarding permitted, which command fits?',
     options: ['Local forwarding: ssh -L 3000:localhost:3000 user@server.example.com', 'Remote forwarding: ssh -R 8080:localhost:3000 user@server.example.com', 'Dynamic forwarding: ssh -D 3000 user@server.example.com', 'ProxyJump: ssh -J server.example.com localhost:3000'],
     correctIndex: 1,
-    explanation: 'Remote port forwarding (-R) binds a port on the remote server and forwards connections back to the developer local machine. With -R 8080:localhost:3000, anyone connecting to port 8080 on server.example.com is forwarded through the tunnel to localhost:3000 on the developer machine. This is the reverse of local forwarding, which brings remote services to you.',
+    explanation: 'Remote forwarding puts the listener on the SSH server. With default binding a tester on that machine connects to localhost:8080 and the SSH client connects to its own localhost:3000.',
   },
   {
     id: 'ssh-q8',

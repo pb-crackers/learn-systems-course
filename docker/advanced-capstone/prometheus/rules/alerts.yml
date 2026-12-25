@@ -20,7 +20,7 @@ groups:
           description: "Memory at {{ $value | humanize }}B — possible memory leak"
 
       - alert: HeapGrowthAnomaly
-        expr: rate(nodejs_heap_used_bytes{job="app"}[5m]) > 50000
+        expr: deriv(nodejs_heap_size_used_bytes{job="app"}[5m]) > 50000
         for: 3m
         labels:
           severity: warning

@@ -20,8 +20,8 @@ function getLessonsForModule(moduleSlug: string): Lesson[] {
   const files = fs
     .readdirSync(moduleDir)
     .filter((f) => f.endsWith('.mdx') && !f.startsWith('00-'))
-    .sort()
 
+  // URLs also key progress and notes. Reorder lessons without renaming them.
   return files.map((file) => {
     const raw = fs.readFileSync(path.join(moduleDir, file), 'utf-8')
     const { data } = matter(raw)
@@ -32,7 +32,7 @@ function getLessonsForModule(moduleSlug: string): Lesson[] {
       moduleSlug,
       frontmatter: data as LessonFrontmatter,
     }
-  })
+  }).sort((a, b) => a.frontmatter.order - b.frontmatter.order)
 }
 
 export function getAllModules(): Module[] {

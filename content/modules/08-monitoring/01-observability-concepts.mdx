@@ -25,27 +25,34 @@ This is the gap between system monitoring and observability.
 
 In the System Administration module, you used `top`, `htop`, `vmstat`, and `iostat`. Those tools monitor the machine — CPU cycles, memory pages, disk sectors. Observability goes further: it monitors the application running on the machine. It answers not just "is the server stressed?" but "is my application working correctly, and if not, why?"
 
-The three pillars of observability provide three complementary types of answers.
+Imagine a handler paused at `await db.query(...)`. While it waits for a reply the OS can run another task; three seconds on the customer's clock need not use three seconds of CPU. **Latency** means elapsed time from a chosen start to a chosen finish. Time the whole handler and you see the wait. Time just its CPU work and you miss it.
+
+<InlineCheck id="obs-q7" />
+
+To make the wait visible, instrument the app: add code that measures an operation or records an event. We'll look at three different records you could make of **the same request**.
 
 ### Pillar 1: Metrics
 
 **Metrics are numeric measurements collected over time.** Every metric is a number — a count, a size, a duration — associated with a timestamp and optional labels.
 
-There are three metric types:
+Labels are named attributes like `route="/orders"`. They let you count orders separately from searches. Follow one 320 millisecond request. Which numbers will return to their starting values when it finishes?
 
-| Type | Behavior | Examples | PromQL Function |
-|------|----------|----------|-----------------|
-| **Counter** | Only goes up (resets on restart) | Total requests, total errors, bytes sent | `rate()` over a window |
-| **Gauge** | Goes up and down | Current memory, active connections, queue depth | Read the raw value |
-| **Histogram** | Distribution across buckets | Request latency, response sizes | `histogram_quantile()` |
+<Walkthrough title="One request, three measurements" steps={[
+  {label: 'Accept', value: 'in_flight: 2 → 3', detail: 'A gauge records current state. Two requests are still running. This new one joins them. Start a timer now.'},
+  {label: 'Finish', value: 'in_flight: 3 → 2', detail: 'Assume no other request changed. Decrease the gauge because this one is no longer in progress.'},
+  {label: 'Count', value: 'requests_total: 80 → 81', detail: 'A counter accumulates completed events. It never subtracts a completed request, though a process restart may reset it.'},
+  {label: 'Time', value: '320 ms: over 100, within 500', detail: 'A classic histogram keeps counters for duration limits called buckets. Add one to the 500 ms bucket and every larger limit, but not to the 100 ms bucket.'}
+]} />
 
-The analogy: a car's dashboard. The speedometer (a gauge) shows your current speed — it goes up and down. The odometer (a counter) only ever increases. Neither tells you about the quality of the roads you are driving on — that requires traces.
+A later reading of the gauge alone could miss that request entirely. The counter preserves the completion, and the histogram lets you ask how many finished within a deadline. Neither preserves the individual request ID.
+
+**P95** is the 95th percentile: sort 100 times from fastest to slowest and take the 95th in this simple ranking. If that time is 500 ms, at least 95 finished within half a second. The slowest five could still take minutes. Prometheus uses its query language, **PromQL**, to estimate that cutoff from bucket counts with `histogram_quantile()`.
 
 **Metrics answer "how much" and "how fast."**
 
 A metric can tell you: "There were 2,400 requests in the last minute, and 48 of them returned a 500 error." That is enough to fire an alert. It is not enough to tell you why 48 requests failed.
 
-**Tool:** Prometheus (covered in the next lesson).
+**Prometheus** is a separate program that periodically asks your app for its current measurements over HTTP, stores the numbers with times and lets you query them. It doesn't watch your handler directly. If the handler never records a duration, Prometheus can't reconstruct it.
 
 <InlineCheck id="obs-q2" />
 
@@ -58,7 +65,7 @@ Logs come in two forms:
 - **Structured logs** (JSON): `{"level":"error","message":"Query timeout","duration_ms":3002,"route":"/api/orders"}` — machine-parseable, easier to filter and aggregate
 - **Unstructured logs** (plain text): `[ERROR] 14:23:01 Query timeout after 3002ms` — human-readable but harder to parse programmatically
 
-The analogy: a flight recorder's black box. Every event is captured in full detail. When something goes wrong, you replay the recording to understand exactly what happened. The downside: at scale, you generate billions of log lines per day. Searching through them is expensive.
+For the 320 ms request, the app might write `{"request_id":"r7","route":"/orders","duration_ms":320,"status":200}`. You can search for `r7` to find other events for that request. If nobody logged whether the cache was hit, this record cannot tell you. Keep secrets and raw customer data out of logs.
 
 **Logs answer "what happened."**
 
@@ -70,26 +77,24 @@ A log can tell you: "The query that timed out was `SELECT * FROM orders WHERE us
 
 ### Pillar 3: Traces
 
-**Traces follow a single request across every service it touches.** A trace is composed of spans — each span represents one operation (an API call, a database query, a cache lookup). Spans have parent-child relationships: the root span is the incoming request; child spans are the operations it triggered.
+**A trace follows one request through the operations you instrument.** Each operation becomes a **span** with a start time, duration and identifier. The incoming request is the root span. The app passes a shared trace ID and a parent span ID with outgoing calls so another service can link its work to the caller. Missing instrumentation or sampling (keeping only some traces) leaves gaps.
 
 The analogy: tracking a package through shipping. The package leaves the warehouse (root span), gets scanned at each facility (child spans), and arrives at your door. Each scan is a span: timestamp, duration, location. If the package is late, you look at the trace to find which facility held it.
 
 **Traces answer "where did the time go."**
 
-A trace can tell you: "The /api/orders request took 3.2 seconds. 0.1s was spent in the API handler. 2.9s was spent in a database query. 0.2s was in a Redis cache check that missed." You now know exactly which service in the call chain is the bottleneck.
+Suppose the request ran from 0 to 320 ms. Its database span ran from 10 to 300 ms and a permissions check from 10 to 50 ms. Did they add 330 ms to the request? No: the checks overlapped. The database call occupied 290 ms of the 320 ms. Investigate that path first, including time waiting for a connection. A client timer alone cannot tell you how much time the database spent executing SQL.
 
-**Tools:** Jaeger, Zipkin (these are v2 topics — distributed tracing across services is covered in advanced coursework. For now, understand the concept: traces are how you debug latency in distributed systems.)
+Tools such as Jaeger and Zipkin display recorded spans. This module's local lab collects metrics and logs, not traces.
+
+<InlineCheck id="obs-q5" />
 
 <Callout type="deep-dive" title="Monitoring vs Observability">
 These two words are often used interchangeably, but they describe different capabilities.
 
 **Monitoring** tells you WHEN something is wrong. An alert fires: "P95 latency exceeded 500ms for the last 2 minutes." You know there is a problem.
 
-**Observability** tells you WHY it is wrong. You open the trace for one of those slow requests and see: "Database service added 450ms. The slow query is a full table scan on the orders table — no index on user_id."
-
-Monitoring requires only metrics and alerts. Observability requires all three pillars working together: metrics to detect the anomaly, logs to see the specific errors, traces to pinpoint which service in the chain is slow.
-
-You need both. Monitoring without observability gives you alerts with no way to diagnose them. Observability without monitoring means you only notice problems when users complain.
+**Observability** is how well you can infer what's happening inside from the evidence available outside. A trace may narrow the delay to a database call. Inspecting the database's query plan might then reveal that it read every row instead of looking up a few through an index. No fixed set of tools guarantees a diagnosis.
 </Callout>
 
 <Callout type="tip" title="Bridge from Phase 5: System vs Application Monitoring">
@@ -97,29 +102,18 @@ You already know process-level monitoring — `top` shows CPU and memory per pro
 
 Prometheus extends this to application-level metrics: how many HTTP requests per second, what percentage return a 500 error, how long does the P95 request take. Same concept (numeric measurements over time), different granularity (application behavior instead of kernel resources).
 
-The two levels complement each other. If Prometheus shows high request latency AND `vmstat` shows high `%wa`, you know the application is slow because the disk is slow. If Prometheus shows high latency but `top` shows idle CPU and low I/O wait, the bottleneck is elsewhere — a downstream service, a slow query, a network hop.
+High latency alongside high I/O wait suggests investigating storage; another process could be responsible. Compare disk timings, the affected route and the operations that route uses before attributing cause.
 </Callout>
-
-<InlineCheck id="obs-q5" />
 
 ### When to Use Which Pillar
 
-The three pillars are not competing alternatives — they are a debugging sequence:
+Choose evidence that can answer your next question:
 
-```
-1. Start with metrics (cheap, always collected, good for alerting)
-   → Alert: P95 latency > 500ms for 2 minutes
+1. **How widespread?** A service-wide P95 alert fires. Compare route metrics before and after the change. Only checkout slowed.
+2. **Which failures?** Search checkout logs in that interval. A timeout event gives you a request ID and, if recorded, a trace ID.
+3. **Which wait?** Inspect spans for that request. Compare several slow examples with fast ones before treating one trace as representative.
 
-2. Drill into logs when the metric anomaly appears (expensive to search, but detailed)
-   → Filter logs by time window and service
-   → Find: "database query timeout" errors, frequency, affected routes
-
-3. Use traces when the request crosses multiple services (most expensive, most precise)
-   → Open trace for a slow request
-   → Identify: database service span takes 450ms of the 500ms total
-```
-
-Metrics are the cheapest data type to collect and store — they are just numbers. Alert on metrics. Logs are expensive at scale because they are text — do not query logs unless metrics pointed you there. Traces are the most expensive to collect because they require instrumentation across every service — use them to diagnose latency problems in distributed systems.
+A handful of counters can summarize millions of events cheaply. A unique metric label per customer can erase that advantage. Costs depend on how much you keep and search. If someone already has a failing request ID, start with that event rather than a service average.
 
 <InlineCheck id="obs-q6" />
 
@@ -134,39 +128,21 @@ Metrics are the cheapest data type to collect and store — they are just number
   steps={[
     {
       step: 1,
-      description: "Problem 1: API response times doubled over the last 10 minutes. Users are noticing slowness but not getting errors. Which pillar do you start with, and why?",
-      command: "echo 'Analysis: Start with METRICS. Response time is a numeric measurement over time — exactly what metrics capture. Look for: request latency histogram (P95/P99), broken down by route and service. Metrics will tell you which routes are slow and whether it started suddenly or gradually.'",
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the analysis response." },
-        { token: "'Analysis: Start with METRICS...'", description: "Specifies the text to print, containing the diagnostic reasoning for this scenario question." }
-      ]
+      description: "Response times doubled in ten minutes. Choose a signal before reading these P95 measurements in milliseconds. Is the problem service-wide?",
+      command: "printf '%s\n' 'route before now' '/search 80 82' '/orders 90 700'",
+      annotations: [{ token: "printf", description: "Displays a fixed practice dataset, not live measurements. Compare each route with itself." }]
     },
     {
       step: 2,
-      description: "Problem 2: The frontend is showing 500 errors on the checkout page. Error rate is spiking in your metrics dashboard. Now what?",
-      command: "echo 'Analysis: Metrics already told you WHEN (error rate spiking) and WHERE (checkout page). Now use LOGS to find WHAT. Filter logs for 500 errors on /checkout in the last 15 minutes. Look for: the specific exception, stack trace, or error message that explains why requests are failing.'",
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the analysis response." },
-        { token: "'Analysis: Metrics already told you...'", description: "Specifies the text to print, containing the diagnostic reasoning explaining the handoff from metrics to logs." }
-      ]
+      description: "Orders slowed. Which event would you look up first? Identify a key you can carry into the trace search.",
+      command: "printf '%s\n' 'route=/search status=200 trace=a' 'route=/orders status=500 trace=b timeout=db' | grep 'route=/orders'",
+      annotations: [{ token: "grep", description: "Keeps only events matching the route. In production also restrict the time interval." }]
     },
     {
       step: 3,
-      description: "Problem 3: A request to /api/orders takes 8 seconds. Each individual service (frontend, API, database) responds in under 100ms when called directly. But the end-to-end request is 8 seconds. Where is the time going?",
-      command: "echo 'Analysis: This is the classic distributed latency mystery — TRACES. When each service appears fast but the total is slow, the latency is hidden in the connections between services: network hops, serialization, handoffs, retries. A trace shows the full call graph with timing for every span, revealing where the 8 seconds are actually spent.'",
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the analysis response." },
-        { token: "'Analysis: This is the classic...'", description: "Specifies the text to print, containing the diagnostic reasoning explaining when traces are the correct pillar to use." }
-      ]
-    },
-    {
-      step: 4,
-      description: "Summarize the decision pattern: when do you start with metrics vs logs vs traces?",
-      command: "echo 'Pattern: Metrics = always-on baseline, first alert, detect anomalies. Logs = triggered by metric anomaly, diagnose specific errors. Traces = triggered by latency mystery across services, pinpoint distributed bottlenecks. Cost order: metrics (cheapest) < logs < traces (most expensive).'",
-      annotations: [
-        { token: "echo", description: "Prints the following quoted string to standard output, displaying the summary pattern." },
-        { token: "'Pattern: Metrics = always-on baseline...'", description: "Specifies the text to print, summarizing when to use each pillar and their relative cost from cheapest to most expensive." }
-      ]
+      description: "Read the span intervals in milliseconds. Which operation occupies most of the failing request? What evidence is still missing?",
+      command: "printf '%s\n' 'trace=b request 0..720' 'trace=b db 10..710' 'trace=b cache 10..24'",
+      annotations: [{ token: "printf", description: "Shows one example, not the whole distribution. The DB call spans 700 ms; check pool wait and database execution separately." }]
     }
   ]}
 >
@@ -175,8 +151,8 @@ Metrics are the cheapest data type to collect and store — they are just number
     answer="Start with metrics because they are already alerting — the P95 histogram tells you which routes are affected and whether the slowdown started sharply or gradually. Once you know the anomaly started on /api/orders at 14:15, switch to logs: filter for that route in that time window to find specific error messages or slow-query warnings. If logs show no errors but latency is still high, use traces to see the full call graph — you may find a downstream service or database query consuming most of the 600ms even when all individual components look healthy in isolation."
   />
   <ScenarioQuestion
-    question="A teammate argues that you should skip metrics and go straight to logs whenever a problem is reported, since logs contain more detail. Using the three-pillar cost model, explain why metrics should always be the first stop in a diagnosis workflow."
-    answer="Metrics are the cheapest data type to both collect and query — they are just numbers in a time-series database, so scanning them is a simple math operation. At scale, a high-traffic app may generate millions of log lines per minute, making log searches slow and expensive. Starting with metrics lets you narrow the scope: once you know which route is failing and approximately when it started, you search logs for that specific route in that specific time window rather than scanning everything. Jumping straight to logs without metrics guidance wastes time and compute searching a much larger haystack."
+    question="A customer supplies a request ID and exact time. Should you start by scanning all route metrics?"
+    answer="Look up the ID in logs first to identify that specific failure. Then use route metrics to check how widespread it is. Without an ID or time, start with a few aggregated series to narrow the log search."
   />
   <VerificationChecklist
     title="Verify Your Understanding"
@@ -194,7 +170,7 @@ Metrics are the cheapest data type to collect and store — they are just number
       {
         id: "classify-traces",
         label: "You can explain when traces are necessary and metrics/logs are insufficient",
-        hint: "Traces are necessary when a request is slow but no single service is obviously slow. The latency exists between services — in the handoffs, network hops, and retries that metrics and logs do not capture."
+        hint: "Compare operation start and end times for a single slow request. Look for overlap, retries and gaps between recorded operations."
       },
       {
         id: "cost-model",
@@ -265,7 +241,7 @@ export const quiz = [
     question: "You have an alert that fires when P95 latency exceeds 500ms. Once the alert fires, what is your recommended FIRST debugging step?",
     options: ["Open traces to find the slowest service", "Search log files for error messages", "Check the metrics dashboard to identify which routes are affected", "SSH into the application server and run top"],
     correctIndex: 2,
-    explanation: "Metrics are the cheapest data type to query and are always collected, so you start there to narrow the scope. Metrics tell you which routes are affected and when the anomaly began before you spend compute on log searches or traces.",
+    explanation: "If route metrics are available, use them to identify which routes are affected and when the anomaly began before searching logs or traces.",
   },
   {
     id: "obs-q5",
@@ -276,10 +252,10 @@ export const quiz = [
   },
   {
     id: "obs-q6",
-    question: "In the observability debugging sequence, traces are consulted LAST because",
-    options: ["They are the least accurate data type", "They require the most instrumentation overhead and are most useful only when latency is distributed across services", "They can only be viewed in Prometheus", "Traces do not capture timing information"],
+    question: "Route metrics show slow orders and logs show successful responses. Why inspect a trace next?",
+    options: ["It counts all failures in the last day", "It shows which timed operations overlapped or delayed a particular request", "It guarantees the database caused the delay", "It measures only CPU time"],
     correctIndex: 1,
-    explanation: "Traces are the most expensive to collect because they require instrumentation across every service in the call chain. They are most valuable when latency is high but no single service is obviously slow, a scenario that only becomes clear after metrics and logs have been checked first.",
+    explanation: "A successful response can still be slow. Span timings show waits and overlap in one recorded request. Compare multiple traces before generalizing.",
   },
   {
     id: "obs-q7",

@@ -13,7 +13,7 @@ tags: ["filesystem", "inodes", "mount", "fhs", "vfs"]
 
 ## Overview
 
-A Docker container's disk filled up, but `df` showed plenty of space available. The container's overlay filesystem was full while the host filesystem had room to spare — two separate filesystems mounted at different points in the same directory tree. Understanding mount points, inodes, and the Filesystem Hierarchy Standard (FHS) would have caught this in minutes instead of hours.
+An app replaces `/var/log/app.log`, but new messages keep landing in the old log. How can a process write to a file whose name no longer exists? Keep three things separate: a path you can look up, the object it names, and a handle obtained by opening that object.
 
 This lesson explains how Linux organizes files: the directory hierarchy and what each directory is for, how inodes store file metadata, how hard links and soft links differ mechanically, how filesystems attach to the tree via mount points, and why "everything is a file" is not just a slogan — it is the fundamental abstraction that makes Unix tools composable.
 
@@ -21,7 +21,7 @@ This lesson explains how Linux organizes files: the directory hierarchy and what
 
 ### The Filesystem Hierarchy Standard
 
-Every file on a Linux system lives under `/` — the root directory. Unlike Windows (where each drive letter has its own tree), Linux has a single unified tree. External drives, network filesystems, virtual filesystems — everything is attached somewhere under `/`.
+An absolute path begins at `/`, the root directory visible to the process. A relative path begins at its current directory (inspect it with `pwd`). From `/var`, `log/app.log` and `/var/log/app.log` name the same thing. `.` means this directory and `..` normally its parent. Different containers may see different mounts under their roots.
 
 The FHS defines what each top-level directory contains and why:
 
@@ -54,7 +54,7 @@ Historically, `/usr` was a separate filesystem mounted later in the boot process
 
 ### Inodes: The Metadata Objects
 
-When you create a file, the filesystem allocates two things: **the data blocks** (the actual file contents) and an **inode** (index node) that describes the file.
+On a traditional Linux filesystem such as ext4, creating an empty regular file needs a name and an **inode**, a numbered record for the object. Data blocks for contents can come later.
 
 An inode stores:
 - File type (regular file, directory, symlink, block device, char device, pipe, socket)
@@ -65,7 +65,7 @@ An inode stores:
 - Link count (number of directory entries pointing to this inode)
 - Pointers to data blocks
 
-**What the inode does NOT store**: the filename. Filenames are stored in **directory entries** (dentries) — a directory is just a special file that maps filenames to inode numbers. This is the key insight behind hard links.
+**The name belongs to the directory.** A directory entry associates a name with an inode number. Linux also caches name lookups in memory as objects called dentries. The same number on two different filesystems need not identify the same file.
 
 <TerminalBlock
   title="Examining Inodes"
@@ -90,19 +90,42 @@ An inode stores:
 A **hard link** is just a directory entry that points to the same inode as another directory entry. Both filenames reference the same underlying inode — the same permissions, the same data, the same timestamps. You cannot tell which is the "original" because there is no original; they are equals.
 
 ```bash
-ln /etc/passwd /tmp/passwd-hardlink
-ls -i /etc/passwd /tmp/passwd-hardlink
-# Both show the same inode number
-stat /etc/passwd | grep Links
-# Links: 2  (the inode now has 2 directory entries pointing to it)
+work=$(mktemp -d)
+cd "$work"
+printf 'first\n' > app.log
+ln app.log saved
+stat -c '%d:%i links=%h %n' app.log saved
 ```
 
-When you delete a file with `rm`, you are removing a directory entry. The inode and its data blocks are only freed when the link count reaches zero. This is why a program that has a file open can continue to read it after `rm` deletes the filename — the inode persists until all file descriptors are closed AND the link count is zero.
+Read the two results as device:inode, then number of names. Expect identical pairs and `links=2`. Now predict whether a new file named `app.log` will receive output from a process that opened the old one.
+
+<Walkthrough title="Keep a log open across replacement" steps={[
+  {label: 'Open', value: 'fd 3 → inode 72', detail: 'A writer opens app.log for append. Its descriptor references an open file description with a file position and flags. The numbers here are examples.'},
+  {label: 'Unlink', value: '72: two names → one → zero', detail: 'Remove app.log and saved. Neither name works now, but fd 3 still holds the object open. Its blocks are not yet free.'},
+  {label: 'Recreate', value: 'app.log → inode 91', detail: 'A new lookup finds a different file. It does not redirect existing descriptors.'},
+  {label: 'Write', value: 'fd 3 still writes to 72', detail: 'To reach 91 the writer must reopen the path. Once all names and outstanding references to 72 are gone, its storage can be reclaimed.'}
+]} />
+
+Continue in that same disposable directory. Bash `exec 3>>` opens descriptor 3 in the current shell; `>&3` sends a command’s output there.
+
+```bash
+exec 3>>app.log
+rm app.log saved
+printf 'new\n' > app.log
+printf 'late\n' >&3
+readlink /proc/$$/fd/3
+cat app.log
+exec 3>&-
+```
+
+Expect a path marked `(deleted)` and only `new` from `cat`. The last line closes fd 3. This is why a directory scan can miss space still counted by the filesystem.
 
 **Hard link limitations**: You cannot hard link across different filesystems (because inode numbers are only unique within one filesystem). You cannot hard link directories (this would create cycles in the filesystem tree, breaking tools that traverse it). For cross-filesystem or directory links, use soft links.
 </Callout>
 
 <InlineCheck id="fs-q3" />
+
+<InlineCheck id="fs-q4" />
 
 ### Soft Links (Symbolic Links)
 
@@ -131,7 +154,9 @@ A **symbolic link** (symlink) is a special file that contains a path string. Whe
   ]}
 />
 
-<InlineCheck id="fs-q4" />
+A relative symlink target is interpreted from the **link’s directory**, not the reader’s current directory. If `/srv/current` stores `releases/v2`, Linux looks under `/srv/releases/v2`. Removing that target leaves the link itself intact.
+
+<InlineCheck id="fs-q5" />
 
 ### Mount Points: Attaching Filesystems to the Tree
 
@@ -159,10 +184,12 @@ When a filesystem is mounted at `/data`, files inside that filesystem appear und
 />
 
 <Callout type="warning" title="Running Out of Inodes">
-A filesystem has a fixed number of inodes allocated when it is formatted. You can run out of inodes before running out of disk space — this happens when you create millions of small files (log files, package manager caches, Node.js node_modules).
+Some filesystems, including conventional ext4 volumes, have an inode budget set at format time. Others allocate them dynamically. Millions of tiny files can use up a fixed budget before exhausting storage bytes.
 
 When inodes are exhausted, you cannot create new files even with available disk space. Check inode usage with `df -i`. The error you will see is "No space left on device" — misleading because disk space is not the issue.
 </Callout>
+
+For a failed create in `/var/log` run `findmnt -T /var/log`, then `df -h /var/log` and `df -i /var/log` in the same environment as the writer. Free space on `/` is irrelevant if `/var/log` is a different mount.
 
 <InlineCheck id="fs-q9" />
 
@@ -180,21 +207,23 @@ In Linux, the "everything is a file" philosophy means that a wide range of syste
 | Named pipe (FIFO) | `p` | Created with `mkfifo` |
 | Socket | `s` | `/var/run/docker.sock` |
 
-**Why this matters**: The same tools — `cat`, `echo`, `dd`, `cp` — work on all of these. You can `cat /dev/urandom` (read random bytes), `dd if=/dev/sda of=backup.img` (copy a raw disk to a file), or `echo "data" > /dev/ttyS0` (write to a serial port). The interface is uniform regardless of the underlying mechanism.
+Try `printf hello > /dev/null`: the write succeeds but the device discards the bytes. The common interface does not mean every operation works everywhere. You list a directory rather than reading it with `cat`, and connect to a Unix socket with socket calls.
 
 ### VFS: The Virtual Filesystem Switch
 
 Different filesystem types — ext4, XFS, btrfs, FAT32, NFS, tmpfs, procfs — all have different on-disk (or in-memory) layouts. The **VFS** (Virtual Filesystem Switch) is the kernel layer that presents a uniform interface to all of them.
 
 When your program calls `open("/home/alice/file.txt", O_RDONLY)`, the kernel:
-1. Resolves the path `/home/alice/file.txt` through the VFS
-2. Determines which filesystem is mounted at `/home`
-3. Dispatches to that filesystem's `open` implementation
-4. Returns a file descriptor
+1. Starts at the process root and looks up `home`, checking directory search permissions along the way.
+2. Crosses into another filesystem **if** there is a mount there, then resolves `alice` and `file.txt`, following symlinks as needed.
+3. Checks the requested access and calls the appropriate filesystem operations.
+4. On success returns a descriptor. A later `read` uses that handle, not another lookup of the original path.
 
 The VFS defines interfaces (as C function pointers: `inode_operations`, `file_operations`, `super_operations`) that each filesystem driver implements. This is why you can `cat` a file on ext4, a file on NFS, and a virtual file in `/proc` with the same command.
 
 <InlineCheck id="fs-q7" />
+
+**Exit:** A log rotation script changed a name, not the writer’s descriptor. If reopening fails with permission denied, check every directory on the way to the file. The next lesson shows which permission to check.
 
 ## Hands-On Exercise
 
@@ -494,7 +523,7 @@ export const quiz = [
       'The process does not have write permission on the directory',
     ],
     correctIndex: 2,
-    explanation: 'A filesystem has a fixed number of inodes allocated at format time. Creating millions of small files (logs, node_modules, package caches) can exhaust all inodes before exhausting byte space. The error "No space left on device" appears in both cases. Check inode usage with df -i to distinguish inode exhaustion from disk-full conditions.',
+    explanation: 'A filesystem with a fixed inode budget can exhaust it on tiny files. Compare df -i and df -h on the directory where creation failed.'
   },
   {
     id: 'fs-q7',

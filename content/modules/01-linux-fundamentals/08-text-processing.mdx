@@ -13,20 +13,20 @@ tags: ["grep", "sed", "awk", "sort", "uniq", "cut", "xargs", "regex", "text"]
 
 ## Overview
 
-A web server is returning intermittent 500 errors. The access log has 2 million lines. You need to find all 500-status requests in the last hour, extract the URLs, count which endpoints are failing most, and get an answer in seconds — not hours of scrolling. Linux's text processing tools were built for exactly this. `grep` filters lines by pattern. `awk` extracts fields. `sort | uniq -c` counts occurrences. `sed` transforms text in-place. Chained through pipes, they compose into powerful data analysis pipelines without writing a single line of Python or loading a database.
+An HTTP 500 response means the server reported an internal error. A response **size** of 500 bytes says nothing about success. If both numbers appear in your log, how do you count only the failures? Start with two known rows before trusting a report on a million.
 
 ## How It Works
 
 ### The Unix Philosophy in Practice
 
-Unix was designed around a simple idea: small programs that do one thing well, connected by pipes. Text is the universal interface — every tool reads text from stdin and writes text to stdout, which means every tool composes with every other tool. This composability is the core of Linux's power.
+A pipe carries bytes. The programs on either side must agree what constitutes a record (here, one line) and a field (here, a whitespace-separated chunk). Consider this sample `access.log`:
 
-```bash
-# Each stage processes the output of the previous stage
-grep "500" access.log | awk '{print $7}' | sort | uniq -c | sort -rn | head -10
+```text
+10.0.0.1 - - [10:01 +0000] "GET /a HTTP/1.1" 200 500 -
+10.0.0.2 - - [10:02 +0000] "GET /b HTTP/1.1" 500 120 -
 ```
 
-This single line reads 2 million log lines, finds errors, extracts URLs, counts them, sorts by frequency, and shows the top 10 — in under a second.
+Count from one. The time and zone occupy fields 4 and 5. The quoted request is **three** fields: method 6, path 7, protocol 8. Status is 9, size 10. Quotes in log data do not instruct `awk` to group words. A different format, for example one without a zone, needs different field numbers. Check the layout before reusing commands.
 
 ### grep: Pattern Matching
 
@@ -63,21 +63,20 @@ By default, regex quantifiers (`*`, `+`, `?`) are **greedy** — they match as m
 
 `grep` (extended regex with `-E`) does not support non-greedy matching. For non-greedy patterns you need `grep -P` (Perl-compatible regex, if available) using `.*?`, or switch to `awk`/`sed` with character-class negation: `<a>[^<]*</a>` matches content that contains no `<` characters.
 
-Understanding greediness explains why `grep -E "\".*\""` on a JSON line can return more than you expect.
+Use `grep -oE` to see the matching part instead of the entire line. Use `grep -F` for fixed strings, especially when punctuation such as a dot must match literally.
 </Callout>
 
 <TerminalBlock
   title="bash — grep in action"
   lines={[
-    { type: 'comment', content: 'Find all HTTP 500 errors in an access log' },
-    { type: 'command', content: 'grep " 500 " access.log | wc -l' },
-    { type: 'output', content: '47' },
-    { type: 'comment', content: 'Show the last 5 errors with line numbers' },
-    { type: 'command', content: 'grep -n " 500 " access.log | tail -5' },
-    { type: 'output', content: '2001847: 10.0.0.4 - - [19/Mar/2026:10:44:01] "GET /api/users 500 342"' },
-    { type: 'output', content: '2001901: 10.0.0.7 - - [19/Mar/2026:10:44:58] "POST /api/orders 500 189"' },
+    { type: 'comment', content: 'Which lines contain the token 500 anywhere?' },
+    { type: 'command', content: 'grep -n " 500 " access.log' },
+    { type: 'output', content: '1:10.0.0.1 - - [10:01 +0000] "GET /a HTTP/1.1" 200 500 -' },
+    { type: 'output', content: '2:10.0.0.2 - - [10:02 +0000] "GET /b HTTP/1.1" 500 120 -' },
   ]}
 />
+
+Two lines matched, but only `/b` failed. This is a correct text search and a wrong error count.
 
 <InlineCheck id="text-q1" />
 
@@ -129,13 +128,13 @@ awk '{print $1, $7}' access.log       # IP and URL
 awk -F: '{print $1}' /etc/passwd      # just usernames
 
 # Pattern matching: only process matching lines
-awk '/500/ {print $7}' access.log     # print URL field from 500 lines
+awk '$9 == 500 {print $7}' access.log   # /b only
 
-# Arithmetic: sum the 5th column
-awk '{sum += $5} END {print sum}' access.log
+# Sum response bytes, including successful requests
+awk '{sum += $10} END {print sum}' access.log   # 620
 
-# Conditional logic
-awk '{if ($9 >= 500) print $1, $7}' access.log
+# Annotate one row to verify field positions
+awk 'NR == 1 {for (i=1; i<=NF; i++) print i, $i}' access.log
 ```
 
 **Built-in awk variables:**
@@ -158,20 +157,20 @@ awk '
     print "=== Error Analysis ==="
     FS = " "
   }
-  /500/ {
+  $9 == 500 {
     url_count[$7]++   # associative array: URL -> count
     total++
   }
   END {
-    print "Total 500 errors:", total
+    print "Total 500 errors:", total + 0
     for (url in url_count) {
       print url_count[url], url
     }
   }
-' access.log | sort -rn
+' access.log
 ```
 
-This is equivalent to a Python script, but runs as a single command without a file. For complex pipelines that need state (counts, aggregations, multi-field conditionals), `awk` is often faster to write than Python and runs significantly faster on large files.
+`url_count` behaves like a Python dictionary. Incrementing a new numeric entry starts at zero. Memory use depends on the number of distinct paths, not just line count. Iteration order is unspecified. Keep headers out of any numeric sort.
 </Callout>
 
 <InlineCheck id="text-q5" />
@@ -193,8 +192,8 @@ sort -r file.txt
 # Numeric reverse (descending) — most common for frequency counts
 sort -rn counts.txt
 
-# Sort by a specific field (tab-separated, field 2)
-sort -k2 data.txt
+# Sort on just field 2 (default blank separation)
+sort -k2,2 data.txt
 
 # Sort by field 3 numerically, using : as delimiter
 sort -t: -k3 -n /etc/passwd
@@ -228,6 +227,18 @@ sort file.txt | uniq -u
 sort file.txt | uniq -c | sort -rn
 ```
 
+Now consider four rows described by (path, status). Predict why sorting just the original lines by IP would not be enough.
+
+<Walkthrough title="Count failing requests by path" steps={[
+  {label: 'Input', value: '/b 500, /b 200, /a 500, /b 500', detail: 'The full records also include client addresses and times. Those vary between requests to the same path.'},
+  {label: 'Filter and project', value: '/b, /a, /b', detail: 'awk tests field 9 before printing field 7 alone. From here each displayed item is a separate output line.'},
+  {label: 'Group', value: '/a, /b, /b', detail: 'sort puts identical path lines together. Sorting entire original records would group by their leading fields instead.'},
+  {label: 'Count', value: '1 /a, 2 /b', detail: 'uniq -c emits one count for each consecutive run. Before grouping it would have emitted three counts of one.'},
+  {label: 'Rank', value: '2 /b, 1 /a', detail: 'sort -rn orders by descending numeric count. The first row now answers which path has the most failures.'}
+]} />
+
+The counts sum to three, the number of failing inputs. This is a count, not a failure rate: a busier path may have more successes too.
+
 <InlineCheck id="text-q2" />
 
 ### cut: Extract Columns
@@ -253,54 +264,53 @@ cut -f2 data.tsv
 
 ### xargs: Convert stdin to Arguments
 
-Some commands don't read from stdin — they only accept arguments. `xargs` bridges this gap by converting stdin lines into command-line arguments:
+`xargs` reads input and builds argument lists. By default it interprets whitespace, quotes and backslashes. For file paths, have `find -print0` terminate each path with a zero byte and `xargs -0` read that exact format. No Unix filename can contain a zero byte. GNU `-r` skips execution on empty input.
 
 ```bash
-# Delete all .log files found by find
-find /var/log -name "*.log" -mtime +30 | xargs rm
+# Preview older logs without deleting anything
+find /var/log -type f -name '*.log' -mtime +30 -print0 |
+  xargs -0 -r ls -ld --
 
-# With a placeholder (for commands that need the argument in a specific position)
-find . -name "*.txt" | xargs -I {} cp {} /backup/
+# Up to four concurrent word-count jobs, one path per job
+find . -type f -name '*.txt' -print0 |
+  xargs -0 -r -n1 -P4 wc -w --
 
-# Process in parallel (4 parallel jobs)
-cat server-list.txt | xargs -P 4 -I {} ssh {} uptime
-
-# Handle filenames with spaces (null-delimited)
-find . -name "*.txt" -print0 | xargs -0 grep "TODO"
+# Search even when filenames contain spaces or newlines
+find . -type f -name "*.txt" -print0 | xargs -0 -r grep -F TODO --
 ```
 
 <Callout type="tip" title="xargs -I {} for Complex Commands">
 The `-I {}` flag defines a placeholder that gets substituted for each input line. This lets you place the argument anywhere in the command:
 
 ```bash
-cat hosts.txt | xargs -I {} sh -c 'echo "Processing {}"; curl -s http://{}/health'
+# Preview argument order for a trusted list of hostnames
+xargs -r -I {} echo ssh {} uptime < hosts.txt
 ```
 
-`sh -c` is the pattern for running a multi-command string per input line. Without `-I {}`, `xargs` appends inputs to the end of the command, which doesn't work for URLs in the middle of a string.
+For a line `web01` this prints `ssh web01 uptime`. With a trusted inventory and permission to connect, removing `echo` would run the command. Never splice input into shell source code.
 </Callout>
 
 <InlineCheck id="text-q8" />
 
 ### Pipeline Composition: Putting It Together
 
-The real power comes from chaining these tools. Here's a worked example — finding the top 10 most frequent error messages in an application log:
+For a larger file in the same format, build up to this pipeline a stage at a time. Bash continues after a trailing pipe. Each extra stage should answer a specific question: which records, what key, how many, in what order?
 
 ```bash
-grep "ERROR" app.log \       # 1. Filter only ERROR lines
-  | awk '{print $5}' \       # 2. Extract the 5th field (error code/message)
-  | sort \                   # 3. Sort alphabetically (brings duplicates together)
-  | uniq -c \                # 4. Count consecutive duplicates
-  | sort -rn \               # 5. Sort by count, descending
-  | head -10                 # 6. Show top 10
+awk '$9 == 500 {print $7}' access.log |
+  sort |
+  uniq -c |
+  sort -rn |
+  head -5
 ```
 
-Reading this pipeline stage by stage is a key skill. Each `|` is a hand-off: "take whatever came out of the left side and feed it as input to the right side."
+The following output illustrates a different, larger input. On the two-line sample the single result is `1 /b`.
 
 <TerminalBlock
   title="bash — multi-stage pipeline"
   lines={[
     { type: 'comment', content: 'Analyze web server access log: top 5 error endpoints' },
-    { type: 'command', content: 'grep " 500 " access.log | awk \'{print $7}\' | sort | uniq -c | sort -rn | head -5' },
+    { type: 'command', content: "awk '$9 == 500 {print $7}' access.log | sort | uniq -c | sort -rn | head -5" },
     { type: 'output', content: '     23 /api/users/search' },
     { type: 'output', content: '     17 /api/orders' },
     { type: 'output', content: '      8 /api/products/bulk' },
@@ -310,6 +320,10 @@ Reading this pipeline stage by stage is a key skill. Each `|` is a hand-off: "ta
     { type: 'command', content: 'sed \'s/ERR_CONN_REFUSED/CONNECTION_REFUSED/g\' app.conf' },
   ]}
 />
+
+<InlineCheck id="text-q6" />
+
+**Exit:** If an error count jumps after a log format change, print one numbered row and verify the status column before blaming the service. Next, find which packages supply the commands you rely on.
 
 ## Hands-On Exercise
 
@@ -322,32 +336,32 @@ Reading this pipeline stage by stage is a key skill. Each `|` is a hand-off: "ta
     {
       step: 1,
       description: "Start a container and create a sample access log to work with.",
-      command: "docker run -it --rm ubuntu:22.04 /bin/bash"
+      command: "docker run -it --rm learn-systems-linux /bin/bash"
     },
     {
       step: 2,
       description: "Generate a sample log with realistic entries. Run this setup command to create 1000 log lines.",
-      command: `python3 -c "\nimport random, datetime\nstatuses = [200]*80 + [404]*10 + [500]*8 + [302]*2\nurls = ['/api/users','/api/orders','/api/products','/static/app.js','/health']\nips = ['10.0.0.' + str(i) for i in range(1,6)]\nfor i in range(1000):\n    ip = random.choice(ips)\n    url = random.choice(urls)\n    status = random.choice(statuses)\n    size = random.randint(100, 5000)\n    print(f'{ip} - - [19/Mar/2026:10:00:{i%60:02d}] \"GET {url} HTTP/1.1\" {status} {size}')\n" > /tmp/access.log && wc -l /tmp/access.log`
+      command: "awk 'BEGIN {\n  for (i=1; i<=1000; i++) {\n    status = i%10 == 0 ? 500 : 200\n    path = i%3 == 0 ? \"/api/orders\" : \"/api/users/search\"\n    printf \"10.0.0.%d - - [19/Mar/2026:10:%02d:%02d +0000] \\\"GET %s HTTP/1.1\\\" %d 500 -\\n\", 1+i%7, int(i/60), i%60, path, status\n  }\n}' > /tmp/access.log && wc -l /tmp/access.log"
     },
     {
       step: 3,
-      description: "Use grep to find all 500 errors and count them.",
-      command: "grep ' 500 ' /tmp/access.log | wc -l"
+      description: "Compare the naive token count (1000: every response is 500 bytes) to the status count (100: every tenth request fails).",
+      command: "grep -c ' 500 ' /tmp/access.log; awk '$9 == 500 {n++} END {print n+0}' /tmp/access.log"
     },
     {
       step: 4,
       description: "Extract just the URLs from 500 errors using awk. The URL is in field 7.",
-      command: "grep ' 500 ' /tmp/access.log | awk '{print $7}'"
+      command: "awk '$9 == 500 {print $7}' /tmp/access.log | head -5"
     },
     {
       step: 5,
       description: "Build the full frequency pipeline: which endpoints have the most 500 errors?",
-      command: "grep ' 500 ' /tmp/access.log | awk '{print $7}' | sort | uniq -c | sort -rn"
+      command: "awk '$9 == 500 {print $7}' /tmp/access.log | sort | uniq -c | sort -rn | head -5"
     },
     {
       step: 6,
       description: "Now find which client IPs are generating the most errors. IP address is field 1.",
-      command: "grep ' 500 ' /tmp/access.log | awk '{print $1}' | sort | uniq -c | sort -rn | head -5"
+      command: "awk '$9 == 500 {print $1}' /tmp/access.log | sort | uniq -c | sort -rn | head -5"
     },
     {
       step: 7,
@@ -356,14 +370,14 @@ Reading this pipeline stage by stage is a key skill. Each `|` is a hand-off: "ta
     },
     {
       step: 8,
-      description: "Use cut to extract only the status codes from the entire log, then count them by status.",
-      command: "awk '{print $9}' /tmp/access.log | sort | uniq -c | sort -rn"
+      description: "The generator uses exactly one space between fields. Count status codes with cut and compare with 900 successes and 100 failures.",
+      command: "cut -d' ' -f9 /tmp/access.log | sort | uniq -c | sort -rn"
     }
   ]}
 >
   <ScenarioQuestion
     question="You built a pipeline showing /api/users/search has the most 500 errors. The team now asks which specific client IP is hitting that endpoint most. How would you modify your pipeline to answer this question?"
-    answer={`You would add a filter for the specific endpoint and then extract field 1 (the IP address) instead of field 7 (the URL): grep ' 500 ' /tmp/access.log | grep '/api/users/search' | awk '{print $1}' | sort | uniq -c | sort -rn | head -5. The key insight is that grep and awk can be chained to first filter by status code and then by URL, narrowing the data before you count. You could also do both filters in one awk command: awk '$9 == "500" && $7 == "/api/users/search" {print $1}' /tmp/access.log | sort | uniq -c | sort -rn — awk's ability to combine field matching with conditional logic often lets you replace a grep | grep | awk chain with a single awk expression.`}
+    answer={`For failing requests use awk '$9 == 500 && $7 == "/api/users/search" {print $1}' /tmp/access.log | sort | uniq -c | sort -rn. For all requests to that path drop the status test. Those two rankings need not agree.`}
   />
   <ScenarioQuestion
     question="Your colleague ran uniq -c on the access log without sorting first and got wrong counts — some endpoints showed a count of 1 even though they appeared hundreds of times. What did they forget, and why does uniq behave this way?"
@@ -375,17 +389,17 @@ Reading this pipeline stage by stage is a key skill. Each `|` is a hand-off: "ta
       {
         id: "text-01",
         label: "You extracted the top 5 error URLs from the log using a multi-stage pipeline",
-        hint: "Run: grep ' 500 ' /tmp/access.log | awk '{print $7}' | sort | uniq -c | sort -rn | head -5"
+        hint: "Run: awk '$9 == 500 {print $7}' /tmp/access.log | sort | uniq -c | sort -rn | head -5. Expect 67 searches and 33 orders."
       },
       {
         id: "text-02",
         label: "You used sed to replace a value in the log (e.g., redact IP addresses)",
-        hint: "Run: sed 's/^[0-9.]*\\/[REDACTED]/' /tmp/access.log | head -3 — verify IPs are replaced"
+        hint: "Run: sed 's/^[0-9.]*/[REDACTED]/' /tmp/access.log | head -3"
       },
       {
         id: "text-03",
         label: "You built a pipeline with 4 or more stages",
-        hint: "The frequency analysis pipeline has 5 stages: grep | awk | sort | uniq -c | sort -rn"
+        hint: "Filter and project with awk, then sort | uniq -c | sort -rn | head -5"
       },
       {
         id: "text-04",
@@ -451,10 +465,9 @@ Reading this pipeline stage by stage is a key skill. Each `|` is a hand-off: "ta
     {
       title: "xargs",
       items: [
-        { command: "cmd | xargs rm", description: "Delete files listed on stdin" },
-        { command: "cmd | xargs -I {} cp {} /dest/", description: "Use {} as placeholder for each input line" },
-        { command: "cmd | xargs -P 4 -I {} sh -c 'cmd {}'", description: "Run 4 parallel jobs" },
-        { command: "find . -print0 | xargs -0 grep 'x'", description: "Handle filenames with spaces (null-delimited)" }
+        { command: "find . -type f -print0 | xargs -0 -r wc -l --", description: "Pass filenames safely as arguments" },
+        { command: "xargs -r -I {} echo ssh {} uptime", description: "Preview one command per trusted hostname" },
+        { command: "xargs -0 -r -P4 -n1 wc -w --", description: "Up to four concurrent jobs from zero-delimited input" }
       ]
     }
   ]}
@@ -487,7 +500,7 @@ export const quiz = [
   },
   {
     id: 'text-q3',
-    question: 'You need to extract only the HTTP status codes from a web server access log where the status code is the 9th space-separated field. Which awk command correctly extracts it?',
+    question: 'A log has exactly one space between fields and no leading spaces. Which answer identifies BOTH reliable ways to print field 9 in Bash?',
     options: [
       'awk "{print $9}" access.log',
       'awk \'{print $9}\' access.log',
@@ -526,12 +539,12 @@ export const quiz = [
     question: 'You need to build a pipeline that finds the top 5 most frequent URLs in an access log where the URL is the 7th field and you want only HTTP 500 responses (9th field). Which pipeline achieves this?',
     options: [
       'awk \'{print $7}\' access.log | grep " 500 " | sort | uniq -c | sort -rn | head -5',
-      'grep " 500 " access.log | awk \'{print $7}\' | sort | uniq -c | sort -rn | head -5',
+      "awk '$9 == 500 {print $7}' access.log | sort | uniq -c | sort -rn | head -5",
       'sort access.log | grep " 500 " | awk \'{print $7}\' | uniq -c | sort -rn | head -5',
       'cut -f7 access.log | grep " 500 " | sort | uniq -c | head -5',
     ],
     correctIndex: 1,
-    explanation: 'Filter first with grep to reduce the data volume, then extract the URL field with awk, then sort to bring duplicates together, then count with uniq -c, then sort numerically in reverse to put the highest counts first, then show the top 5 with head. Option A applies grep to already-extracted URLs which no longer contain the status code, so the filter would fail.',
+    explanation: 'Test field 9 before printing field 7. Group identical paths, count adjacent duplicates, rank numerically and take five. A substring search might match a byte count instead.'
   },
   {
     id: 'text-q7',

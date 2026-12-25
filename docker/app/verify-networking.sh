@@ -21,66 +21,30 @@ check() {
 echo "=== DOC-05: Docker Networking Verification ==="
 echo ""
 
-# Find a custom (non-default) network — look for appnet, mynet, or any bridge network created by user
-CUSTOM_NET=$(docker network ls --format "{{.Name}}" 2>/dev/null | grep -Ev "^(bridge|host|none)$" | head -1 || echo "")
-
-# Check 1: at least one custom network exists
-if [ -n "$CUSTOM_NET" ]; then
-  check "custom network '$CUSTOM_NET' exists" "pass"
-else
-  check "no custom network found — run: docker network create appnet" "fail"
+if ! docker network inspect appnet >/dev/null; then
+  echo "Start the exercise containers on appnet before verifying."
+  exit 1
 fi
 
-# Check 2: at least 2 containers on the custom network
-if [ -n "$CUSTOM_NET" ]; then
-  CONTAINER_COUNT=$(docker network inspect "$CUSTOM_NET" --format "{{len .Containers}}" 2>/dev/null || echo "0")
-  if [ "$CONTAINER_COUNT" -ge 2 ]; then
-    check "custom network '$CUSTOM_NET' has $CONTAINER_COUNT containers connected" "pass"
+members=$(docker network inspect appnet --format '{{range .Containers}}{{println .Name}}{{end}}')
+for service in web api; do
+  if grep -qx "$service" <<< "$members"; then
+    check "$service is connected to appnet" pass
   else
-    check "custom network '$CUSTOM_NET' has fewer than 2 containers (found $CONTAINER_COUNT) — connect two containers with --network $CUSTOM_NET" "fail"
+    check "Connect $service to appnet" fail
   fi
+done
+
+if [ "$FAIL" -eq 0 ] && docker exec web curl -fsS --max-time 5 http://api:3000/ | grep -q '"healthy"'; then
+  check "web resolved api by name and received its health response" pass
 else
-  check "container count on custom network — skipped (no custom network found)" "fail"
+  check "Check curl in web, the api listener and service discovery" fail
 fi
 
-# Check 3: containers can resolve each other by name via DNS
-if [ -n "$CUSTOM_NET" ] && [ "$CONTAINER_COUNT" -ge 2 ] 2>/dev/null; then
-  # Get names of first two containers on the network
-  CONTAINER_NAMES=$(docker network inspect "$CUSTOM_NET" --format "{{range .Containers}}{{.Name}} {{end}}" 2>/dev/null || echo "")
-  FIRST=$(echo "$CONTAINER_NAMES" | awk '{print $1}')
-  SECOND=$(echo "$CONTAINER_NAMES" | awk '{print $2}')
-
-  if [ -n "$FIRST" ] && [ -n "$SECOND" ]; then
-    # Try ping between containers (busybox-based or full images may not have ping)
-    PING_RESULT=$(docker exec -T "$FIRST" ping -c 1 -W 2 "$SECOND" 2>/dev/null && echo "ok" || echo "fail")
-    if [ "$PING_RESULT" = "ok" ]; then
-      check "container '$FIRST' can ping '$SECOND' by name (DNS resolution working)" "pass"
-    else
-      # Fallback: try nslookup as DNS check even if ping unavailable
-      DNS_RESULT=$(docker exec -T "$FIRST" nslookup "$SECOND" 2>/dev/null | grep -c "Address" || echo "0")
-      if [ "$DNS_RESULT" -gt 0 ]; then
-        check "DNS resolution works: '$FIRST' resolves '$SECOND' by name" "pass"
-      else
-        check "containers cannot resolve each other by name — both must be on the same custom network: --network $CUSTOM_NET" "fail"
-      fi
-    fi
-  else
-    check "container DNS resolution — cannot determine container names on '$CUSTOM_NET'" "fail"
-  fi
+if docker port api 3000/tcp | grep -qxF '127.0.0.1:3000'; then
+  check "api is published on 127.0.0.1:3000" pass
 else
-  check "container DNS resolution — skipped (fewer than 2 containers on custom network)" "fail"
-fi
-
-# Check 4: any running container on the custom network has a port mapping (optional — pass if network exists)
-if [ -n "$CUSTOM_NET" ]; then
-  PORT_MAPPED=$(docker ps --filter network="$CUSTOM_NET" --format "{{.Ports}}" 2>/dev/null | grep -c "->") || PORT_MAPPED=0
-  if [ "$PORT_MAPPED" -gt 0 ] 2>/dev/null; then
-    check "at least one container on '$CUSTOM_NET' has a host port mapping" "pass"
-  else
-    check "no containers on '$CUSTOM_NET' have port mappings — publish a port with -p when running: docker run -d -p 3000:3000 --network $CUSTOM_NET ..." "fail"
-  fi
-else
-  check "port mapping check — skipped (no custom network found)" "fail"
+  check "Publish the API with -p 127.0.0.1:3000:3000" fail
 fi
 
 echo ""

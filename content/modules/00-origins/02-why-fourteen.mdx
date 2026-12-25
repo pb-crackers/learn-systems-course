@@ -4,7 +4,7 @@ description: "Change a precedence rule, watch the tree move, and find the same d
 module: "Origins"
 moduleSlug: "00-origins"
 lessonSlug: "02-why-fourteen"
-order: 2
+order: 7
 difficulty: "Foundation"
 estimatedMinutes: 7
 prerequisites: ["00-origins/01-from-source-to-silicon"]
@@ -18,7 +18,11 @@ Suppose your calculator returns `20` for `2 + 3 * 4`. You test addition alone an
 
 ## Give each operator two children
 
-The [scanner](/modules/00-origins/01-from-source-to-silicon#find-the-pieces-before-the-answer) reports the five tokens in order. A **parser** decides which pieces belong together. To see the choice it faces, put your finger on the plus sign. Does its right input end after `3`, or does it extend through `3 * 4`?
+The scanner gives us five tokens in order: `2`, `+`, `3`, `*`, `4`. A **parser** decides which pieces belong together. Does the right input of `+` end after `3`, or does it extend through `3 * 4`?
+
+Start smaller. The tree for `2 + 3` has a plus at the top and two lines down to its inputs, 2 and 3. Call the top the **root**, the inputs its **children**, and an input with no children a **leaf**. We can write that drawing in one line as `Add(2, 3)`.
+
+A child can itself be a calculation. `Add(2, Multiply(3, 4))` means “add 2 to the result of multiplying 3 and 4.” Read the inner pair of parentheses first. In this drawing a line means **needs this input**, not **runs next**.
 
 Choose `+` in the source below. Look for the double ring on the same operator in the tree. Now switch to **Add first** without selecting another token. Where did that ring go?
 
@@ -34,15 +38,19 @@ A common trap is to say the highest-precedence operator always executes first. P
 
 ## A stopping rule for the parser
 
-Give `+` rank 1 and `*` rank 2. Let `expression(minimum)` read one **atom** (a number, a name or a parenthesized expression). It can keep extending that left side while the next operator meets its minimum. For each accepted operator, it asks another call to read the right side with a slightly higher minimum.
+Let's turn that drawing into a decision we can implement. Give `+` rank 1 and `*` rank 2. A parser function called `expression(minimum)` reads one **atom** (a number, a name or a parenthesized expression). Then it looks at the next operator **without using it up**.
 
-```text
-expression(1) reads 2, accepts + at rank 1
-  expression(2) reads 3, accepts * at rank 2
-    expression(3) reads 4, sees end, returns 4
-  build Multiply(3, 4)
-build Add(2, Multiply(3, 4))
-```
+If the rank is below the minimum, return the part built so far. Otherwise take the operator and ask the same function to parse its right input, with a new minimum of **that operator's rank plus one**. This is recursion: the first call pauses while a smaller call answers a question. All calls share one cursor.
+
+Watch the cursor and the minimum separately. Which call gets to take the star?
+
+<Walkthrough title="Group 2 + 3 * 4 without doing arithmetic" steps={[
+  {label:'First call',value:'minimum 1 · read 2 · next +',detail:'Plus has rank 1, enough to qualify. Consume it. Keep 2 on the left and ask for the right side with minimum 2.'},
+  {label:'Right of +',value:'minimum 2 · read 3 · next *',detail:'Multiplication has rank 2. It qualifies inside this call, so consume it here. Ask for its right input with minimum 3.'},
+  {label:'Right of *',value:'minimum 3 · read 4 · end',detail:'There is no next operator. Return the leaf 4 to the call waiting to finish a product.'},
+  {label:'Build product',value:'Multiply(3, 4)',detail:'The call on the right of plus now has both inputs of the star. It returns a description of the product, not 12.'},
+  {label:'Finish',value:'Add(2, Multiply(3, 4))',detail:'The original call gets the entire product as its right input. It returns one tree. Require the end marker so an extra number cannot disappear.'}
+]} />
 
 Why raise the minimum? Try `2 + 3 + 4`. The call reading `3` needs rank 2. The second plus only offers rank 1, so that call returns `3` **without consuming the plus**. Its caller builds `Add(2, 3)` and then takes the second plus. This rule groups equal ranks to the left. That's **associativity**. You can inspect the tree even when the final number hides the difference.
 
@@ -54,7 +62,19 @@ Parentheses start a fresh call at the lowest threshold and require a closing `)`
 
 ## Read a real parser without installing it
 
-Open these three passages from Blood at revision `0e9bfe3`. Treat this as a source reading exercise. You can follow an unfamiliar language by tracking the changing cursor, the comparison and the returned value.
+You can read the crucial decision without opening another tab. In the pinned Blood compiler, `level` is the operator rank, `min` is a threshold and `pos` is the cursor within a chain of operators. The following is a simplified reading of the infix branch, **not** runnable Blood:
+
+```text
+if 2 * level < min: stop
+advance past this operator
+group its right side with minimum 2 * level + 1
+store a node with both inputs
+```
+
+Try level 2. The recursive minimum is 5; another operator of level 2 scores 4 and must wait. That's the same equal-rank decision we made. Why double the ranks? The comparison shows how the rule works, not the authors' reasons for choosing that representation.
+
+<details>
+<summary>Compare the implementation with the authors’ description</summary>
 
 **Author claim.** The [comment above parse_data_expr](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/compiler/syntax/parse.blood#L570-L574) describes a manifest value parsed with the same lexer and expression parser as Blood source. It promises a collection of nodes (an *arena*) and the identifier of one root.
 
@@ -66,22 +86,24 @@ Now inspect [pratt_emit_group, lines 49–56](https://github.com/anomalyco/blood
 
 **Open question.** What happens if a newline appears before an operator? The grouping loop alone can't tell us whether the operator even reached it. A good next lead is [peek_infix](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/compiler/syntax/parse/expr.blood#L982-L985), which consults a line-prefix predicate. Don't infer a complete newline policy from one comparison.
 
+</details>
+
 <ExerciseCard
   title="Build a parser and change its precedence"
   difficulty="Foundation"
-  scenario="Part 2 of 3. Continue origins.mts on Node.js 24. If you skipped the first lab, download the part 1 file in the previous lesson."
-  objective="Predict the roots and values of 2 + 3 * 4 and (2 + 3) * 4. Implement the parser and evaluator, then make addition bind tighter without changing the evaluator."
+  scenario="Calculator part 2 of 4. Continue origins.mts on Node.js 24 or newer. If you skipped the first lab, download part 1 in the scanner lesson."
+  objective="Predict the roots of 2 + 3 * 4 and (2 + 3) * 4. Change one grouping rule and inspect the returned trees without evaluating them."
   steps={[
-    { step: 1, description: "Append a Tree type: either a leaf token or an operator with left and right children. In parse, scan once, keep a cursor and implement peek without consuming. Make atom accept numbers, names and matched parentheses." },
-    { step: 2, description: "Write expression(minimum) using the trace above. Advance past each accepted operator before recursing at its rank plus one. When the outer call finishes, require end. Include the current token span in every syntax error." },
-    { step: 3, description: "Write evaluate to convert numeric leaves, resolve names with a supplied lookup and throw ReferenceError for an undefined result. Visit left then right, then apply the operator. Print the trees with console.dir(parse('2 + 3 * 4'), { depth: null })." },
-    { step: 4, description: "Add a plusFirst switch that exchanges the two ranks. Compare your predictions with both settings and the parenthesized version. Add the negative cases from the reference as assertions, then run all parts so far.", command: "node origins.mts" }
+    { step: 1, description: "Append a Tree type: either a leaf token or an operator with left and right children. In parse, scan once and implement peek as tokens[cursor], without advancing." },
+    { step: 2, description: "Make atom accept numbers and names. For an opening parenthesis, advance, parse expression(1), require a closing parenthesis and advance again. Include the unexpected token span in any syntax error." },
+    { step: 3, description: "In expression(minimum), start with an atom. While the next operator has enough rank, consume it and call expression(rank + 1) for the right side. Build a new left tree from both inputs. After the outer call require end." },
+    { step: 4, description: "Print console.dir(parse('2 + 3 * 4'), { depth: null }). Add a plusFirst switch that exchanges the ranks. Compare roots, add the assertions in part 2 and run.", command: "node origins.mts" }
   ]}
 >
   <VerificationChecklist items={[
-    { id: "origins-parse-values", label: "I saw 14 for the ordinary rule and 20 with parentheses or reversed precedence." },
+    { id: "origins-parse-values", label: "The ordinary tree has plus at its root. Parenthesizing the sum or reversing precedence puts multiplication at the root." },
     { id: "origins-parse-spans", label: "My parser rejected 2 + * 4 at [4,5), (2 + 3 at [6,6), and the extra 34 in 12 34." },
-    { id: "origins-parse-name", label: "Parsing 1 + tax succeeded, but evaluation reported an unknown name at [4,7)." }
+    { id: "origins-parse-name", label: "Parsing tax created a name leaf at [0,3) without asking for its value." }
   ]} />
 </ExerciseCard>
 
@@ -89,7 +111,7 @@ Now inspect [pratt_emit_group, lines 49–56](https://github.com/anomalyco/blood
 
 ## One new leaf
 
-Imagine `size * 2 + 1`. Draw both possible trees without the plate. Now imagine that looking up `size` means reading a file. Which part of your calculator should be able to do that? [Trace the request](/modules/00-origins/03-permission-to-read).
+Draw both possible trees for `size * 2 + 1`. You didn't need to know `size` to group the expression. [Now give the tree a value](/modules/00-origins/08-evaluation).
 
 export const quiz = [
   {
@@ -122,7 +144,7 @@ export const quiz = [
   },
   {
     id: 'origins-tree-association',
-    question: 'Suppose subtraction is added at rank 1 with the same rank-plus-one rule. How does 10 - 4 - 1 group?',
+    question: 'Subtraction has rank 1. Its right input accepts only operators of rank 2 or higher. How does 10 - 4 - 1 group?',
     options: ['10 - (4 - 1), giving 7', '(10 - 4) - 1, giving 5', '10 - (4 + 1), because the scanner rewrites minus', 'It is rejected because ranks tie'],
     correctIndex: 1,
     explanation: 'The recursive call needs rank 2 and stops before the second minus. The caller builds 10 - 4 first, then subtracts 1.'

@@ -13,68 +13,57 @@ tags: ["iac", "infrastructure-as-code", "declarative", "state", "drift", "opento
 
 ## Overview
 
-Your team manually configured 12 servers via SSH and shell scripts. Three months later nobody remembers which server has which configuration — different software versions, different environment variables, different firewall rules. One server goes down. Rebuilding it takes a full day of guesswork, cross-referencing chat logs and runbooks that were last updated in 2022.
+Imagine a deploy job times out just after asking an API to create a server. Did the server start? Would retrying create a second one? You need three things: a description of what you meant to have, a way to identify what you already manage, and a fresh look at what exists.
 
-Infrastructure as Code (IaC) solves this problem by treating infrastructure configuration the same way developers treat software: written in files, stored in version control, applied automatically, and auditable at any time. If a server goes down, you rebuild it in minutes from the same code that built the original.
+**Infrastructure as Code (IaC)** means keeping the instructions or definitions for infrastructure in reviewable files. We'll use **OpenTofu**, a tool that takes the second approach: you describe a target and it proposes operations to reach it. This is called **reconciliation**. OpenTofu runs when invoked; it doesn't watch your servers between runs.
 
-This lesson explains the mechanism before the commands. Once you understand why IaC works the way it does, the commands are obvious.
+No installation needed here. Follow one Docker container through two changes. A container is a running instance of a packaged application (an image); publishing port `8080:80` forwards traffic from port 8080 on your machine to port 80 inside it.
 
 ## How It Works
 
 ### Imperative vs Declarative: The Core Distinction
 
-Remember manually creating Docker containers with `docker run`? That is the **imperative** approach — you issue a sequence of commands and the system executes them in order:
+An **imperative** script specifies operations. Read this example rather than running it. Predict what happens if the job retries after Docker already created `learn-iac-web`.
 
 ```bash
-# Imperative: you tell the system HOW to get there
-docker run -d --name web nginx:1.25
-docker run -d --name db postgres:15
-docker network connect my-net web
-docker network connect my-net db
+docker run -d --name learn-iac-web \
+  -p 127.0.0.1:8080:80 nginx:1.25
 ```
 
-The problem with imperative scripts: they are sequential instructions. If the first command already ran and you run the script again, you get an error ("container already exists"). If you want to change the port, you have to figure out whether to `docker stop`, `docker rm`, and re-run, or `docker update`. The script tells you what to do, not what the end state should be.
+Docker rejects the second create because the name is taken. You could write a script to inspect the existing container, check its port and decide whether to replace it. You'd be implementing the reconciliation logic yourself.
 
-**Declarative IaC** flips this. You describe what you want to exist — the desired end state — and OpenTofu figures out how to get there:
+A **declarative** definition specifies the result. OpenTofu reads files written in HashiCorp Configuration Language (**HCL**). This excerpt describes one **resource**, an object to manage. Assume the image is declared elsewhere.
 
 ```hcl
-# Declarative: you tell the system WHAT you want
 resource "docker_container" "web" {
-  name  = "web"
+  name  = "learn-iac-web"
   image = docker_image.nginx.image_id
-}
 
-resource "docker_container" "db" {
-  name  = "db"
-  image = docker_image.postgres.image_id
+  ports {
+    ip       = "127.0.0.1"
+    external = 8080
+    internal = 80
+  }
 }
 ```
 
-OpenTofu reads this, compares it to what currently exists, and applies the minimum set of changes to reach the desired state. Run it twice and the second run does nothing — already there. Change the port and reapply — OpenTofu figures out whether to update in place or recreate.
+`docker_container.web` is the **address** inside the configuration. `learn-iac-web` is a name in Docker. The **provider** is a plugin that knows how to inspect, create and remove Docker objects via the Docker API. OpenTofu coordinates those calls. When a successful run leaves everything matching and nothing else changes, rerunning should have no further effect. That's **idempotence**. It doesn't guarantee that retrying after a lost response is safe: first check whether the created object was recorded.
 
 <InlineCheck id="iac-q1" />
 
 ### The IaC Workflow: Write, Plan, Apply
 
-Every OpenTofu workflow follows this cycle:
+1. **Write** the `.tf` files. In a fresh directory run `tofu init` to prepare state storage and install the required providers. Installing a plugin doesn't create a container.
+2. **Plan** with `tofu plan`. OpenTofu reads configuration and saved records, normally queries live APIs and proposes changes. It doesn't execute the proposed infrastructure operations. It may need credentials, take a lock and display private information.
+3. **Apply** with `tofu apply`. By default this computes a **new** plan and asks for approval if changes are needed. Review that plan before typing `yes`. A separate preview isn't a reservation: someone might have changed the target in between.
 
-```
-Write HCL → tofu plan (preview changes) → tofu apply (execute changes)
-```
-
-1. **Write HCL:** You declare the infrastructure you want in `.tf` files.
-2. **`tofu plan`:** OpenTofu reads your HCL, reads the current state, and computes the diff. It shows you exactly what will be created, modified, or destroyed — before touching anything.
-3. **`tofu apply`:** You confirm the plan. OpenTofu executes the changes and updates the state file.
-
-The `tofu plan` step is the safety net. You always see what will happen before it happens. This is impossible with shell scripts — a script starts executing immediately with no preview.
+For an exact handoff, `tofu plan -out=review.tfplan` saves a plan. Review it with `tofu show review.tfplan`. Passing that file to `tofu apply review.tfplan` counts as approval; there's no second prompt. Protect the file like a secret, and re-plan if the target may have changed. A saved plan can become stale.
 
 <InlineCheck id="iac-q3" />
 
-### The State File: OpenTofu's Source of Truth
+### State: which object belongs to this address?
 
-When you run `tofu apply`, OpenTofu does not just create infrastructure — it records what it created in a file called `terraform.tfstate`. This JSON file is OpenTofu's memory of the world.
-
-The state file maps each HCL resource block to a real-world infrastructure object:
+When Docker accepts a create request, it returns a container ID. OpenTofu saves the association between the address and that ID in **state**, along with attributes last reported by the provider. The default local file is `terraform.tfstate`. In this simplified excerpt, join `type` and `name` to find the address, then read `attributes.id` for the Docker lookup key:
 
 ```json
 {
@@ -97,54 +86,48 @@ The state file maps each HCL resource block to a real-world infrastructure objec
 }
 ```
 
-Without this file, OpenTofu cannot know what it previously created. It cannot distinguish "this container does not exist yet" from "this container was created by someone else." The state file is what makes declarative IaC work at all.
+Here `web` maps to ID `a1b2c3…`. If the record goes missing, a matching Docker name doesn't grant ownership. A new create may fail on that name. Stop and reconcile the records with the live object before retrying. Recovery might involve restoring state or **importing** an existing object, meaning explicitly binding its ID to an address.
 
 <InlineCheck id="iac-q4" />
 
-### Drift Detection: When Reality Diverges from Desired State
+### One replacement versus one missing object
 
-Drift happens when someone modifies infrastructure outside of OpenTofu — manually stopping a container, changing a firewall rule in the cloud console, or running `docker rm` on a managed container.
+Suppose the only edit is `external = 9090`. The old container still exists. Can a one-line edit interrupt service? Watch **identity**, not the number of lines changed.
 
-On every `tofu plan` run, OpenTofu:
-1. Reads the current state file (what it thinks exists)
-2. Queries the actual infrastructure (what actually exists)
-3. Computes the diff between your HCL (what you want) and reality (what's there)
+<Walkthrough title="Move a host port" steps={[
+  {label: 'Read intent', value: 'web: 9090 to 80', detail: 'The address still describes one container. Nothing asks for a second one.'},
+  {label: 'Look up', value: 'web = a1b2c3', detail: 'State tells the provider which container to inspect. Docker reports that ID still publishes 8080.'},
+  {label: 'Plan', value: '-/+ docker_container.web', detail: 'A published port is set at container creation. The provider requires replacement. Minus first means remove the old container before creating its successor.'},
+  {label: 'Apply', value: 'web = f4e5d6', detail: 'After approval and successful creation, state binds the same address to the new ID. Clients must connect to 9090. There was a gap when neither container served traffic.'},
+  {label: 'Plan again', value: 'No changes', detail: 'The provider now reports the requested port on f4e5d6. Test HTTP separately: matching configuration does not prove the app responds.'}
+]} />
 
-If someone manually stopped a container that OpenTofu manages, the next `tofu plan` shows:
+The summary for that replacement is `1 to add, 0 to change, 1 to destroy`. An in-place update (`~`) would instead count as one change. Removing a resource declaration while its object still exists in state normally proposes destruction (`-`). Deleting code can delete data.
 
+Now leave the configuration alone. Someone deletes the managed container directly in Docker. This is **drift**: an outside change to the object since OpenTofu last recorded it. During **refresh**, the provider checks the stored ID and reports it missing. Assume the image still exists. Is there anything left to destroy?
+
+```text
+# docker_container.web will be created
++ resource "docker_container" "web" {
+    + id   = (known after apply)
+    + name = "learn-iac-web"
+  }
+Plan: 1 to add, 0 to change, 0 to destroy.
 ```
-  # docker_container.web must be replaced
--/+ resource "docker_container" "web" {
-      ~ id     = "a1b2c3..." -> (known after apply)
-        name   = "learn-iac-web"
-    }
 
-Plan: 1 to add, 0 to change, 1 to destroy.
-```
-
-OpenTofu detected that the running container (tracked in state) no longer matches reality (container is stopped). Running `tofu apply` restores the desired state. This is drift detection in action.
+Only a create (`+`). Docker will allocate an ID later. A *stopped* container, by contrast, may still own its name; check the provider's behavior rather than assuming that stopped means deleted. A failed API request is different again: a permission error isn't evidence of absence.
 
 <InlineCheck id="iac-q5" />
 
-### A Brief History: Terraform → OpenTofu
+### What changes in the cloud?
 
-**Terraform** was created by HashiCorp in 2014 and became the dominant IaC tool. In August 2023, HashiCorp changed Terraform's license from the open-source Mozilla Public License to the Business Source License (BSL), which restricts commercial use.
+Imagine managing a DNS record for `api.example.com` in Cloudflare. The provider now authenticates to Cloudflare instead of talking to Docker. The record ID in state lets it read the right record in the right DNS zone (the collection of records for your domain). If someone edits its address in the dashboard, a normal plan may propose restoring the address in code. If that was an emergency traffic switch, applying blindly could send users back to a broken server. Decide which value is right and correct the code if necessary.
 
-The community responded by forking Terraform as **OpenTofu** under the Linux Foundation in September 2023. OpenTofu uses the original Mozilla Public License (MPL-2.0) and maintains 1:1 CLI and HCL compatibility with Terraform.
+In a CI/CD pipeline, review the plan against the intended account and state before allowing writes. An apply can succeed for one resource and fail for another. Inspect what actually happened and plan again. Reverting Git restores old **intent**, not a deleted database or even necessarily the old IP address.
 
-**For your job search:** Job postings say "Terraform." OpenTofu is what you use in this course. Everything you learn here — HCL syntax, the plan/apply cycle, state management, modules — works identically with both tools. The only difference is the binary name: `tofu` instead of `terraform`.
+### Why job descriptions say Terraform
 
-<Callout type="deep-dive" title="IaC and CI/CD: The Deployment Piece Done Right">
-In the CI/CD module, you learned that pipelines automate the build/test/deploy lifecycle. The deploy step is where IaC fits: instead of a pipeline running `ssh` commands and hoping the server is in the right state, the pipeline runs `tofu apply` against a state file.
-
-This means deployments are reproducible — the same HCL produces the same infrastructure every time. It means infrastructure is auditable — changes go through pull requests and review. And it means rollback is a real option — `git revert` + `tofu apply` restores the previous state.
-
-IaC is the "deploy" piece of CI/CD done correctly.
-</Callout>
-
-<Callout type="tip" title="CLI Command Names">
-OpenTofu uses the `tofu` CLI command. Terraform uses `terraform`. The syntax, file structure, and workflow are identical — only the binary name differs. When you read job postings or tutorials that show `terraform plan`, mentally substitute `tofu plan`.
-</Callout>
+HashiCorp released Terraform in 2014. In August 2023 it changed the license for new releases from MPL-2.0 to the Business Source License, which limits certain competitive uses. The community forked the open code to create OpenTofu under the Linux Foundation. OpenTofu uses MPL-2.0. The basic HCL, state and module concepts transfer; use `tofu` here instead of `terraform`. Check version, feature and state compatibility before switching tools on a real project.
 
 <InlineCheck id="iac-q7" />
 
@@ -154,13 +137,13 @@ OpenTofu uses the `tofu` CLI command. Terraform uses `terraform`. The syntax, fi
   title="Compare Imperative vs Declarative Infrastructure"
   difficulty="Foundation"
   annotated={true}
-  scenario="Your team has been creating Docker containers manually with shell scripts. A new developer asked to add HTTPS support — in the shell script approach, that means figuring out which docker commands to re-run in what order without breaking the running containers. Compare the imperative (shell script) and declarative (HCL) approaches to understand why IaC handles change better."
-  objective="By the end of this exercise, you will be able to explain why declarative infrastructure handles change safely, describe what the state file tracks, and define drift."
+  scenario="Paper exercise only. A disposable HTTP server called web must move from host port 8080 to 9090. Its app still listens on 80. No TLS or certificate change is involved."
+  objective="Predict the downtime, plan symbols and identity changes without touching a running service."
   steps={[
     {
       step: 1,
-      description: "Consider a shell script that creates 3 containers: a web server, an API, and a database. Write down what happens when you need to change the web server's port from 8080 to 8443.",
-      command: "# With a shell script: docker stop web && docker rm web && docker run -d --name web -p 8443:443 nginx",
+      description: "Trace this commented-out script. At which point could a busy port leave you without a web server?",
+      command: "# docker stop web && docker rm web && docker run -d --name web -p 127.0.0.1:9090:80 nginx",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI, which communicates with the Docker daemon to manage images and containers." },
         { token: "stop", description: "Sends a stop signal to a running container, waiting for it to exit gracefully before force-killing it." },
@@ -176,57 +159,37 @@ OpenTofu uses the `tofu` CLI command. Terraform uses `terraform`. The syntax, fi
         { token: "--name", description: "Assigns a human-readable name to the container so you can reference it by name instead of a hash ID." },
         { token: "web", description: "Sets the container name to web, reusing the same name the old container had." },
         { token: "-p", description: "Publishes a container port to the host, mapping a host port to a container port." },
-        { token: "8443:443", description: "Maps host port 8443 to container port 443, replacing the old 8080-to-80 mapping for HTTPS traffic." },
+        { token: "127.0.0.1:9090:80", description: "Publish host port 9090 only on the loopback interface and forward it to HTTP port 80 in the container." },
         { token: "nginx", description: "Specifies the Docker image to run — uses the latest nginx image from Docker Hub." }
       ]
     },
     {
       step: 2,
-      description: "Notice the problem: the script must know the current state (is the container running?), the desired state, and how to transition between them. If the container crashed before you ran the script, the docker stop fails.",
-      command: "# The script is order-dependent and state-unaware",
-      annotations: [
-        { token: "docker", description: "References the Docker CLI in this conceptual note about imperative script fragility." },
-        { token: "stop", description: "The stop subcommand that fails if the container is already stopped, illustrating the state-awareness problem." }
-      ]
+      description: "The old container is already gone when the new one tries to bind port 9090. A failure there means an outage. If web was missing at the start, the first command fails and the chain stops.",
+      command: "# docker stop web",
+      annotations: [{ token: "stop", description: "Requires a container that exists." }]
     },
     {
       step: 3,
-      description: "Now consider the HCL equivalent. To change the port, you change one number in the resource block and run tofu apply. OpenTofu figures out that it needs to recreate the container with the new port mapping.",
-      command: "# In HCL: change external = 8080 to external = 8443, then: tofu apply",
-      annotations: [
-        { token: "tofu", description: "Runs the OpenTofu CLI, the open-source IaC tool that reads HCL and manages infrastructure." },
-        { token: "apply", description: "Reads your HCL configuration, computes the changes needed, and executes them against real infrastructure." }
-      ]
+      description: "For the declarative version change external to 9090 and predict the resource count. Does the preview check whether another process will hold that port at apply time?",
+      command: "# tofu plan",
+      annotations: [{ token: "plan", description: "Previews the replacement, but does not reserve a port." }]
     },
     {
       step: 4,
-      description: "OpenTofu shows you the plan before applying: '1 to destroy, 1 to add'. You confirm it. The old container is removed and the new one is created — no manual state tracking required.",
-      command: "# tofu plan → review → tofu apply → done",
-      annotations: [
-        { token: "tofu", description: "Runs the OpenTofu CLI." },
-        { token: "plan", description: "Reads your HCL and state file, queries real infrastructure, and prints a preview of every change without executing anything." },
-        { token: "tofu", description: "Runs the OpenTofu CLI again for the apply step after reviewing the plan output." },
-        { token: "apply", description: "Executes the plan that was previewed, creating, modifying, or destroying resources as shown and updating the state file." }
-      ]
-    },
-    {
-      step: 5,
-      description: "Think about the drift scenario: someone manually runs 'docker stop web' without going through OpenTofu. What will tofu plan show on the next run?",
-      command: "# tofu plan will show: docker_container.web must be replaced (container is stopped, desired state is running)",
-      annotations: [
-        { token: "tofu", description: "Runs the OpenTofu CLI." },
-        { token: "plan", description: "Detects drift by comparing the state file and real infrastructure against your HCL desired state, showing replacements needed." }
-      ]
+      description: "Expect one destroy and one create. Decide whether downtime is acceptable before approving. Compare with the case where the old container is already missing.",
+      command: "# tofu apply",
+      annotations: [{ token: "apply", description: "By default, makes a fresh plan and asks before executing changes." }]
     }
   ]}
 >
   <ScenarioQuestion
-    question="Your team lead manually stopped the web container via 'docker stop' to investigate a bug, then forgot to restart it. The next morning you run tofu plan. What does OpenTofu show and why — and what does this tell you about why IaC handles outages more reliably than shell scripts?"
-    answer="OpenTofu shows that docker_container.web must be replaced (-/+ in the plan output). The plan step queries the Docker API, discovers the container is in a stopped state that differs from the desired running state in your HCL, and computes that the fix is to destroy the stopped container and create a fresh running one. This illustrates the core IaC advantage over shell scripts: a shell script to restart the server would fail if the container was already removed instead of just stopped, because scripts are order-dependent and have no awareness of current state. OpenTofu does not care how the drift happened — it always compares desired state to reality and computes the correct transition, making recovery deterministic and safe."
+    question="The image is unchanged. Someone already removed the managed web container. Why might a plan show a create instead of a replacement?"
+    answer="Refresh finds no object at the recorded ID. Configuration still requests one container, but there is nothing left to delete. A create restores the container definition, not data that was only in its writable layer."
   />
   <ScenarioQuestion
-    question="A new team member suggests skipping tofu plan and always running tofu apply directly to save time. Why is this a dangerous shortcut, especially during a port change like the 8080-to-8443 migration in this exercise?"
-    answer="Skipping tofu plan removes the only preview step that shows you what will be destroyed before it happens. During a port change, OpenTofu must destroy the existing container and create a new one with the new port mapping — this is a destroy-and-recreate operation, not an in-place update. Without running plan first, you would not see the -/+ symbol indicating destruction until apply has already started removing the running container. If the new container fails to start due to a misconfiguration, you now have an outage. The plan step is read-only and costs nothing — it is the equivalent of reviewing a diff before merging a pull request. Always plan before apply."
+    question="Yesterday you saw only a port replacement. Today an interactive apply also proposes deleting a database. Should you approve because you reviewed yesterday's plan?"
+    answer="No. Plain apply plans again. Decline and check the working directory, state, inputs and code changes. The new deletion has to be explained before any approval."
   />
   <VerificationChecklist
     title="Verify Your Understanding"
@@ -244,7 +207,7 @@ OpenTofu uses the `tofu` CLI command. Terraform uses `terraform`. The syntax, fi
       {
         id: "drift-definition",
         label: "You can explain what drift means and how OpenTofu detects it",
-        hint: "Drift is when someone modifies infrastructure outside of OpenTofu (manually). On every plan run, OpenTofu compares the state file against actual infrastructure and shows the difference as changes to apply."
+        hint: "Refresh checks recorded IDs for outside changes. The plan then compares the refreshed objects with the desired configuration."
       }
     ]}
   />
@@ -258,9 +221,9 @@ OpenTofu uses the `tofu` CLI command. Terraform uses `terraform`. The syntax, fi
       title: "Core IaC Concepts",
       items: [
         { command: "Declarative IaC", description: "Describe the desired end state; the tool figures out how to get there. vs. Imperative: issue sequential commands." },
-        { command: "terraform.tfstate", description: "JSON file that maps HCL resource blocks to real infrastructure IDs. OpenTofu's source of truth." },
-        { command: "Drift", description: "When infrastructure differs from the state file because someone changed it outside OpenTofu. Detected on every plan run." },
-        { command: "Plan/Apply cycle", description: "tofu plan previews changes (safe, read-only), tofu apply executes them. Always plan before apply." },
+        { command: "terraform.tfstate", description: "Local record of resource addresses, object IDs and last-known attributes." },
+        { command: "Drift", description: "Outside changes a provider may detect during refresh." },
+        { command: "Plan/Apply cycle", description: "Review proposed operations. Plain apply plans again; applying a saved plan skips the prompt." },
       ]
     },
     {
@@ -275,12 +238,13 @@ OpenTofu uses the `tofu` CLI command. Terraform uses `terraform`. The syntax, fi
     {
       title: "Key Distinctions",
       items: [
-        { command: "Terraform vs OpenTofu", description: "OpenTofu is the open-source fork (MPL-2.0). CLI is 'tofu' instead of 'terraform'. HCL is identical." },
-        { command: "tofu vs terraform CLI", description: "Job postings say 'Terraform'. Everything learned here (HCL, state, modules) works with both tools." },
+        { command: "Terraform vs OpenTofu", description: "Shared origins and core concepts; check version-specific features before migrating." },
       ]
     }
   ]}
 />
+
+**Before moving on:** explain why a one-line port change can destroy a container while an actual deletion can produce a plan with zero destroys. Next you'll use the reference `docker_image.nginx.image_id` to work out which API call has to finish first.
 
 export const quiz = [
   {
@@ -297,7 +261,7 @@ export const quiz = [
   },
   {
     id: "iac-q2",
-    question: "What happens if you run an imperative shell script a second time when the resources it creates already exist?",
+    question: "A script contains only docker run --name web nginx. The first container named web still exists. What happens on a second run?",
     options: [
       "The script skips existing resources automatically and continues",
       "The script fails with errors because the resources already exist",
@@ -305,7 +269,7 @@ export const quiz = [
       "The script destroys the existing resources and re-creates them"
     ],
     correctIndex: 1,
-    explanation: "Imperative scripts issue commands like 'docker run' sequentially and fail with errors (such as 'container already exists') when run again on already-created resources. Scripts are not idempotent because they do not check current state before executing.",
+    explanation: "Docker refuses to reuse a taken name. An imperative script could check first, but this one always requests another create.",
   },
   {
     id: "iac-q3",
@@ -313,11 +277,11 @@ export const quiz = [
     options: [
       "It initializes the working directory and downloads providers",
       "It immediately creates or modifies infrastructure based on your HCL",
-      "It reads your HCL and current state, then shows a preview of changes without touching anything",
+      "It reads configuration and state, normally refreshes through providers and previews changes without applying them",
       "It validates HCL syntax without connecting to any infrastructure"
     ],
     correctIndex: 2,
-    explanation: "tofu plan is a safe, read-only operation that computes the diff between your HCL desired state and the current real state, then displays exactly what will be created, modified, or destroyed. Nothing changes until you run tofu apply.",
+    explanation: "A plan may query real APIs and lock state. It does not execute the proposed changes and cannot guarantee that every action will succeed.",
   },
   {
     id: "iac-q4",
@@ -341,19 +305,19 @@ export const quiz = [
       "When a provider version changes and makes HCL configuration incompatible"
     ],
     correctIndex: 2,
-    explanation: "Drift occurs when someone modifies infrastructure outside of OpenTofu (for example, manually stopping a container or changing a firewall rule in the cloud console). On every tofu plan run, OpenTofu queries the actual infrastructure and detects any difference from the state file.",
+    explanation: "A dashboard edit can change the live object while both code and saved state stay unchanged. Normal refresh can detect changes the provider reads.",
   },
   {
     id: "iac-q6",
-    question: "If someone manually stops a Docker container that OpenTofu manages, what does the next tofu plan show?",
+    question: "A Docker container still exists. You edit its published port and the provider requires destroy-before-create replacement. Which plan entry matches?",
     options: [
       "No changes, because OpenTofu only tracks containers it created",
       "An error message saying the state file is corrupted",
-      "A plan to add a new container alongside the stopped one",
+      "A plan to add a new container and keep the old one indefinitely",
       "A -/+ symbol indicating the container must be destroyed and recreated"
     ],
     correctIndex: 3,
-    explanation: "When tofu plan refreshes infrastructure state, it detects that the container is stopped rather than running. The Docker provider models a container's running state as part of its required attributes, so OpenTofu plans a destroy-and-recreate operation shown with the -/+ symbol.",
+    explanation: "Read -/+ from left to right. Destroy first, then create with the new port. If the old object were already gone, only a create would be needed.",
   },
   {
     id: "iac-q7",
@@ -365,7 +329,7 @@ export const quiz = [
       "Chef, because Chef required an internet connection for all operations"
     ],
     correctIndex: 2,
-    explanation: "HashiCorp changed Terraform's license from the Mozilla Public License (MPL-2.0) to the Business Source License (BSL) in August 2023, which restricts commercial use. The community forked Terraform as OpenTofu under the Linux Foundation, maintaining the original MPL-2.0 license and 1:1 HCL and CLI compatibility.",
+    explanation: "The 2023 license change led to the OpenTofu fork, which retains MPL-2.0. The projects now evolve separately.",
   },
   {
     id: "iac-q8",
@@ -377,7 +341,7 @@ export const quiz = [
       "tf"
     ],
     correctIndex: 1,
-    explanation: "OpenTofu uses the tofu binary name. All commands map directly: tofu plan instead of terraform plan, tofu apply instead of terraform apply, and so on. The HCL syntax and file structure are identical between the two tools.",
+    explanation: "OpenTofu uses tofu plan and tofu apply. The terraform block name and terraform.tfstate filename still appear in OpenTofu projects.",
   },
   {
     id: "iac-q9",

@@ -13,7 +13,7 @@ tags: ["bash", "shell", "environment", "PATH", "pipes", "redirects"]
 
 ## Overview
 
-A CI/CD pipeline failed because an environment variable wasn't set in the deployment container. The fix took thirty seconds once you understood how the shell manages its environment — but finding the cause took two hours without that knowledge. The shell is the primary interface between you and Linux: every command you type, every script that runs, every automated job executes through it. Understanding how bash finds commands, propagates environment variables, and connects processes through pipes is foundational to every DevOps task you'll ever do.
+A deployment works in your terminal but the automated runner cannot find the command. Even when it finds the command, the child cannot see your configuration. Reconstruct exactly what Bash passes across exec: executable path, argument list, environment and open descriptors. A runner invoking a program directly may never start a shell.
 
 ## How It Works
 
@@ -21,7 +21,7 @@ A CI/CD pipeline failed because an environment variable wasn't set in the deploy
 
 A shell is a program that reads commands from stdin (your terminal or a script), interprets them, and calls the kernel's `fork`/`exec` system calls to run them (covered in Lesson 5 — Processes). The shell is not a special privileged program; it's just a user-space process that knows how to read text, find binaries, and spawn children.
 
-There are many shells: `sh` (POSIX-compliant baseline), `bash` (the most common), `zsh` (macOS default), `fish`, `dash`. For scripting, **bash is the standard**. It's installed on virtually every Linux server, its behavior is well-documented, and it has features (`[[`, arrays, process substitution) that `sh` lacks. When you see `#!/bin/bash` in a script, the author chose bash specifically.
+These examples assume **Bash**. A script run as `sh script` can use a different interpreter such as Dash, even if its first line names Bash. In particular `[[ ... ]]` and Bash arrays are not portable `sh` syntax.
 
 ### Shell Startup: Which File Runs When
 
@@ -29,27 +29,27 @@ This is a common source of confusion. Bash reads different configuration files d
 
 | Mode | What triggers it | Files read |
 |------|-----------------|------------|
-| Login shell | SSH login, `su -`, terminal emulator "login" option | `/etc/profile`, then `~/.bash_profile` (or `~/.profile`) |
-| Interactive non-login | Opening a new terminal tab, `bash` without `-l` | `~/.bashrc` |
-| Non-interactive | Scripts, cron jobs, CI pipelines | Nothing automatically |
+| Interactive login | Typical interactive SSH login or `bash -l` | `/etc/profile` then first readable of `~/.bash_profile`, `~/.bash_login`, `~/.profile` |
+| Interactive non-login | Starting `bash` in a terminal | `~/.bashrc` and possibly system configuration |
+| Ordinary non-interactive Bash | `bash script` | File named by `BASH_ENV` if set, not normally your interactive setup |
 
-**Why this matters:** If you add something to `~/.bashrc` and it doesn't take effect when you SSH in, it's because SSH creates a login shell which reads `~/.bash_profile`. The common fix: put `source ~/.bashrc` at the bottom of `~/.bash_profile`, so both cases run your `.bashrc`.
+A login profile can explicitly source (run in this shell) `~/.bashrc`. Check the files actually used; remote commands can have special startup rules. For automated jobs configure the environment at launch instead of relying on an interactive terminal.
 
 ### Environment Variables
 
 The shell maintains two kinds of variables:
 
-- **Shell variables**: exist only in the current shell process. Set with `VARNAME=value`. Not visible to child processes.
+- A new **shell variable** (`VARNAME=value`) lives in Bash. A forked subshell can see its copy, but by default a new executable does not receive it.
 - **Environment variables**: inherited by all child processes. Set with `export VARNAME=value` or `export VARNAME`.
 
 ```bash filename="variables.sh"
-# Shell-only variable — child processes cannot see this
+# New variable, not included in the environment of a fresh Bash
 MY_LOCAL="hello"
 
 # Environment variable — exported to child processes
 export MY_EXPORTED="world"
 
-# Show the difference: run a subshell and check
+# Single quotes pass the text literally; the new Bash expands it
 bash -c 'echo "local: $MY_LOCAL"'     # prints: local: (empty)
 bash -c 'echo "exported: $MY_EXPORTED"' # prints: exported: world
 ```
@@ -62,13 +62,15 @@ The `env` command prints all current environment variables. `printenv VARNAME` p
 |----------|---------|
 | `HOME` | Your home directory (`/home/user` or `/root`) |
 | `USER` | Your username |
-| `SHELL` | Path to your current shell (`/bin/bash`) |
+| `SHELL` | Usually the configured login shell, not proof of the current interpreter |
 | `LANG` | Default locale for character encoding |
 | `PATH` | Ordered list of directories to search for commands |
 
 ### PATH: How the Shell Finds Commands
 
-When you type `ls`, the shell doesn't know where `ls` lives. It searches through the directories listed in `PATH` — in order, left to right — until it finds an executable file named `ls`.
+<InlineCheck id="shell-q2" />
+
+For an external command name without a slash, Bash can search the colon-separated directories in `PATH`. By contrast, `./deploy` names a path relative to the current directory.
 
 ```bash
 echo $PATH
@@ -81,12 +83,12 @@ The shell tries each directory in sequence and runs the first match. This is why
 When you type a command, bash performs these steps in order:
 
 1. **Check for alias**: `type -a ls` shows if `ls` is aliased
-2. **Check for shell builtin**: `cd`, `echo`, `export`, `type` are built into bash itself — no binary lookup needed
+2. **Check shell functions, then builtins** such as `cd` or `export`. Alias expansion happens when parsing (normally only interactively).
 3. **Check hash table**: bash caches the full path of recently used commands in an internal hash table for speed. `hash` prints it; `hash -r` clears it.
-4. **Search PATH**: for each directory in `$PATH`, check if `$dir/$command` exists and is executable (using `access(2)` syscall). Use the first match found.
+4. **Search PATH** for an executable in directory order.
 5. **Not found**: bash prints `command not found`
 
-The hash table is why you sometimes need to `hash -r` after installing a new binary — bash cached the "not found" result or the old path.
+Bash can remember an old successful path. Use `hash -r` to force a fresh lookup.
 </Callout>
 
 To add a directory to PATH:
@@ -99,7 +101,7 @@ export PATH="$HOME/.local/bin:$PATH"
 # Without it, you'd replace PATH entirely — breaking everything
 ```
 
-To discover where a command lives: `which ls` returns `/usr/bin/ls`. `type ls` gives more detail including aliases.
+Prefer `type -a ls` to inspect Bash resolution; an external `which` may miss a shell function or alias.
 
 <InlineCheck id="shell-q1" />
 
@@ -122,14 +124,14 @@ The pipe operator `|` connects the standard output (stdout) of one command to th
 ps aux | grep nginx | awk '{print $11}'
 ```
 
-This creates three processes running **concurrently** (not sequentially). The kernel creates a pipe buffer between each pair. Data flows through as soon as it's produced — the downstream process doesn't wait for the upstream to finish.
+The three programs can run concurrently. Each link carries a byte stream, not an array of lines. A program may buffer output in user memory before writing. This example can also match the grep command itself; for exact process names prefer `pgrep -x nginx`.
 
 <Callout type="deep-dive" title="Pipe Buffer and Blocking Behavior">
-A pipe is an in-kernel circular buffer, typically 64KB on Linux. When a writing process fills the buffer, it **blocks** (the `write()` syscall returns EAGAIN or blocks, depending on O_NONBLOCK). The reader must drain the buffer before the writer can continue.
+A pipe has finite capacity. With no space, a blocking writer can sleep until enough room is available. A nonblocking write may instead report `EAGAIN`. With an empty pipe, a blocking reader waits while any writer is open; once all writers close and buffered bytes are consumed, reading returns zero (end of file).
 
-This means pipelines can deadlock if both ends are blocked — rare in practice but possible with bidirectional communication patterns. It also means that in `cmd1 | cmd2`, if `cmd2` exits early (e.g., `head -5` got its 5 lines), the kernel sends SIGPIPE to `cmd1`, causing it to terminate.
+If `head -5` exits early, an upstream command that tries to write after all readers close normally gets `SIGPIPE`. A small input may finish before that happens.
 
-In a pipeline, all processes are in the same **process group**. The exit code of the entire pipeline is normally the exit code of the last command (`cmd2`). Set `pipefail` in scripts to propagate failures from any stage.
+With interactive job control, a pipeline usually forms one process group. Bash normally reports the last command’s status; `pipefail` changes this, as shown below.
 </Callout>
 
 ### Redirects: Controlling Input and Output
@@ -175,6 +177,19 @@ sort < unsorted.txt > sorted.txt
 
 <InlineCheck id="shell-q4" />
 
+Predict where errors go in `cmd 2>&1 >out`. Bash processes redirects left to right, **copying a destination at that moment**, not linking two numbers forever.
+
+<Walkthrough title="Trace two redirect orders" steps={[
+  {label: 'Start', value: '1: terminal; 2: terminal', detail: 'Standard output and standard error both appear on screen.'},
+  {label: 'Copy first', value: '2>&1', detail: 'Descriptor 2 now refers to the current destination of 1, the terminal.'},
+  {label: 'Move output', value: '>out: 1 → file; 2 → terminal', detail: 'Bash opens out and replaces descriptor 1. Descriptor 2 keeps the old destination.'},
+  {label: 'Reverse order', value: '>out 2>&1: both → file', detail: 'Starting over, Bash first routes descriptor 1 to the file. Copying it to 2 now captures errors there too.'}
+]} />
+
+Try `bash -c 'echo data; echo error >&2' 2>&1 >out`. Only `error` appears immediately; `cat out` prints `data`. A redirect attached only to the last command of a pipeline does not capture earlier commands’ errors.
+
+<InlineCheck id="shell-q5" />
+
 ### Command Substitution
 
 Command substitution captures a command's stdout as a string value:
@@ -188,7 +203,7 @@ LOG_DIR="/var/log/app/$(date +%Y)"
 CURRENT_DATE=`date +%Y-%m-%d`
 ```
 
-Always prefer `$(...)` over backticks. Backticks don't nest — you'd need escaping hell for `$(cmd1 $(cmd2))`.
+`$(...)` removes trailing newlines and does not capture stderr by default. Quote the substitution when passing it as a single argument.
 
 ### Quoting: Controlling Word Splitting and Expansion
 
@@ -207,11 +222,9 @@ Always quote variables that might contain spaces: `"$FILENAME"` not `$FILENAME`.
 ```bash
 FILENAME="my file.txt"
 
-# Wrong — word splits on the space, passes two args to rm
-rm $FILENAME
-
-# Correct — treated as one argument
-rm "$FILENAME"
+# Each argument prints in its own brackets. No files are removed.
+printf '<%s>\n' $FILENAME    # <my> then <file.txt>
+printf '<%s>\n' "$FILENAME"  # <my file.txt>
 
 # Single quotes — no expansion at all
 echo '$USER'  # prints literally: $USER
@@ -254,7 +267,11 @@ apt-get update && apt-get install -y nginx && systemctl start nginx
   ]}
 />
 
+In Bash, `false | true` returns zero by default. Run `(set -o pipefail; false | true); echo "$?"` and expect 1. Parentheses keep the setting local. With `pipefail`, Bash uses the **rightmost** nonzero status, or zero if all succeeded.
+
 <InlineCheck id="shell-q7" />
+
+**Exit:** To reproduce a failing deployment, compare `type -a`, the exported variable seen by a fresh program, the actual arguments and the two output destinations. In a script you must also decide which nonzero statuses should stop the job.
 
 ## Hands-On Exercise
 
@@ -267,7 +284,7 @@ apt-get update && apt-get install -y nginx && systemctl start nginx
     {
       step: 1,
       description: "Start a fresh container to simulate the deployment environment.",
-      command: "docker run -it --rm ubuntu:22.04 /bin/bash"
+      command: "docker run -it --rm learn-systems-linux /bin/bash"
     },
     {
       step: 2,
@@ -287,12 +304,12 @@ apt-get update && apt-get install -y nginx && systemctl start nginx
     {
       step: 5,
       description: "Build a 3-stage pipeline: list all running processes, filter for bash, then extract just the process IDs.",
-      command: "ps aux | grep bash | awk '{print $2}'"
+      command: "ps -eo pid=,comm= | grep -E ' bash$' | awk '{print $1}'"
     },
     {
       step: 6,
-      description: "Redirect the pipeline output to a file, and also capture any errors. Then view the file.",
-      command: "ps aux | grep bash | awk '{print $2}' > pids.txt 2>&1 && cat pids.txt"
+      description: "Group the pipeline so the redirects apply to all three stages. The braces require spaces and a final semicolon.",
+      command: "{ ps -eo pid=,comm= | grep -E ' bash$' | awk '{print $1}'; } > pids.txt 2>&1 && cat pids.txt"
     },
     {
       step: 7,
@@ -308,11 +325,11 @@ apt-get update && apt-get install -y nginx && systemctl start nginx
 >
   <ScenarioQuestion
     question="After restoring PATH so ls works again, you discover the deployment still fails because a custom tool at /opt/tools/bin/deploy is not found. What PATH modification would fix this, and where in the system would you put it so the fix persists across shell sessions in this container?"
-    answer="You would prepend /opt/tools/bin to PATH: export PATH=/opt/tools/bin:$PATH. Putting the custom directory at the front ensures it takes precedence over any system binary with the same name. To make it persist across shell sessions, you add that export line to /etc/environment (system-wide, no shell required), /etc/profile (for login shells), or /etc/bash.bashrc (for interactive non-login shells). In a Docker container the most reliable location is /etc/environment or sourced in the entrypoint script — since containers rarely have interactive login shells, ~/.bash_profile would not be read by the deployment runner."
+    answer="For this shell use export PATH=/opt/tools/bin:$PATH if that directory is trusted. In a container configure PATH in the image with ENV or in the runner environment, or invoke the absolute path. An ordinary container startup need not read login profiles or /etc/environment."
   />
   <ScenarioQuestion
-    question="Your monitoring pipeline produces PIDs with ps aux | grep bash | awk '{print $2}'. If you need to send SIGTERM to all of those PIDs at once, which tool bridges the gap between the pipe output (which is stdin) and kill's argument-based interface?"
-    answer="xargs bridges this gap. Commands like kill only accept arguments, not stdin. The pipeline would be: ps aux | grep bash | awk '{print $2}' | xargs kill. xargs converts each line of stdin into an argument to the given command, so it effectively turns the PID list into kill 1234 5678 9012. For safety you can add -r to xargs so it does nothing if stdin is empty, and use pkill -f bash instead of this pipeline when the intent is to signal by name — but xargs is the general-purpose answer whenever you need to feed stdin output as arguments to a command that does not read stdin."
+    question="Your monitoring pipeline prints one numeric PID per line. How would you preview each as a command argument rather than stdin?"
+    answer="Pipe to xargs -r -n1 echo PID. GNU xargs builds argument lists; -n1 takes one input item at a time and -r skips empty input. Do not signal a broad text match: it may include your own shell or a different process."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -325,7 +342,7 @@ apt-get update && apt-get install -y nginx && systemctl start nginx
       {
         id: "shell-02",
         label: "You created a 3-stage pipeline using ps, grep, and awk",
-        hint: "Run: ps aux | grep bash | awk '{print $2}' — you should see process IDs"
+        hint: "Run: ps -eo pid=,comm= | grep -E ' bash$' | awk '{print $1}'"
       },
       {
         id: "shell-03",
@@ -397,27 +414,27 @@ apt-get update && apt-get install -y nginx && systemctl start nginx
 export const quiz = [
   {
     id: 'shell-q1',
-    question: 'You add a custom tool to /opt/tools/bin/ and want it available as a command. You add "export PATH=/opt/tools/bin:$PATH" to ~/.bashrc. After opening a new terminal via SSH, the command is still not found. What is the most likely cause?',
+    question: 'An executable works by absolute path. Only ~/.bashrc adds its directory to PATH. An interactive Bash login reads ~/.bash_profile but the directory is missing. Why?',
     options: [
       'The tool does not have execute permission',
-      'SSH creates a login shell which reads ~/.bash_profile, not ~/.bashrc, so the change never ran',
+      'The login profile did not source ~/.bashrc, so the change never ran',
       'Environment variables cannot be set in ~/.bashrc; they must go in /etc/environment',
       'The PATH change requires a system reboot to take effect',
     ],
     correctIndex: 1,
-    explanation: 'SSH creates a login shell, which reads ~/.bash_profile (or ~/.profile) rather than ~/.bashrc. If ~/.bash_profile does not source ~/.bashrc, your PATH change in ~/.bashrc is never executed. The standard fix is to add "source ~/.bashrc" at the bottom of ~/.bash_profile so both login and non-login shells get the same environment.',
+    explanation: 'Interactive login Bash reads a profile, not automatically ~/.bashrc. Inspect what the profile sources before editing it.'
   },
   {
     id: 'shell-q2',
     question: 'What is the difference between a shell variable (VARNAME=value) and an environment variable (export VARNAME=value)?',
     options: [
       'Shell variables are faster to access; environment variables are stored on disk',
-      'Shell variables exist only in the current shell process; environment variables are inherited by all child processes via fork/exec',
+      'Export marks the variable for inclusion in the environment passed to newly executed programs',
       'Shell variables can hold any type; environment variables can only hold strings',
       'Shell variables are visible to all users; environment variables are private to the current user',
     ],
     correctIndex: 1,
-    explanation: 'A shell variable exists only in the current shell\'s memory and is invisible to any child process. export marks a variable to be included in the environment passed to child processes via exec(). This is why a CI/CD runner tool launched by the shell can see exported variables but not unexported ones.',
+    explanation: 'A forked subshell can see copied shell state. An external program gets the environment supplied at exec, normally built from exported variables.'
   },
   {
     id: 'shell-q3',
@@ -477,7 +494,7 @@ export const quiz = [
       'Always 0 if either command succeeded',
     ],
     correctIndex: 2,
-    explanation: 'By default, a pipeline\'s exit code is the exit code of the last command. This means a failure in cmd1 is silently hidden if cmd2 succeeds. Setting "set -o pipefail" in a script changes this behavior: the pipeline exits with the first non-zero exit code from any stage, making failures visible.',
+    explanation: 'Bash normally uses the last stage. With pipefail it uses the rightmost nonzero status, or zero if all stages succeeded.'
   },
   {
     id: 'shell-q8',

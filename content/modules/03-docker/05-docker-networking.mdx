@@ -13,11 +13,9 @@ tags: ["docker", "networking", "bridge", "DNS", "docker-network", "port-publishi
 
 ## Overview
 
-Your containers need to talk to each other — but you cannot hardcode IP addresses. Container IPs are assigned dynamically by Docker and change every time a container is recreated. If your API container is at `172.18.0.3` today, it might be `172.18.0.4` tomorrow. Hardcoding IPs breaks everything.
+A browser on your laptop reaches an API at `localhost:8080`. Your Node worker in a second container gets connection refused at exactly that URL. Before changing firewall rules, ask: **whose localhost?** Loopback always points back into the caller’s own network namespace. The worker just dialed itself.
 
-Docker networking solves this with a custom DNS system: containers on the same network can resolve each other by **service name**. When your web container needs to call the API, it connects to `http://api:3000` — and Docker's embedded DNS server resolves `api` to the current container's IP automatically.
-
-This lesson bridges directly to the networking fundamentals from Phase 2. The same concepts — bridges, DNS resolution, IP routing — apply here. Docker just handles the plumbing.
+On a user-created bridge, Docker provides **DNS** (name-to-address lookup) for connected containers. The worker can call `http://api:3000`. The name stays useful even if replacement changes the API’s IP. The two callers use different destination ports because only the browser goes through a host mapping.
 
 ## How It Works
 
@@ -28,7 +26,7 @@ Docker supports several network drivers, each with a different isolation model:
 | Driver | Description | Use Case |
 |--------|-------------|----------|
 | `bridge` | Software bridge on the host, containers get private IPs | Default for single-host container communication |
-| `host` | Container shares the host's network namespace, no isolation | Performance-critical apps where network overhead matters |
+| `host` | On native Linux, shares the host network namespace | Performance-critical apps where network overhead matters |
 | `none` | No network interface (except loopback) | Maximum isolation — container cannot reach anything |
 | `overlay` | Multi-host networking for Docker Swarm clusters | Distributed deployments across multiple Docker hosts |
 
@@ -37,36 +35,16 @@ For single-host development and most production deployments, `bridge` is what yo
 <Callout type="deep-dive" title="Bridge Networks Are Virtual Linux Switches">
 In the networking module, you learned that a switch forwards Ethernet frames based on a MAC address table. When Docker creates a bridge network, it creates a **Linux bridge interface** on the host — effectively a virtual switch running in the kernel.
 
-Run `ip link show` on your host after creating a Docker network and you will see entries like `docker0` (the default bridge) and `br-xxxxxxxx` (custom bridges). These ARE the virtual switches for your containers. Each container gets a virtual Ethernet pair (`veth`): one end lives in the container, the other connects to the bridge on the host. The bridge routes frames between containers exactly as a physical switch would route frames between hosts.
+On a native, rootful Linux Engine, `ip link show` commonly lists `docker0` (default bridge) and `br-…` (custom bridges). Each bridge attachment uses a virtual Ethernet cable (`veth` pair), one end inside the container and one on the switch. It forwards frames by MAC address. On Docker Desktop this plumbing lives inside the Linux VM, not on your Mac or Windows interfaces.
 </Callout>
 
 <InlineCheck id="dnet-q5" />
 
 ### Default Bridge vs Custom Bridge
 
-Docker provides a default bridge network named `bridge` that all containers join unless you specify otherwise. **The default bridge has a critical limitation: containers cannot resolve each other by name.** They must use IP addresses.
+With ordinary `docker run` and no network flag, containers join the built-in `bridge`. They can normally talk by IP there, but Docker does not automatically register their names for peers. External DNS can still work.
 
-Custom bridge networks enable **container name DNS resolution**. This single difference makes custom bridges necessary for multi-container applications.
-
-```
-Default Bridge Network (docker0)
-┌──────────────────────────────────────────────┐
-│  container: app1             container: app2  │
-│  IP: 172.17.0.2              IP: 172.17.0.3   │
-│  ─────────────────────────────────────────── │
-│  No DNS: app2 cannot be resolved by name      │
-│  Must use: curl http://172.17.0.3:3000        │
-└──────────────────────────────────────────────┘
-
-Custom Bridge Network (br-abc123)
-┌──────────────────────────────────────────────┐
-│  container: api              container: web   │
-│  IP: 172.18.0.2              IP: 172.18.0.3   │
-│  ─────────────────────────────────────────── │
-│  DNS enabled: web resolves "api" → 172.18.0.2 │
-│  Works: curl http://api:3000/health           │
-└──────────────────────────────────────────────┘
-```
+Compare two clients calling a container named api. On the built-in bridge, a lookup for api can fail **before a TCP connection is attempted**. On a shared user-defined bridge, Docker supplies the address. A successful ping still does not prove an HTTP server is running; the examples below use sleeping containers.
 
 <TerminalBlock
   title="Default bridge — no name resolution"
@@ -110,7 +88,7 @@ Custom Bridge Network (br-abc123)
 
 Docker embeds a DNS server inside each custom bridge network at the fixed IP `127.0.0.11`. When a container on a custom network performs a DNS lookup (e.g., `curl http://api:3000`), the lookup goes to `127.0.0.11` first. Docker's DNS responds with the current IP of the container named `api`.
 
-In the DNS lesson from Phase 3, you learned about resolution chains — stub resolvers, recursive resolvers, authoritative servers. Docker's embedded DNS is a **local resolver** sitting at `127.0.0.11`. It is authoritative for container names on the same network and forwards everything else upstream.
+The local resolver forwards external lookups upstream. A fresh answer does not repair an existing TCP connection; after replacement the client may need to reconnect and resolve the name again.
 
 <TerminalBlock
   title="Inspect Docker's embedded DNS"
@@ -131,20 +109,20 @@ In the DNS lesson from Phase 3, you learned about resolution chains — stub res
 
 ### Port Publishing
 
-Containers on a bridge network have private IPs not accessible from the host. To expose a container's port to the host (and the outside world), you must **publish** it with `-p`:
+**Publishing** creates a host address and port that forward to a container port. It is not required for ordinary peer traffic on the same bridge. Native Linux hosts can often reach bridge IPs directly; Docker Desktop normally needs publishing for laptop access because the bridge is inside a VM. Other machines need a permitted route or forwarding path. Host firewall rules and Docker configuration matter.
 
 ```bash
-# Map host port 8080 to container port 3000
+# By default binds broadly, potentially exposing the service to other machines
 docker run -p 8080:3000 myimage
 
-# Map to a specific host IP (useful when host has multiple interfaces)
+# For local testing, bind just the IPv4 loopback address on the host
 docker run -p 127.0.0.1:8080:3000 myimage
 
 # Assign a random host port
 docker run -P myimage
 ```
 
-`EXPOSE` in a Dockerfile is documentation only. It does not publish any port. The `-p` flag at `docker run` time is what actually opens the host port.
+`EXPOSE` records metadata; it does not create a listener or publish a port. For `127.0.0.1:8080:3000`, connect to `127.0.0.1:8080` on the host. Inside the container listen on `0.0.0.0:3000` (all IPv4 interfaces), not only container loopback.
 
 <Callout type="tip" title="Use -P for Quick Local Testing">
 `docker run -P myimage` publishes all EXPOSEd ports to random high-numbered host ports. Run `docker ps` to see the assigned ports. Useful for quickly spinning up a container when you do not care which host port it lands on.
@@ -152,24 +130,22 @@ docker run -P myimage
 
 ### Network Isolation
 
-Containers on different networks cannot communicate, even if they are on the same Docker host. This is the primary security mechanism for multi-service applications — your database container should not be reachable by anyone except your API container.
+Assume the usual Docker bridge firewall rules, no extra routes or proxies, and no published database port. Put web only on frontend-net and db only on backend-net. **One API container** joins both. Think about which address the caller needs at each step. Does web ever send a database packet?
 
-```
-Network Isolation
-┌──────────────────────┐    ┌──────────────────────┐
-│  frontend-net        │    │  backend-net          │
-│  ┌──────┐ ┌──────┐   │    │  ┌──────┐ ┌──────┐   │
-│  │ web  │ │ api  │   │    │  │ api  │ │ db   │   │
-│  └──────┘ └──────┘   │    │  └──────┘ └──────┘   │
-│  web can reach api   │    │  api can reach db     │
-└──────────────────────┘    └──────────────────────┘
-                  web cannot reach db directly
-```
+<Walkthrough title="One API, two network interfaces" steps={[
+  {label: 'Attach once', value: 'frontend-net: web, api', detail: 'The API has address 172.18.0.2 on this example network. Web can resolve api there.'},
+  {label: 'Attach again', value: 'backend-net: api, db', detail: 'docker network connect backend-net api gives that same container another interface, here 172.19.0.2. Its ID and running process do not change.'},
+  {label: 'Receive HTTP', value: 'web calls api:3000', detail: 'The web process opens a connection to 172.18.0.2:3000. The API receives a request for an order.'},
+  {label: 'Query database', value: 'api calls db:5432', detail: 'API code opens a separate database connection via its backend interface. It reads the rows and sends an HTTP response over the first connection.'},
+  {label: 'Try from web', value: 'web looks up db', detail: 'Web has no shared network with db, so Docker does not advertise db to it. Default bridge rules also restrict direct traffic between the networks.'}
+]} />
 
-A container can be connected to **multiple networks simultaneously**. In the diagram above, the API container is on both `frontend-net` (to receive requests from `web`) and `backend-net` (to query `db`). This is the standard multi-tier architecture pattern in Docker Compose.
+Web never needs database credentials. The API is not automatically a router. Publishing the database port or adding another forwarding path can change reachability, so still require database authentication. A failed name lookup alone tests naming, not packet filtering.
+
+<InlineCheck id="dnet-q7" />
 
 <TerminalBlock
-  title="Network isolation — different networks cannot talk"
+  title="Network isolation — no shared name on distinct bridges"
   lines={[
     { type: 'command', content: 'docker network create net-a && docker network create net-b' },
     { type: 'comment', content: 'Each container is on a different network' },
@@ -177,7 +153,7 @@ A container can be connected to **multiple networks simultaneously**. In the dia
     { type: 'output', content: 'a1b2c3d4e5f6...' },
     { type: 'command', content: 'docker run -d --name container-b --network net-b node:20-alpine sleep infinity' },
     { type: 'output', content: 'b2c3d4e5f6a7...' },
-    { type: 'comment', content: 'container-a cannot reach container-b — different networks' },
+    { type: 'comment', content: 'Test lookup from container-a; a name failure does not test IP connectivity' },
     { type: 'command', content: 'docker exec container-a ping -c 1 container-b 2>&1 | head -2' },
     { type: 'output', content: 'ping: bad address "container-b"' },
     { type: 'comment', content: 'Clean up' },
@@ -192,7 +168,7 @@ A container can be connected to **multiple networks simultaneously**. In the dia
 <ExerciseCard
   title="Connect Frontend and API Services with Custom Networking"
   difficulty="Intermediate"
-  scenario="You are setting up a two-service application: a Node.js API and an nginx frontend that proxies to it. The services need to communicate by service name — not by IP address. You will create a custom bridge network, start both services on it, verify DNS resolution works, and confirm that containers on the default bridge cannot resolve names."
+  scenario="You are setting up a two-service application: a Node.js API and an Alpine container acting as a frontend client. The services need to communicate by service name — not by IP address. You will create a custom bridge network, start both services on it, verify DNS resolution works, and confirm that containers on the default bridge cannot resolve names."
   objective="By the end of this exercise, you will be able to create custom Docker networks, connect containers to them, demonstrate container-to-container DNS resolution by name, and use docker network inspect to analyze network topology."
   steps={[
     {
@@ -203,7 +179,7 @@ A container can be connected to **multiple networks simultaneously**. In the dia
     {
       step: 2,
       description: "Start the API container on the custom network. Use the progressive app image approach — run directly from node:20-alpine with an inline server.",
-      command: "docker run -d --name api --network appnet -p 3000:3000 node:20-alpine sh -c 'node -e \"const e=require(\\\"http\\\"),s=e.createServer((_,r)=>{r.writeHead(200,{\\\"Content-Type\\\":\\\"application/json\\\"});r.end(JSON.stringify({status:\\\"healthy\\\",service:\\\"api\\\"}))});s.listen(3000,()=>console.log(\\\"API up\\\"))\"'"
+      command: "docker run -d --name api --network appnet -p 127.0.0.1:3000:3000 node:20-alpine sh -c 'node -e \"const e=require(\\\"http\\\"),s=e.createServer((_,r)=>{r.writeHead(200,{\\\"Content-Type\\\":\\\"application/json\\\"});r.end(JSON.stringify({status:\\\"healthy\\\",service:\\\"api\\\"}))});s.listen(3000,()=>console.log(\\\"API up\\\"))\"'"
     },
     {
       step: 3,
@@ -212,7 +188,7 @@ A container can be connected to **multiple networks simultaneously**. In the dia
     },
     {
       step: 4,
-      description: "From inside the web container, resolve the api container by name using curl. The DNS name 'api' should resolve to the API container's IP.",
+      description: "Install curl for the client and request the API by name. Compare with curl http://127.0.0.1:3000/ on the host. Only the host request uses the published port.",
       command: "docker exec web sh -c 'apk add --no-cache curl -q && curl -s http://api:3000/'"
     },
     {
@@ -227,8 +203,8 @@ A container can be connected to **multiple networks simultaneously**. In the dia
     },
     {
       step: 7,
-      description: "Check the DNS resolver inside the web container.",
-      command: "docker exec web cat /etc/resolv.conf"
+      description: "Check the DNS resolver inside web. Run the verifier before cleanup: it checks the two appnet members, the request by name and the localhost binding.",
+      command: "docker exec web cat /etc/resolv.conf && bash docker/app/verify-networking.sh"
     },
     {
       step: 8,
@@ -238,12 +214,12 @@ A container can be connected to **multiple networks simultaneously**. In the dia
   ]}
 >
   <ScenarioQuestion
-    question="You ran docker exec web curl -s http://api:3000/ and got a valid JSON response. Then you ran the same curl from plain2, which is on the default bridge, and got 'ping: bad address'. Both containers are on the same Docker host. Why can plain2 not reach the api container even though they share the same physical host?"
-    answer="Network reachability in Docker is determined by which Docker network a container is attached to, not which physical host it is on. The api container is on 'appnet' — a custom bridge with its own private subnet and Docker's embedded DNS at 127.0.0.11. That DNS resolver only knows about containers connected to the same network. plain2 is on the default bridge (docker0), which uses a different subnet and has no embedded DNS at all. When plain2 tries to resolve 'api', there is no DNS server to answer, so the lookup fails immediately. Even if you tried to reach api by its IP address, the two bridge networks are separate L2 segments — packets from plain2 are not routed to the appnet subnet. They are isolated by design."
+    question="Web resolves api on appnet. Why might ping api from plain2 on the built-in bridge report bad address despite sharing a physical host?"
+    answer="The built-in bridge does not automatically resolve peer names and plain2 does not share appnet. A lookup failure happens before a packet is sent to api. It does not test whether another route such as the published port works."
   />
   <ScenarioQuestion
-    question="You inspect the appnet network and see both 'api' and 'web' containers listed with IPs 172.18.0.2 and 172.18.0.3. Tomorrow you do docker rm -f api and docker run --name api --network appnet ... to recreate it. The web container immediately starts failing its curl to http://api:3000/. But when you exec into web and run nslookup api, it resolves correctly. What is happening and how do you confirm the issue?"
-    answer="The DNS resolution itself is working — Docker's embedded DNS at 127.0.0.11 has updated and correctly maps 'api' to the new container's IP. The problem is almost certainly in the application layer: the web container or its proxy has cached the old IP address from the previous api container at the TCP connection or application level, and is still attempting to connect to 172.18.0.2 (or whatever the old IP was) rather than re-resolving. Confirm by running docker exec web curl -s http://api:3000/ directly — if that works but the application-level proxy does not, the cache is in the proxy or application, not in Docker's DNS. The fix depends on the proxy: for nginx, run nginx -s reload inside the web container to clear upstream connection state."
+    question="After replacing api, nslookup api inside web shows the new IP but requests fail. How can you distinguish a stale proxy connection from an API that is not ready?"
+    answer="Try a fresh docker exec web curl -v http://api:3000/ and compare the destination with the DNS result. If it fails too, inspect API logs, listener address and readiness. If it succeeds but the proxy still contacts the old address, investigate its connection pool and DNS refresh policy."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -260,7 +236,7 @@ A container can be connected to **multiple networks simultaneously**. In the dia
       },
       {
         id: "net-03",
-        label: "Containers on the default bridge CANNOT resolve each other by name",
+        label: "You compared built-in bridge name lookup with the custom network",
         hint: "Run: docker exec plain2 ping -c 1 plain1 — you should see 'bad address \"plain1\"'. This confirms the default bridge does not have embedded DNS."
       },
       {
@@ -309,9 +285,9 @@ A container can be connected to **multiple networks simultaneously**. In the dia
         { command: "Bridge network", description: "Virtual switch on the host — containers get private IPs and can communicate through the bridge" },
         { command: "Custom bridge", description: "User-created bridge network — enables container DNS resolution by name (unlike the default bridge)" },
         { command: "Docker DNS (127.0.0.11)", description: "Embedded DNS resolver on custom networks — resolves container names to current IPs automatically" },
-        { command: "Port publishing (-p)", description: "Maps a host port to a container port — required to make a container port accessible from outside Docker" },
-        { command: "EXPOSE", description: "Dockerfile instruction — documentation only, does NOT publish ports. -p flag at runtime is required." },
-        { command: "Network isolation", description: "Containers on different networks cannot communicate — use separate networks for security boundaries" }
+        { command: "Port publishing (-p)", description: "Maps a host port to a container port — provides a stable host endpoint" },
+        { command: "EXPOSE", description: "Dockerfile instruction — documentation only, does NOT publish ports. -P can publish these ports." },
+        { command: "Network isolation", description: "Separate bridges restrict direct traffic by default; check published paths too" }
       ]
     }
   ]}
@@ -328,7 +304,7 @@ export const quiz = [
       "The default bridge uses UDP instead of TCP for container-to-container traffic"
     ],
     correctIndex: 1,
-    explanation: "The default bridge network (docker0) does not include Docker's embedded DNS, so containers cannot resolve each other by name. Custom bridge networks activate the embedded DNS server at 127.0.0.11, which resolves container names to their current IPs. This is the primary reason custom bridges are required for multi-container applications.",
+    explanation: "The built-in bridge lacks automatic peer-name resolution. User-defined bridges provide it via Docker DNS. This does not disable external DNS on the built-in bridge.",
   },
   {
     id: "dnet-q2",
@@ -344,7 +320,7 @@ export const quiz = [
   },
   {
     id: "dnet-q3",
-    question: "Container IPs change every time a container is recreated. How does a web container reliably connect to an API container despite this?",
+    question: "An API container may receive a new IP when recreated. How should web connect on the same user-defined bridge?",
     options: [
       "The web container stores the API container's IP in an environment variable set at deploy time",
       "Docker statically assigns the same IP to containers with the same name across restarts",
@@ -356,19 +332,19 @@ export const quiz = [
   },
   {
     id: "dnet-q4",
-    question: "Two containers on different Docker bridge networks are running on the same host. Can they communicate with each other?",
+    question: "Two containers share a Linux host but are on separate Docker bridges. With default filtering and no published ports, extra routes or proxies, can they connect directly across those bridges?",
     options: [
       "Yes, all containers on the same Docker host share a common L2 network by default",
       "Yes, but only if both containers have published ports on the same host IP",
-      "No, containers on different networks are isolated from each other even on the same host",
+      "No, default Docker filtering restricts direct traffic between separate bridges",
       "No, but you can enable cross-network communication by setting --privileged on one container"
     ],
     correctIndex: 2,
-    explanation: "Different Docker bridge networks are separate L2 segments with their own subnets. Containers on different networks cannot reach each other directly — there is no routing between them. This isolation is intentional and is how you implement network security boundaries (e.g., the database network should not be reachable by the web frontend).",
+    explanation: "Being on the same machine does not override bridge isolation rules. Joining a shared network or explicitly publishing a port can change the available paths.",
   },
   {
     id: "dnet-q5",
-    question: "Which Docker network driver would you use if you want a container to share the host's network namespace with no port translation overhead?",
+    question: "On native Linux, which Docker network driver would you use if you want a container to share the host's network namespace with no port translation overhead?",
     options: [
       "bridge",
       "none",
@@ -392,15 +368,15 @@ export const quiz = [
   },
   {
     id: "dnet-q7",
-    question: "You need the API container to receive requests from the web container AND to query the database. How would you architect the networks?",
+    question: "Web must call api, and api must query db. Which topology avoids sharing a network between web and db without custom firewall rules?",
     options: [
       "Put all three containers on one network so they can all talk to each other",
-      "Create two networks: connect web and api to frontend-net, connect api and db to backend-net; the API bridges both networks",
+      "Create two networks: connect web and api to frontend-net, connect api and db to backend-net; one API joins both networks",
       "Use the host network driver so all containers share the same IP address",
       "Create one network and use firewall rules to prevent web from reaching db"
     ],
     correctIndex: 1,
-    explanation: "A container can belong to multiple networks simultaneously. By putting web and api on frontend-net and api and db on backend-net, the web container can reach the api but cannot reach the db at all. The api can reach both. This multi-network pattern is the standard approach for implementing network security tiers in Docker.",
+    explanation: "One API has two network attachments and makes its own database connection. Web and db have no shared bridge, and the API does not automatically forward packets between them.",
   },
   {
     id: "dnet-q8",

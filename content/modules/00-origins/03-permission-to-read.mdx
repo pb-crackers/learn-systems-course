@@ -4,10 +4,10 @@ description: "Give the evaluator a file-backed name, exchange a real reader for 
 module: "Origins"
 moduleSlug: "00-origins"
 lessonSlug: "03-permission-to-read"
-order: 3
+order: 9
 difficulty: "Foundation"
 estimatedMinutes: 6
-prerequisites: ["00-origins/02-why-fourteen"]
+prerequisites: ["00-origins/08-evaluation"]
 tags: ["Blood", "needs", "provide", "effects", "filesystem", "permissions", "TypeScript"]
 ---
 
@@ -20,7 +20,9 @@ Your calculator is going into a report generator. Someone wants `size + 2` to me
 
 The [parser](/modules/00-origins/02-why-fourteen) already knows how to build `Add(Name(size), Number(2))`. Keep it unchanged. When evaluation reaches `size`, the evaluator asks a lookup function for a number. That function can choose to consult a file. Reading is an **effect**: it observes something outside the calculation, something that could change even if the expression stays the same.
 
-Start with the memory reader. Before changing to **File denied**, predict whether the evaluator will add two to zero, add two to the last good value, or stop.
+A **reader** is the function we give the calculator to obtain text. One version looks in an in-memory table. Another asks the operating system for a file. The downward arrow is the request; the upward arrow is the outcome. The characters `\n` stand for a newline removed before converting the text into a number.
+
+Start with **Memory**, where the text represents 50, then try **File allowed**, where it represents 20. Before changing to **File denied**, predict whether the evaluator will add two to zero, add two to the last good value, or stop.
 
 <ReaderBoundary />
 
@@ -53,7 +55,7 @@ Now remove one step. You want an unknown name to fail *without even trying a rea
 
 ## Compare Blood's service boundary
 
-A language can make dependencies visible in a function declaration. Read the [Blood project's own example](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/README.md#L64-L80) at revision `0e9bfe3`. The two lines to find are the function signature and the block inside its test:
+A **service** is an interface the program can ask for help, such as reading a file. A **provider** is the implementation that answers. Read these two lines from [Blood's example](https://github.com/anomalyco/blood/blob/0e9bfe308184df8f574a6182f869492487d94b07/README.md#L64-L80) as “the function needs a filesystem” and “the test provides an in-memory one.” `u64` describes the result: an unsigned 64-bit integer.
 
 ```text
 fn page_size() -> u64 needs { std.sys.Fs }
@@ -81,7 +83,7 @@ Suppose you run formulas supplied by strangers. Our grammar has no JavaScript ca
 <ExerciseCard
   title="Give one name a controlled reader"
   difficulty="Foundation"
-  scenario="Part 3 of 3. Continue origins.mts in Node.js 24. The part 2 download includes the scanner, parser, evaluator and tests. No real files or permission changes are needed."
+  scenario="Calculator part 4 of 4. Continue origins.mts in Node.js 24 or newer. The evaluation lesson's part 3 download includes the scanner, parser, evaluator and tests. No real files or permission changes are needed."
   objective="Predict the result of size + 2 for readers returning 50, returning 0 and throwing Denied. Prove that an unknown name never calls the reader."
   steps={[
     { step: 1, description: "Append ReadText and pageSize from this lesson. Write run(source, read) to parse the source and pass a lookup to evaluate. Return pageSize(read) only for size; return undefined for any other name." },
@@ -97,7 +99,7 @@ Suppose you run formulas supplied by strangers. Our grammar has no JavaScript ca
   ]} />
 </ExerciseCard>
 
-<LabSource part={3} />
+<LabSource part={4} />
 
 ## Take it beyond files
 
@@ -115,7 +117,7 @@ export const quiz = [
   },
   {
     id: 'origins-access-provider',
-    question: 'In the pinned Blood example, what makes the test read its in-memory file?',
+    question: 'In Blood, page_size declares needs { std.sys.Fs }. Its test wraps the call in provide { std.sys.MemFs }. Why does it read from memory?',
     options: ['The provide block selects MemFs for the service', 'The u64 return type prevents disk reads', 'The needs clause grants kernel access', 'The fallback value creates a file'],
     correctIndex: 0,
     explanation: 'The declaration names a required service. The block supplies its memory implementation, which the test seeds with text before calling the function.'
@@ -129,7 +131,7 @@ export const quiz = [
   },
   {
     id: 'origins-access-default',
-    question: 'A settings file contains only spaces. Compare the pinned Blood page_size example with our strict TypeScript pageSize.',
+    question: 'A settings file contains only spaces. The Blood example uses a fallback of 25 on parse failure; our TypeScript reader requires digits after trimming. What happens?',
     options: ['Both return 0', 'Both return 25', 'Blood rejects the file and TypeScript returns 0', 'Blood falls back to 25 and TypeScript reports invalid input'],
     correctIndex: 3,
     explanation: 'Trimming leaves no digits. The example supplies a parse fallback, whereas our explicit spelling check rejects empty text before returning a number.'

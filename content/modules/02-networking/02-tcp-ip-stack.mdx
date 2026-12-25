@@ -13,36 +13,22 @@ tags: ["tcp-ip", "layers", "encapsulation", "IP-addressing", "subnets", "TCP", "
 
 ## Overview
 
-Your API is timing out — is it a DNS problem, a routing issue, or is TCP retransmission burning time? Understanding the TCP/IP stack tells you which layer to investigate. The stack is not just theory — every network tool you will use (curl, ss, tcpdump, ping) operates at a specific layer, and knowing which layer explains what the tool can and cannot see.
-
-This lesson explains the four layers of the TCP/IP model, how data is encapsulated as it moves down the stack, how IP addressing and subnets determine whether two hosts are on the same network, and how TCP delivers data reliably while UDP delivers it fast.
+An IP packet reaches your server. Does Python receive a packet, a complete HTTP request, or just some bytes? To answer, separate the work done by the network, the operating system and the application. Recall that an Ethernet frame carries an IP packet to the next hop.
 
 ## How It Works
 
 ### The Four Layers
 
-The TCP/IP model organizes networking into four distinct layers. Each layer has a specific job and communicates only with the layers immediately above and below it.
+The **TCP/IP stack** is a model of four cooperating jobs. Follow a small, unencrypted HTTP request over an already open TCP connection. Both machines share an Ethernet network; the client already knows the server IP. Watch how the destination becomes more specific at each layer on receipt.
 
-```
-TCP/IP Four-Layer Model
-┌─────────────────────────────────────────────────────────────────────┐
-│                    Application Layer (Layer 4)                      │
-│  What your program sees — application-specific protocols            │
-│  Examples: HTTP, HTTPS, DNS, SSH, SMTP, FTP, WebSocket             │
-├─────────────────────────────────────────────────────────────────────┤
-│                    Transport Layer (Layer 3)                         │
-│  End-to-end delivery between processes — ports identify the service │
-│  Protocols: TCP (reliable), UDP (fast)                              │
-├─────────────────────────────────────────────────────────────────────┤
-│                    Internet Layer (Layer 2)                          │
-│  Host-to-host routing across networks — IP addresses                │
-│  Protocols: IP (IPv4/IPv6), ICMP (ping), BGP, OSPF                 │
-├─────────────────────────────────────────────────────────────────────┤
-│                    Link Layer (Layer 1)                              │
-│  Physical transmission on one network segment — MAC addresses       │
-│  Protocols: Ethernet, Wi-Fi (802.11), ARP                          │
-└─────────────────────────────────────────────────────────────────────┘
-```
+<Walkthrough title="Which code gets the request?" steps={[
+  {label: 'Link', value: 'Ethernet → server MAC', detail: 'The network interface accepts a frame addressed to it. The type field identifies an IPv4 packet inside.'},
+  {label: 'Internet', value: '10.0.0.20 → 10.0.0.10', detail: 'IP handles routing. Here the destination belongs to this server, so the kernel uses the protocol field to pass the contents to TCP.'},
+  {label: 'Transport', value: 'TCP 51000 → 8080', detail: 'Ports are numbered transport endpoints. TCP matches both addresses and ports to a socket, the operating system object a program reads and writes. It orders the bytes.'},
+  {label: 'Application', value: 'GET /health HTTP/1.1', detail: 'A web server reads the byte stream from that socket and parses the request line, headers and any body before invoking a handler.'}
+]} />
+
+Only the application interprets `/health`. A TCP connection can succeed even when no such route exists in your framework.
 
 Each layer adds its own header (and sometimes trailer) when sending data down the stack. This is **encapsulation**. When receiving, each layer strips its header and passes the payload up.
 
@@ -50,42 +36,16 @@ Each layer adds its own header (and sometimes trailer) when sending data down th
 
 ### Encapsulation: How Data Gets Wrapped
 
-When your web browser fetches a page, the data travels down the stack on the sending side and back up the stack on the receiving side:
+On send, reverse the order. Suppose the HTTP bytes fit into one TCP unit (a **segment**). We’ll use minimum TCP and IPv4 headers, no extra options or Ethernet tags. Predict the size of the IP packet before adding Ethernet.
 
-```
-Encapsulation Flow (sending)
+<Walkthrough title="Counting 100 request bytes on the wire" steps={[
+  {label: 'Request', value: '100 bytes', detail: 'The application supplies these bytes, including the HTTP headers.'},
+  {label: 'Segment', value: '100 + 20 = 120', detail: 'TCP adds ports, byte positions and other control information.'},
+  {label: 'Packet', value: '120 + 20 = 140', detail: 'IPv4 adds routing information. This is the length reported in its Total Length field.'},
+  {label: 'Frame', value: '140 + 14 + 4 = 158', detail: 'Ethernet surrounds the packet with a header and error check. This count excludes synchronization signals and gaps between frames.'}
+]} />
 
-Application data: "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
-        │
-        ▼  Transport layer adds TCP header
-┌──────────────┬──────────────────────────────────────────────────────┐
-│  TCP Header  │  Application Data                                    │
-│ src_port:    │  "GET / HTTP/1.1..."                                  │
-│ 54321        │                                                      │
-│ dst_port: 80 │                          ← TCP Segment               │
-│ seq: 1000    │                                                      │
-│ ack: 0       │                                                      │
-└──────────────┴──────────────────────────────────────────────────────┘
-        │
-        ▼  Internet layer adds IP header
-┌───────────┬──────────────┬──────────────────────────────────────────┐
-│ IP Header │  TCP Header  │  Application Data                        │
-│ src:      │ src_port:    │  "GET / HTTP/1.1..."  ← IP Packet        │
-│ 10.0.0.5  │ 54321        │                                          │
-│ dst:      │ dst_port: 80 │                                          │
-│ 93.184.   │              │                                          │
-│ 216.34    │              │                                          │
-└───────────┴──────────────┴──────────────────────────────────────────┘
-        │
-        ▼  Link layer adds Ethernet header + FCS
-┌──────────┬───────────┬──────────────┬───────────────────────┬─────┐
-│ Eth Hdr  │ IP Header │  TCP Header  │  Application Data     │ FCS │
-│ src MAC  │ src IP    │ src_port:    │  "GET / HTTP/1.1..."  │     │
-│ dst MAC  │ dst IP    │ 54321        │     ← Ethernet Frame  │     │
-└──────────┴───────────┴──────────────┴───────────────────────┴─────┘
-```
-
-On the receiving side, each layer strips its header and passes the payload up. The web server's application never sees the IP header or the Ethernet frame — those are transparent to the HTTP layer.
+The receiving program still gets 100 bytes in total. It might read 40 now and 60 later, or get bytes from another request in the same read. **TCP preserves byte order, not message boundaries.** HTTP supplies the rules for finding the end of a message.
 
 <InlineCheck id="tcp-q6" />
 
@@ -118,19 +78,9 @@ Broadcast:    192.168.1.255
 | /24  | 255.255.255.0   | 254   | Typical office/home subnet |
 | /30  | 255.255.255.252 | 2     | Point-to-point router links |
 
-**Same subnet or not?** To determine if two IPs are on the same subnet, apply the subnet mask to both addresses:
+**Same subnet or not?** A bitwise AND keeps address bits where the mask has a 1 and zeros the rest. With `/24`, `192.168.1.100` and `192.168.1.200` both become `192.168.1.0`. `10.0.0.1` becomes `10.0.0.0` instead. With ordinary connected and default routes, only the last case needs a gateway.
 
-```
-Is 192.168.1.100/24 on the same subnet as 192.168.1.200/24?
-  192.168.1.100  AND  255.255.255.0  =  192.168.1.0  ✓ same network
-  192.168.1.200  AND  255.255.255.0  =  192.168.1.0  ✓ same network
-  → YES, same subnet → can communicate directly via layer 2
-
-Is 192.168.1.100/24 on the same subnet as 10.0.0.1/24?
-  192.168.1.100  AND  255.255.255.0  =  192.168.1.0
-  10.0.0.1       AND  255.255.255.0  =  10.0.0.0
-  → NO, different subnets → must go via router
-```
+Now change just the prefix to `/25`. Does `.200` still count as local to `.100`? The mask ends in `10000000` (128). The last bytes `01100100` (100) and `11001000` (200) now contribute different leading bits. Their network addresses end in `.0` and `.128`. Matching three decimal numbers was a shortcut for `/24`, not a general rule.
 
 **Private address ranges** (RFC 1918 — not routable on the public internet):
 
@@ -146,54 +96,42 @@ Is 192.168.1.100/24 on the same subnet as 10.0.0.1/24?
 
 **TCP (Transmission Control Protocol)** provides reliable, ordered, connection-oriented data delivery. Before any data is exchanged, TCP establishes a connection via the **three-way handshake**:
 
-```
-TCP Three-Way Handshake
-                    Client                    Server
-                      │                         │
-          SYN ────────►│  seq=1000               │
-          (I want      │  "I want to connect,    │
-          to connect)  │   my seq starts at 1000"│
-                       │                         │
-                       │◄──────── SYN-ACK        │  seq=5000, ack=1001
-                       │  "OK, connect accepted, │
-                       │   my seq starts at 5000,│
-                       │   I got your byte 1000" │
-                       │                         │
-          ACK ─────────►  ack=5001               │
-          (Confirmed)  │  "Got your byte 5000"   │
-                       │                         │
-          DATA ────────►  "GET / HTTP/1.1..."    │
-                       │                         │
-```
+In the ordinary handshake below, SYN starts a direction of the stream. ACK says which sequence number the receiver expects next. Each side picks its own starting number. Predict the next number after five data bytes.
 
-After the handshake, both sides have established **sequence numbers** — a 32-bit counter that tracks how many bytes have been sent. This enables:
+<Walkthrough title="Opening a connection and sending hello" steps={[
+  {label: 'Client starts', value: 'SYN seq=100', detail: 'The client asks to open a connection. SYN consumes one sequence number even with no data.'},
+  {label: 'Server answers', value: 'SYN-ACK seq=700 ack=101', detail: 'The listening server acknowledges the client start and announces its own starting point.'},
+  {label: 'Client confirms', value: 'ACK seq=101 ack=701', detail: 'The final acknowledgment confirms the server start. A pure ACK consumes no sequence number.'},
+  {label: 'Client sends', value: 'hello: positions 101–105', detail: 'Each of these five ASCII bytes occupies one position in the client stream.'},
+  {label: 'Server confirms', value: 'ACK=106', detail: 'The receiver now expects 106. One cumulative acknowledgment covers all five bytes.'}
+]} />
 
-- **Acknowledgments:** The receiver confirms each byte it receives. `ACK=5001` means "I've received everything up to byte 5000, send me byte 5001 next."
+A TCP acknowledgment tells you the receiving TCP stack got the bytes. It doesn’t say the application processed them or committed a transaction. The 32-bit sequence numbers wrap around. TCP also provides:
 - **Retransmission:** If the sender doesn't receive an ACK within a timeout period, it retransmits the unacknowledged data. This is why TCP is reliable — data will eventually be delivered or the connection will fail.
 - **Ordered delivery:** Segments can arrive out of order (different routing paths). TCP buffers them and delivers them in order to the application.
 - **Flow control (windowing):** The receiver advertises a **window size** — how many bytes it can buffer. The sender won't send more than the window allows, preventing buffer overflow at the receiver.
 
-**Connection teardown** is a four-way exchange:
+**Connection teardown:** FIN closes one sending direction. A common close looks like this (some messages can combine):
 ```
 Client sends FIN → Server acknowledges → Server sends FIN → Client acknowledges
 ```
-After teardown, the connection enters TIME_WAIT for 2x MSL (Maximum Segment Lifetime, typically 60-120 seconds) to handle any delayed packets from the closed connection.
+The active closer normally waits in TIME_WAIT for twice the maximum segment lifetime so it can acknowledge repeated FINs and avoid confusing delayed segments with a new connection.
 
 <Callout type="deep-dive" title="TCP Congestion Control">
 Beyond flow control (receiver-side), TCP implements **congestion control** to avoid overwhelming the network itself (not just the receiver).
 
-**Slow start:** A new TCP connection starts by sending a small number of segments (initially 1 MSS — Maximum Segment Size, usually 1460 bytes for Ethernet). Each ACK increases the congestion window exponentially until either packet loss is detected or a threshold (ssthresh) is reached.
+**Slow start:** A sender might initially allow ten full segments in flight. MSS (maximum segment size) is the maximum TCP data per segment, often 1460 bytes with a 1500-byte packet limit and minimum IPv4/TCP headers. As acknowledgments arrive, the allowed amount can roughly double per round trip until a threshold or congestion signal.
 
-**Congestion avoidance:** After reaching ssthresh, the window grows linearly (one MSS per RTT). When packet loss is detected (timeout or three duplicate ACKs), the algorithm interprets this as network congestion and reduces the window dramatically.
+**Congestion avoidance:** Classic Reno grows by about one segment per round trip here and cuts back on inferred congestion. Other algorithms differ. The sender must respect both congestion and receiver limits.
 
-**Why this matters in production:** A freshly established TCP connection has a small congestion window. Your first HTTP request after a connection is established will be slow while TCP "ramps up." HTTP/2 and QUIC address this with connection reuse and different congestion strategies. This is why connection pool reuse matters in high-throughput services.
+**Application effect:** A small request may fit immediately. A large response may take several rounds to ramp up. Reusing connections can spare repeated handshakes; HTTP/2 and HTTP/3 can also carry several requests over one connection.
 </Callout>
 
 <InlineCheck id="tcp-q2" />
 
-### UDP: The Fast Protocol
+### UDP: Independent Messages
 
-**UDP (User Datagram Protocol)** is the opposite of TCP: no handshake, no acknowledgments, no ordering, no retransmission. The sender fires off datagrams and doesn't track whether they arrived.
+**UDP (User Datagram Protocol)** sends discrete messages called datagrams. There is no transport handshake, acknowledgment, ordering or retransmission. One successful receive returns at most one datagram. Losing one does not hold up delivery of the next, but the application must handle any missing data it needs.
 
 | Feature | TCP | UDP |
 |---------|-----|-----|
@@ -206,35 +144,20 @@ Beyond flow control (receiver-side), TCP implements **congestion control** to av
 | State | Connection state in kernel | Stateless |
 
 **When UDP is the right choice:**
-- **DNS queries:** Small request/response. If the query is lost, just retry. TCP overhead would double the latency.
-- **Video streaming and gaming:** Old data is worse than no data. A dropped video frame is better than a delayed one that disrupts playback. UDP lets the application decide whether to retransmit.
-- **NTP (Network Time Protocol):** A lost time sync packet is harmless — the next one arrives in seconds.
-- **QUIC (HTTP/3):** UDP is used as the foundation for QUIC, which implements its own reliability and ordering at the application layer with better performance than TCP (no head-of-line blocking).
+- **DNS:** A small conventional address query can leave immediately over UDP. A resolver can retry after loss or use TCP for a truncated reply. Encrypted DNS can use different transports.
+- **Live media and gaming:** A late update may be less useful than a newer one. Buffered video often uses HTTP instead.
+- **NTP (Network Time Protocol):** A later time sample can replace a lost one.
+- **QUIC (used by HTTP/3):** Adds reliability and independent ordered streams over UDP. A missing byte in one stream need not block unrelated streams. UDP itself does not guarantee speed.
 
 <InlineCheck id="tcp-q4" />
 
 ### Ports: Multiplexing Connections
 
-IP addresses identify hosts. **Ports** identify specific processes (services) on those hosts. The transport layer uses source and destination ports to route incoming data to the right process.
+A server **binds** a socket to a local address and port, then **listens** for incoming TCP connections. The kernel can keep listening while the server **accepts** a separate connected socket for each client. A port alone is not a process ID. TCP and UDP even have separate port spaces.
 
-```
-Port-based multiplexing on one host
+Imagine `ss -tlnp` reports `127.0.0.1:8080`. Can another container call it? **Loopback** (`127.0.0.1`) stays inside one **network namespace**, a separate set of interfaces, routes and sockets. Ordinary containers each have their own. A request to the server’s `10.0.0.10:8080` won’t match that loopback listener. Binding specifically to `10.0.0.10` would match it; `0.0.0.0` listens on all local IPv4 interfaces. Neither grants firewall access or publishes a Docker port.
 
-  Host: 192.168.1.10
-  ┌─────────────────────────────────────────┐
-  │                                         │
-  │  Web server process  → port 80, 443     │
-  │  SSH daemon          → port 22          │
-  │  Postgres            → port 5432        │
-  │  Redis               → port 6379        │
-  │                                         │
-  └─────────────────────────────────────────┘
-
-Incoming packet: src=203.0.113.5:54321  dst=192.168.1.10:443
-OS routes this to the web server process based on dst port 443.
-```
-
-**Well-known ports** (0-1023) require root to bind:
+Common defaults follow. Ports below 1024 traditionally need extra privilege on Linux; capabilities and configuration can change that. A port suggests a protocol, not proof of what is running.
 
 | Port | Protocol |
 |------|----------|
@@ -248,7 +171,7 @@ OS routes this to the web server process based on dst port 443.
 
 **Ephemeral ports** (typically 32768-60999 on Linux) are assigned by the OS to the client side of a connection. When your browser connects to port 443, the OS picks an ephemeral source port for the connection.
 
-A unique connection is identified by a 5-tuple: `(protocol, src_ip, src_port, dst_ip, dst_port)`. Two connections from the same client to the same server differ only in their ephemeral source port.
+Within a network namespace, distinguish a live connection by `(protocol, local IP, local port, peer IP, peer port)`. If two TCP connections go from `10.0.0.20` to `10.0.0.10:8080`, one might use client port `51000`, the other `51001`. Replies go to those different ports.
 
 <Callout type="tip" title="ss -tlnp: Seeing the Transport Layer">
 The `ss` command (socket statistics) shows you exactly which ports are listening and which process owns them — you are looking directly at the transport layer.
@@ -268,6 +191,8 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
 
 ## Hands-On Exercise
 
+Use the networking image from the previous lesson (`docker build -t learn-systems-networking docker/networking` from the repository root). These route lookups query the local kernel without sending test traffic to the destination. Note how `via` disappears for the gateway itself. Type `exit` to remove the container and listener.
+
 <ExerciseCard
   title="Inspect the TCP/IP Stack in a Running Container"
   difficulty="Foundation"
@@ -278,13 +203,13 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
     {
       step: 1,
       description: "Launch the lab container.",
-      command: "docker run --rm -it learn-systems-linux bash",
+      command: "docker run --rm -it learn-systems-networking bash",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon and manage containers." },
         { token: "run", description: "Creates and starts a new container from the specified image." },
         { token: "--rm", description: "Automatically removes the container when it exits, keeping the system clean." },
         { token: "-it", description: "Allocates a pseudo-TTY and keeps stdin open so you can interact with the container shell." },
-        { token: "learn-systems-linux", description: "Specifies the image to use — the shared Linux lab image with networking tools pre-installed." },
+        { token: "learn-systems-networking", description: "Specifies the image to use — the networking lab image with networking tools pre-installed." },
         { token: "bash", description: "Overrides the default container command and starts an interactive Bash shell inside the container." }
       ]
     },
@@ -312,7 +237,7 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
     {
       step: 4,
       description: "Use ip route get to ask the kernel exactly how it would route traffic to a specific IP. Compare routing to an IP on the same subnet vs a remote IP.",
-      command: "ip route get 8.8.8.8 && ip route get $(ip addr show eth0 | grep 'inet ' | awk '{print $2}' | cut -d/ -f1 | sed 's/\\..$/.1/')",
+      command: "ip route get 8.8.8.8 && ip route get $(ip route show default | awk '{print $3}')",
       annotations: [
         { token: "ip", description: "Runs the iproute2 tool to perform a kernel routing lookup." },
         { token: "route", description: "Selects the route object to query the routing table." },
@@ -322,7 +247,7 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
         { token: "ip", description: "Runs iproute2 again for the second route lookup within the command substitution." },
         { token: "route", description: "Selects the route object for the second lookup." },
         { token: "get", description: "Queries the kernel routing decision for a local subnet IP to show the directly-connected route." },
-        { token: "$(ip addr show eth0 | grep 'inet ' | awk '{print $2}' | cut -d/ -f1 | sed 's/\\..$/.1/')", description: "Substitutes the .1 address of the local subnet by parsing the container IP, replacing the last octet with 1." }
+        { token: "$(ip route show default | awk '{print $3}')", description: "Read the actual gateway from the default route instead of assuming it ends in .1." }
       ]
     },
     {
@@ -339,7 +264,7 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
     },
     {
       step: 6,
-      description: "Read the raw kernel TCP socket table. Each line is a socket. The local_address and rem_address are in hex (host-endian IP, little-endian port). This is what ss parses for you.",
+      description: "Read the IPv4 TCP table. Values are hexadecimal: port 8080 appears as 1F90. On little-endian Linux, 127.0.0.1 appears as 0100007F. Modern ss normally queries the kernel via netlink instead.",
       command: "cat /proc/net/tcp | head -5",
       annotations: [
         { token: "cat", description: "Reads a file and writes its contents to standard output." },
@@ -351,11 +276,12 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
     {
       step: 7,
       description: "Start a simple netcat listener on port 8080 in the background, then verify it appears in ss output.",
-      command: "nc -lk 8080 &>/dev/null & sleep 1 && ss -tlnp | grep 8080",
+      command: "nc -lk 127.0.0.1 8080 &>/dev/null & sleep 1 && ss -tlnp | grep 8080",
       annotations: [
         { token: "nc", description: "Runs netcat, a utility for reading from and writing to network connections over TCP or UDP." },
         { token: "-l", description: "Puts netcat into listen mode, waiting for incoming TCP connections on the specified port." },
         { token: "-k", description: "Keeps the listener open after a client disconnects, accepting new connections repeatedly." },
+        { token: "127.0.0.1", description: "Keep the listener inside the disposable container." },
         { token: "8080", description: "Specifies port 8080 as the port to listen on." },
         { token: "&>/dev/null", description: "Redirects both stdout and stderr to /dev/null, suppressing all output from netcat." },
         { token: "&", description: "Runs the netcat process in the background so the shell prompt returns immediately." },
@@ -372,11 +298,11 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
 >
   <ScenarioQuestion
     question="You run ss -tlnp on your container and see postgres listening on 127.0.0.1:5432. Another container on the same Docker network tries to connect but gets 'Connection refused'. The database is running — why can't the other container reach it, and what would you change to fix it?"
-    answer="The database is bound to 127.0.0.1, which is the loopback interface — only processes on the same machine can connect to it. The loopback interface exists in each container's own network namespace, so another container on the Docker network has no path to 127.0.0.1 inside the first container. To fix it, you need to configure Postgres to listen on 0.0.0.0 (all interfaces) or on the specific container IP assigned by Docker. In Postgres, this is the listen_addresses setting in postgresql.conf. After changing the binding and restarting, ss -tlnp would show 0.0.0.0:5432, and connections from other containers would succeed."
+    answer="Loopback is private to this network namespace. For a shared service, bind PostgreSQL to its intended private interface via listen_addresses, restrict clients with network policy and pg_hba.conf, and restart. Then check ss and try an authenticated connection from the intended peer. A listener alone does not guarantee access."
   />
   <ScenarioQuestion
     question="ip route get 8.8.8.8 returns 'via 172.17.0.1 dev eth0' while ip route get 172.17.0.5 returns '172.17.0.5 dev eth0 src 172.17.0.2'. What is the kernel telling you about how it routes these two packets differently, and which TCP/IP layer is making this routing decision?"
-    answer="The kernel is showing you two different routing paths that correspond to whether the destination is on the local subnet or not. For 8.8.8.8 (outside the /16 subnet), the kernel forwards the packet to the default gateway at 172.17.0.1, which is a router that can reach the internet — the packet needs to cross network boundaries. For 172.17.0.5 (inside the same /16 subnet), the kernel routes it directly out eth0 with no gateway, because both hosts share the same layer-2 network segment and can communicate using ARP and Ethernet frames without involving a router. This routing decision happens at the Internet layer (Layer 2 in TCP/IP, or Layer 3 in the OSI model) — specifically in the kernel's IP forwarding code, before any transport-layer handling occurs."
+    answer="The kernel Internet layer chooses the gateway for 8.8.8.8, but treats 172.17.0.5 as on-link. On Ethernet it resolves a neighbor address for the gateway in the first case and for the destination itself in the second. Neither route lookup proves delivery."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -408,7 +334,7 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
       title: "TCP/IP Layers",
       items: [
         { command: "Application", description: "HTTP, HTTPS, DNS, SSH, SMTP — protocol spoken by the program" },
-        { command: "Transport", description: "TCP (reliable) or UDP (fast) — source/destination port numbers" },
+        { command: "Transport", description: "TCP (reliable) or UDP (datagrams) — source/destination port numbers" },
         { command: "Internet", description: "IP — source/destination IP addresses, routing between networks" },
         { command: "Link", description: "Ethernet, Wi-Fi — source/destination MAC addresses, one network segment" },
       ]
@@ -417,7 +343,7 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
       title: "Common Port Numbers",
       items: [
         { command: "22", description: "SSH — secure remote shell", example: "ssh user@host" },
-        { command: "53", description: "DNS — name resolution (UDP for queries, TCP for zone transfers)", example: "dig example.com" },
+        { command: "53", description: "DNS — name resolution (UDP or TCP for conventional DNS)", example: "dig example.com" },
         { command: "80", description: "HTTP — unencrypted web traffic", example: "curl http://example.com/" },
         { command: "443", description: "HTTPS — TLS-encrypted web traffic", example: "curl https://example.com/" },
         { command: "5432", description: "PostgreSQL database", example: "psql -h host -p 5432" },
@@ -428,7 +354,7 @@ When you troubleshoot "why can't I connect to port 8080?", `ss -tlnp` tells you 
       title: "TCP vs UDP",
       items: [
         { command: "TCP", description: "Reliable, ordered, connection-oriented. Use for: HTTP, SSH, database connections, anything where data integrity matters." },
-        { command: "UDP", description: "Fast, stateless, no guarantees. Use for: DNS queries, video/audio streaming, gaming, NTP, QUIC/HTTP3." },
+        { command: "UDP", description: "Independent datagrams, no delivery guarantee. Use for: DNS queries, video/audio streaming, gaming, NTP, QUIC/HTTP3." },
       ]
     },
     {
@@ -475,17 +401,17 @@ export const quiz = [
   },
   {
     id: 'tcp-q4',
-    question: 'Which transport protocol is the best choice for DNS queries, and why?',
+    question: 'Which transport often carries a small conventional DNS query without first opening a connection?',
     options: ['TCP, because reliability ensures the query is never lost', 'UDP, because DNS queries are small and the overhead of a TCP handshake would add unnecessary latency', 'Both equally; modern DNS always uses TCP', 'Neither — DNS uses its own dedicated protocol'],
     correctIndex: 1,
-    explanation: 'DNS queries and responses are small (usually fitting in a single datagram) and speed matters more than guaranteed delivery. If a UDP query is lost, the resolver simply retries — the overhead cost is low. Adding a TCP three-way handshake to every DNS lookup would roughly double its latency for no benefit in most cases.',
+    explanation: 'UDP needs no transport handshake. The resolver can retry or switch to TCP, for example after a truncated answer. DNS is not restricted to UDP.',
   },
   {
     id: 'tcp-q5',
-    question: 'What does a port number identify in the TCP/IP model?',
-    options: ['A specific physical network interface on the host', 'A specific process or service running on a host', 'A specific subnet that the host belongs to', 'The hardware address of the destination device'],
+    question: 'Together with the address and transport protocol, what does a destination port help the kernel select?',
+    options: ['A specific physical network interface on the host', 'A local socket for a service', 'A specific subnet that the host belongs to', 'The hardware address of the destination device'],
     correctIndex: 1,
-    explanation: 'Port numbers allow the transport layer to multiplex many connections on one host. A port identifies which process receives incoming data — for example, the OS routes a packet arriving on port 443 to the web server process, not the SSH daemon. IP addresses identify hosts; ports identify services on those hosts.',
+    explanation: 'A TCP listener on port 443 and an SSH listener on 22 can share a host. The kernel matches sockets, not process IDs, and also considers the peer for established connections.',
   },
   {
     id: 'tcp-q6',
@@ -497,16 +423,16 @@ export const quiz = [
   {
     id: 'tcp-q7',
     question: 'A PostgreSQL process is shown by ss as listening on 127.0.0.1:5432. Can another container on the same Docker network connect to it?',
-    options: ['Yes — port 5432 is a well-known port that is always reachable', 'No — 127.0.0.1 is the loopback interface and is only reachable from processes on the same machine', 'Yes — Docker automatically bridges loopback to the container network', 'No — PostgreSQL only allows connections from root processes'],
+    options: ['Yes — port 5432 is a well-known port that is always reachable', 'No — 127.0.0.1 is the loopback interface and is only reachable from processes on the same network namespace', 'Yes — Docker automatically bridges loopback to the container network', 'No — PostgreSQL only allows connections from root processes'],
     correctIndex: 1,
     explanation: 'The loopback address 127.0.0.1 exists only within a single network namespace. Each Docker container has its own network namespace with its own loopback — a process listening on 127.0.0.1 inside one container cannot be reached from another container. To accept remote connections, PostgreSQL must be configured to listen on 0.0.0.0 or the container IP.',
   },
   {
     id: 'tcp-q8',
-    question: 'What is the private address range used by Docker default bridge networks?',
+    question: 'What private address range is commonly used for the Docker default bridge?',
     options: ['10.0.0.0/8', '192.168.0.0/16', '172.17.0.0/16', '169.254.0.0/16'],
     correctIndex: 2,
-    explanation: 'Docker default bridge networks use the 172.17.0.0/16 range, which falls within the RFC 1918 private block 172.16.0.0/12. This range provides 65,534 usable host addresses and is not routable on the public internet, making it suitable for container-internal networking.',
+    explanation: 'Docker default bridge networks often use the 172.17.0.0/16 range, which falls within the RFC 1918 private block 172.16.0.0/12. This range provides 65,534 usable host addresses and is not routable on the public internet, making it suitable for container-internal networking.',
   },
   {
     id: 'tcp-q9',

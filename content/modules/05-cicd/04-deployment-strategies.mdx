@@ -13,180 +13,97 @@ tags: ["deployment", "blue-green", "rolling", "canary", "rollback", "zero-downti
 
 ## Overview
 
-Your CI/CD pipeline produces a Docker image tagged with a commit SHA. Now what? The image needs to get from the registry to production without causing downtime. This seems simple — stop the old container, start the new one — but naive approaches fail in practice. There is always a gap between stopping the old version and the new version being ready, and during that gap, users see errors.
+You have a verified image digest for v2. Customers still reach v1. What has to change for the next `POST /payments` to reach v2? **Deploying** puts a version on machines. **Releasing** it exposes users to it. Those can be separate operations.
 
-This lesson covers three strategies that solve the zero-downtime deployment problem differently: **blue/green** (maintain two full environments), **rolling** (replace instances gradually), and **canary** (expose a small percentage to the new version first). Each has a distinct risk profile, cost model, and rollback story.
-
-Understanding these strategies is not optional knowledge for anyone working in DevOps or SRE roles. When a job description says "experience with blue/green deployments" or "canary releases," these are the concepts they mean.
+A **load balancer** receives a request and forwards it to one of several backends (running copies, or **instances**, of the app). Each backend has an address and port. A routing rule chooses which backends are eligible. That's where a new image becomes a change customers can see.
 
 ## How It Works
 
-### Why Naive Deployment Causes Downtime
+### The gap between running and ready
 
-The naive approach to deploying a new version:
+Imagine a single backend. Stop v1 at second 0, spend 8 seconds pulling v2, 2 starting Node and 5 opening database connections. How long does the load balancer have no usable backend? **15 seconds**. At 40 requests per second, that puts 600 requests at risk without retries or queuing. Pulling the image early saves eight seconds but leaves seven.
 
-```
-1. Stop the old container
-2. Pull the new image
-3. Start the new container
-```
+A **readiness check** answers “should this instance receive traffic?” A process can be alive yet not ready. The Docker app's `/health` proves its HTTP handler can respond; a real payments service may need additional checks before it can safely accept work. A Dockerfile `HEALTHCHECK` doesn't configure an external load balancer. Point the routing system at an appropriate check and ensure it respects failures.
 
-Step 2 takes time — pulling an image from a registry takes seconds or minutes depending on image size and network. During that window, the application is completely down. Every request fails. For any service with users, this is unacceptable.
-
-Even if the image is already cached locally, starting a new container is not instantaneous. The application process needs to start, connect to the database, load caches, and pass health checks before it can serve traffic. The gap between "old process stopped" and "new process ready" is real downtime.
-
-The strategies below eliminate this gap by ensuring the old version keeps serving traffic until the new version is confirmed healthy.
+When taking a backend out, first stop assigning new work to it, then let existing requests finish before stopping the process. This is **draining**. Put a time limit on it and decide how long-lived connections reconnect.
 
 <InlineCheck id="deploy-q1" />
 
-### Blue/Green Deployment
+### Blue/green: switch the destination
 
-Blue/green maintains **two complete, identical environments** at all times. One is live (serving production traffic), one is idle (standing by).
+Blue is the current group of machines. Green is a separate group big enough for the same load, running the new image. Both can share a database. Predict whether a successful test sent **directly** to Green means customers are using v2.
 
-```
-Blue-Green Deployment:
+<Walkthrough title="Follow a new request and one already in flight" steps={[
+  {label: 'Prepare', value: 'Public → Blue (v1)', detail: 'Start Green with the verified digest. Customers continue to reach Blue while Green warms up.'},
+  {label: 'Probe', value: 'Private test → Green (v2)', detail: 'Check readiness and exercise a representative operation on Green. Production routing still points to Blue.'},
+  {label: 'Switch', value: 'New requests → Green', detail: 'Update the load balancer target. As the change takes effect, a payment already being processed on Blue can finish there.'},
+  {label: 'Reverse', value: 'New requests → Blue', detail: 'Suppose errors rise. Restore the old target while Blue is still ready and has capacity. Drain Green and investigate what its requests already changed.'}
+]} />
 
-BEFORE DEPLOYMENT:
-  [Load Balancer] → [v1 Blue][v1 Blue][v1 Blue]   ← active (live traffic)
-                    [v2 Green][v2 Green][v2 Green]  ← idle
+The test didn't release anything; the routing change did. **Rollback** here means directing future requests to the previous version. It can be fast because Blue doesn't need rebuilding. It isn't instantaneous: configuration must propagate, connections may persist, and Blue must still work with the data. During overlap, budget for two full application pools, not necessarily two copies of every resource forever.
 
-DEPLOY:
-  Deploy new version to Green environment
-  Run smoke tests against Green
-  Green is healthy? → switch load balancer
+<InlineCheck id="deploy-q2" />
 
-AFTER SWITCH:
-  [Load Balancer] → [v2 Green][v2 Green][v2 Green] ← now active
-                    [v1 Blue][v1 Blue][v1 Blue]     ← now idle (rollback ready)
+### Rolling: replace a batch, then repeat
 
-ROLLBACK (if needed):
-  [Load Balancer] → [v1 Blue][v1 Blue][v1 Blue]    ← instant switch back
-```
+Keep one pool and replace instances gradually. Suppose five instances each handle up to 100 requests per second and demand is 450. Can you take one offline while a new one starts? Track **ready capacity**, not the number of processes.
 
-The load balancer switch is the only moment that matters — it is a single configuration change, taking milliseconds. Users experience zero downtime because there is no gap: one moment they hit Blue, the next they hit Green.
+<Walkthrough title="Why five instances may need a sixth" steps={[
+  {label: 'Baseline', value: '5 v1 ready • capacity 500/s', detail: 'Removing one first leaves capacity of only 400 per second. That is 50 short even if every remaining health check passes.'},
+  {label: 'Add one', value: '5 ready + 1 starting', detail: 'Temporarily add a v2 instance. This extra capacity during replacement is called surge. Do not send it requests yet.'},
+  {label: 'Admit', value: '5 v1 + 1 v2 ready', detail: 'When v2 is ready, add it to routing. Both versions can receive requests. Check errors before removing an old instance.'},
+  {label: 'Drain one', value: '4 v1 + 1 v2 ready', detail: 'Stop new work on one v1, drain and remove it. Five ready instances still cover demand.'},
+  {label: 'Repeat', value: '5 v2 ready', detail: 'Repeat for each remaining v1. If the next replacement fails readiness, pause rather than removing another healthy backend.'}
+]} />
 
-**Rollback is instant.** The old Blue environment is still running, unchanged. If the new Green version has a bug, switch the load balancer back. This is the primary advantage of blue/green.
-
-**Tradeoffs:**
-
-| Consideration | Details |
-|--------------|---------|
-| Infrastructure cost | Doubles your server costs — you always maintain two full environments |
-| Rollback speed | Instant — single load balancer switch |
-| Deployment downtime | Zero — switch is atomic |
-| Database migrations | Complex — both versions may run simultaneously before the switch, so schema changes must be backward-compatible |
-
-Database migrations are the main complication. If Green requires a new database column, and then you switch back to Blue, Blue doesn't know about that column. Blue/green works cleanly for stateless application changes; it requires careful sequencing for schema changes.
-
-<InlineCheck id="deploy-q3" />
-
-### Rolling Deployment
-
-Rolling deployment replaces instances **one at a time** (or in small batches). At any point during the rollout, both old and new versions are running simultaneously.
-
-```
-Rolling Deployment:
-
-START:   [v1][v1][v1][v1][v1]   ← all 5 instances on v1
-
-STEP 1:  [v2][v1][v1][v1][v1]   ← 1 replaced, load balancer routes to all 5
-STEP 2:  [v2][v2][v1][v1][v1]   ← 2 replaced
-STEP 3:  [v2][v2][v2][v1][v1]   ← 3 replaced
-STEP 4:  [v2][v2][v2][v2][v1]   ← 4 replaced
-
-DONE:    [v2][v2][v2][v2][v2]   ← all 5 on v2
-
-ROLLBACK: re-deploy v1 through the same rolling process ← slow
-```
-
-At each step, the load balancer routes traffic to all running instances — both old and new. This means zero downtime (there are always healthy instances serving traffic) without doubling infrastructure.
-
-**Tradeoffs:**
-
-| Consideration | Details |
-|--------------|---------|
-| Infrastructure cost | Same as production — no extra capacity needed |
-| Rollback speed | Slow — must redeploy the old version through the same rolling process |
-| Deployment downtime | Zero — healthy instances always available |
-| Database migrations | Risky — both v1 and v2 are running simultaneously, so the schema must support both versions at once |
-
-The database constraint is more severe than blue/green. In blue/green, the overlap is brief (time between deploy to Green and load balancer switch). In rolling, v1 and v2 might coexist for 20-30 minutes. Any database migration must be backward-compatible for that entire window.
-
-Rolling deployment is the default strategy for Kubernetes (the `RollingUpdate` strategy in a Deployment spec) because it requires no extra infrastructure. Kubernetes orchestrates the replacement sequence automatically.
+With only 300 requests per second, taking one out first could work without surge. These numbers assume evenly distributed work and a steady load; leave margin in a real service. Kubernetes, a system that manages container replicas, uses `RollingUpdate` by default for a Deployment. Its `maxUnavailable` and `maxSurge` settings bound missing and extra replicas.
 
 <InlineCheck id="deploy-q4" />
 
-### Canary Deployment
+A rolling rollback normally replaces the upgraded instances with the previous image, waiting for readiness again. If only one was changed, the reversal may be small. After a full rollout, there may be **no old pool left** to route to.
 
-Canary deployment routes a **small percentage of real production traffic** to the new version first. The name comes from "canary in a coal mine" — the new version is exposed to a small slice of users, and if it fails, the blast radius is small.
+<InlineCheck id="deploy-q3" />
 
-```
-Canary Deployment:
+### Canary: decide using real outcomes
 
-START:   [v1][v1][v1][v1][v1]    ← 100% traffic to v1
+A **canary** is a limited trial on production traffic. Control exposure, compare v2 to v1, and decide whether to expand, wait or reverse. A load balancer with weighted routing can give v2 roughly 5% of requests even if it has one of five machines. Equal round-robin routing to five machines would instead give it about 20%. A request percentage is not necessarily a user percentage: a single shopper can send many requests. Assign a stable user group if a whole session must stay on one version.
 
-PHASE 1: [v2][v1][v1][v1][v1]    ← 5% traffic to v2 (1 of 20 requests)
-         Monitor: error rates, latency, business metrics
+Suppose the rule for a trial is to stop if v2 has at least 500 requests and its server error rate exceeds v1 by more than **one percentage point**. These are example thresholds, not universal safe defaults. Would a dashboard showing just 0.4% errors across the service tell you enough?
 
-PHASE 2: [v2][v2][v2][v1][v1]    ← 25% traffic to v2, still monitoring
+<Walkthrough title="Find a bad release hidden by an average" steps={[
+  {label: 'Split', value: 'v1: 9,500 • v2: 500', detail: 'Of 10,000 requests in this window, 500 went to v2. Count requests and errors separately by version.'},
+  {label: 'Baseline', value: '19 / 9,500 = 0.2%', detail: 'Nineteen requests to v1 failed. This is the comparison group during the same time window.'},
+  {label: 'Candidate', value: '21 / 500 = 4.2%', detail: 'The raw error counts look similar, but v2 served far fewer requests. Its error rate is four percentage points higher.'},
+  {label: 'Decide', value: '40 / 10,000 = 0.4% overall', detail: 'The combined rate hides the regression. The trial met its sample requirement and crossed the stop threshold. Return new traffic to v1 if it can absorb the load.'}
+]} />
 
-PHASE 3: [v2][v2][v2][v2][v1]    ← 75% traffic to v2
+If signals look good, increase exposure in steps, for example 5%, 25%, 75%, then 100%, checking capacity and outcomes each time. If there are too few observations, **hold**, don't infer safety from zero errors. Compare response times and business outcomes too. A service might return HTTP 200 while declining every valid payment. A confirmed duplicate charge warrants immediate intervention, not waiting for a sample threshold.
 
-DONE:    [v2][v2][v2][v2][v2]    ← 100% to v2 (canary complete)
-
-ROLLBACK: route all traffic back to v1 instances ← fast
-```
-
-The key difference from rolling: you **monitor metrics at each phase**. Error rate spiked? Rollback immediately. P99 latency increased by 200ms? Stop the rollout. The new version touches 5% of users, not 100%, so you can abort before most users are affected.
-
-**Tradeoffs:**
-
-| Consideration | Details |
-|--------------|---------|
-| Infrastructure cost | Small overhead — just the canary instances |
-| Rollback speed | Fast — route traffic back to v1; canary instances are still running |
-| Deployment downtime | Zero |
-| Database migrations | Same constraint as rolling — schema must support both versions simultaneously |
-| Monitoring requirement | Essential — canary is useless without metrics to observe |
-| Infrastructure complexity | Requires traffic-splitting capability (load balancer weighted routing, service mesh, or feature flags) |
-
-Canary is the safest strategy for detecting production issues, but it requires more infrastructure: a load balancer that supports weighted traffic routing (AWS ALB, nginx with upstream weights, or a service mesh like Istio) and monitoring that can detect anomalies during the rollout. Phase 7 covers Prometheus and Grafana — the monitoring foundation that makes canary deployments actionable.
-
-<Callout type="tip" title="You won't implement these strategies in this course — but you need to understand them">
-Implementing blue/green, rolling, or canary deployments requires production load balancers, container orchestration (Kubernetes or ECS), and traffic management infrastructure that is beyond the scope of a local-first course. But understanding these concepts is critical for any DevOps or SRE role.
-
-When you see "blue/green deployment" in a job description, now you know exactly what it means: two full environments, instant load balancer switch, instant rollback. When an incident post-mortem says "the canary caught the bug before full rollout," you understand why — 5% of traffic hit the bug, metrics spiked, the automated rollback fired before 95% of users were affected.
-
-The concepts are the prerequisite. The implementation comes with the production systems you'll work on after this course.
-</Callout>
+Canary and rolling can be combined: rolling describes how instances change; canary describes how evidence controls exposure. You can even split traffic between Blue and Green. The monitoring module later shows how to collect measurements and build dashboards. A dashboard alone doesn't change routing.
 
 <InlineCheck id="deploy-q5" />
 
-### Choosing a Strategy: Decision Factors
+### Rollback can't undo writes
 
-No strategy is universally best. The right choice depends on the application's requirements:
+Suppose v1 reads `amount_cents`. A migration (a change to database structure or data) renames it to `total_cents` before v2 starts. What happens when you switch back to Blue? The v1 query still asks for a column that no longer exists.
 
-| Strategy | Choose When |
-|----------|------------|
-| Blue/Green | Instant rollback is critical; budget exists for doubled infrastructure; stateless app changes dominate |
-| Rolling | Infrastructure cost is constrained; Kubernetes is in use (default behavior); slow rollback is acceptable |
-| Canary | Risk of production bugs is high; monitoring infrastructure is mature; traffic-splitting load balancer available |
+Use **expand, migrate, contract** for a change like this:
 
-A **payments service** handling financial transactions prioritizes instant rollback (blue/green or canary) — any bug in production directly causes financial harm. A **content delivery service** with thousands of identical frontend instances prioritizes cost-efficiency (rolling) — a brief period with mixed versions serving cached HTML is acceptable.
+1. **Expand** by adding a nullable `total_cents` column. Keep `amount_cents` readable and authoritative. Roll out code that writes both consistently while still reading the old field.
+2. **Migrate** once old-only writers have drained. Fill missing historical values from `amount_cents`, reconcile mismatches and verify consistency before switching reads. Keep both writes for the rollback window; roll back to a compatible dual-writing version.
+3. **Contract** only after no active or rollback version depends on the old column. First remove old reads and writes from code, then drop the column in a later release.
 
-### Rollback: The Other Half of Deployment
-
-Every deployment strategy must answer: what happens when the new version is broken?
-
-| Strategy | Rollback Mechanism | Rollback Speed |
-|----------|-------------------|----------------|
-| Blue/Green | Switch load balancer back to Blue | Seconds (single config change) |
-| Rolling | Re-deploy old version through rolling process | Minutes (one instance at a time) |
-| Canary | Route all traffic to v1 instances | Seconds (but only if canary is caught early) |
-
-Blue/green's instant rollback is its defining advantage. The old environment is never torn down until the new version is fully verified. This is why teams that have experienced painful 3am rollback scenarios often choose blue/green — even though it doubles infrastructure cost.
+This applies to all three strategies if they share storage. Returning traffic to v1 also cannot reverse a charge already sent to a payment provider. Reconcile uncertain transactions before retrying; a stable **idempotency key** identifies repeated attempts at the same payment so the provider can avoid charging twice.
 
 <InlineCheck id="deploy-q6" />
+
+### Choosing a strategy
+
+- **Blue/green:** choose a reversible routing change when you can afford a full second pool during overlap.
+- **Rolling:** choose incremental replacement when capacity is tight, versions can coexist and recovery by replacement is acceptable.
+- **Canary:** choose limited exposure when you have representative traffic, measurements by version and a way to change routing. A shared database fault can still hurt everyone.
+
+For any strategy, record the previous digest, the signal that stops rollout, who can change routing, and how much capacity is left if you go back. A successful CI check cannot answer those questions.
 
 ## Hands-On Exercise
 
@@ -198,38 +115,38 @@ Blue/green's instant rollback is its defining advantage. The old environment is 
   steps={[
     {
       step: 1,
-      description: "Analyze the constraints: payment processing means high cost-of-bug. Failed transactions = lost revenue + potential fraud liability. This shifts the analysis toward strategies that minimize user impact when bugs occur.",
-      command: "# High cost-of-bug → prioritize rollback speed and blast radius reduction"
+      description: "Assume 10,000 payment attempts per hour. Calculate initial exposure at 5%. Are these definitely distinct shoppers?",
+      command: "# 500 attempts per hour, not necessarily 500 people"
     },
     {
       step: 2,
-      description: "Evaluate canary: the 5% blast radius is appealing. A bug affecting payment would only hit 1 in 20 users initially, giving time to detect and rollback. But this requires traffic-splitting infrastructure. Does 'limited budget' rule this out?",
-      command: "# Canary: small blast radius, monitoring already exists. Traffic splitting might be available at low cost (nginx weighted upstream)."
+      description: "Check whether the existing load balancer can route by weight and monitoring can separate outcomes by version. Estimate how long it takes to observe 500 candidate requests.",
+      command: "# At a steady 5% share, about one hour"
     },
     {
       step: 3,
-      description: "Evaluate blue/green: instant rollback is valuable for a payment system. Cost doubles infrastructure, but for a payments service, the cost of a failed deployment likely exceeds the server cost. Database migrations are the complication — payment schema changes must be backward-compatible.",
-      command: "# Blue/green: instant rollback, no traffic-splitting needed, but schema changes need careful management"
+      description: "Compare paying for a temporary second full pool with rolling ten instances, one every two minutes. Assume the bug appears after full replacement.",
+      command: "# A full serial reversal needs about 20 minutes"
     },
     {
       step: 4,
-      description: "Evaluate rolling: no extra infrastructure cost. But slow rollback means all 5 instances might be running v2 before the bug is detected. For payments, this is a significant risk. Rolling is probably the worst fit here.",
-      command: "# Rolling: 100% of users hit the bug before rollback begins. Poor fit for high-stakes payments."
+      description: "Write a stop rule, a minimum sample for deciding to expand and an emergency exception. Include an owner responsible for investigating charges already submitted.",
+      command: "# Example: confirmed duplicate charge → halt immediately"
     },
     {
       step: 5,
-      description: "Write your recommendation: canary + blue/green as fallback makes sense. Start with canary at 5% to validate with real traffic. If the monitoring stack catches anomalies, rollback before most users are affected. If budget allows, keep the blue environment warm as the ultimate fast rollback.",
-      command: "# Recommendation: canary (primary) + blue/green idle (instant rollback insurance)"
+      description: "Recommend a rollout and identify a constraint that would change your answer. Include how to direct all traffic back to v1 and whether v1 can still read the data.",
+      command: "# Example: small canary if routing, monitoring and fallback capacity exist"
     }
   ]}
 >
   <ScenarioQuestion
-    question="In Step 4, you concluded that rolling deployment is the worst fit for a payments service because rollback is slow. Your colleague argues that rolling is fine because you can just deploy v1 again. What is wrong with this reasoning, and how does it compare to the blue/green rollback?"
-    answer="The argument misunderstands what 'slow rollback' means in practice. A rolling re-deploy of v1 takes the same time as the original rolling deploy — every instance must be cycled through one at a time. If you have 10 instances and each takes two minutes to replace and health-check, a full rollback takes 20 minutes. During all of that time, some instances are running the broken v2 and actively processing payment transactions. For a payments service where every failed transaction is direct revenue loss and potential regulatory liability, 20 minutes of mixed broken/working instances is unacceptable. Blue/green rollback is a single load balancer configuration change — the old Blue environment is already running, already warm, and already health-checked. The switch takes milliseconds and zero users see the broken version after the rollback fires."
+    question="If reverting a fully rolling release takes 20 minutes, must the faulty version keep receiving payments for all 20 minutes?"
+    answer="Not necessarily. Pause the rollout, restore healthy capacity and remove faulty instances from routing as capacity allows. If no good capacity is available, temporarily suspending payment acceptance may be safer than processing incorrect charges. A warm Blue pool can shorten recovery but cannot reverse completed transactions."
   />
   <ScenarioQuestion
-    question="Your team decides to use canary deployment for the payment service with the existing Prometheus/Grafana stack. You route 5% of traffic to the new version and start monitoring. What specific metrics should you watch, and at what point should the canary be automatically rolled back versus manually reviewed?"
-    answer="For a payment service, the critical metrics to monitor during a canary are: error rate (HTTP 5xx and payment-specific error codes like declined transactions or timeout errors), P99 and P95 latency on the payment endpoint, and business-level metrics like successful transaction rate and transaction volume. The canary should be automatically rolled back immediately if error rate exceeds a threshold above the baseline (for payments, even a 0.5% error rate increase on the canary should trigger rollback — the cost of a false positive rollback is far lower than the cost of 5% of payment transactions failing). Manual review is appropriate for latency increases that are within acceptable bounds but above baseline, because these may reflect expected behavior from new database queries or feature complexity. The Prometheus alertmanager can fire a webhook that routes traffic back to v1 automatically when error rate exceeds the threshold, making the canary self-healing without requiring an engineer to be watching the dashboard in real time."
+    question="Which signals should stop a payments canary, and who actually changes the routing?"
+    answer="Compare server errors, processing time, payment completion and duplicate charges by version. Separate normal bank declines from application errors. A confirmed double charge is an emergency. A small latency change with little traffic may warrant holding for review. An alert notifies an operator or configured rollout controller; that operator or controller must explicitly update the load balancer and confirm recovery."
   />
   <VerificationChecklist
     title="Verify Your Understanding"
@@ -241,7 +158,7 @@ Blue/green's instant rollback is its defining advantage. The old environment is 
       },
       {
         id: "rollback-comparison",
-        label: "You can compare rollback speed: blue/green (seconds) vs rolling (minutes) vs canary (seconds if caught early)",
+        label: "You can explain when routing back is possible and when replacement is necessary",
         hint: "Blue/green rollback is a load balancer config change. Rolling rollback is re-deploying old version through the same process. Canary rollback is routing traffic back."
       },
       {
@@ -252,7 +169,7 @@ Blue/green's instant rollback is its defining advantage. The old environment is 
       {
         id: "payments-recommendation",
         label: "You can recommend a strategy for the payment scenario with justified tradeoffs",
-        hint: "There is no single right answer. A strong answer: canary for blast radius control (monitoring already exists), with blue/green or fast rollback as insurance. Rolling is the weakest fit because rollback is slow."
+        hint: "A canary fits if version-specific signals, routing control and spare capacity exist. Name what you would do if one were missing."
       }
     ]}
   />
@@ -265,23 +182,23 @@ Blue/green's instant rollback is its defining advantage. The old environment is 
     {
       title: "Strategy Comparison",
       items: [
-        { command: "Blue/Green", description: "Two full environments. Deploy to idle, switch load balancer. Zero downtime, instant rollback, double infrastructure cost." },
-        { command: "Rolling", description: "Replace instances one at a time. Zero downtime, no extra cost, slow rollback. Kubernetes default." },
-        { command: "Canary", description: "Route small % to new version, monitor, then expand. Zero downtime, fast rollback, requires traffic-splitting and monitoring." },
+        { command: "Blue/Green", description: "Prepare a second pool, test it and switch new requests. Keep the old pool ready during the rollback window." },
+        { command: "Rolling", description: "Replace batches while maintaining ready capacity. Allow for extra instances or reduced capacity." },
+        { command: "Canary", description: "Limit exposure, measure outcomes by version, then expand, pause or reverse." },
       ]
     },
     {
       title: "Rollback Mechanisms",
       items: [
-        { command: "Blue/Green rollback", description: "Switch load balancer back to Blue environment — milliseconds, old version untouched" },
-        { command: "Rolling rollback", description: "Re-deploy old version through same rolling process — minutes, all instances must cycle through" },
-        { command: "Canary rollback", description: "Route 100% traffic back to v1 instances — seconds, but blast radius depends on how far canary progressed" },
+        { command: "Blue/Green rollback", description: "Route back to Blue if still ready and data-compatible. Drain Green." },
+        { command: "Rolling rollback", description: "Restore the previous image on upgraded instances and wait for readiness." },
+        { command: "Canary rollback", description: "Reduce candidate traffic to zero. Check stable capacity first." },
       ]
     },
     {
       title: "Decision Guide",
       items: [
-        { command: "Need instant rollback?", description: "Blue/green. Cost is the tradeoff." },
+        { command: "Need a warm fallback?", description: "Blue/green. Cost is the tradeoff." },
         { command: "Cost-constrained?", description: "Rolling. Rollback is slow — acceptable if bugs are catchable pre-production." },
         { command: "High risk + monitoring?", description: "Canary. Requires traffic-splitting infrastructure and working metrics." },
         { command: "Database schema change?", description: "Deploy schema change separately (additive-only). Keep both versions compatible during transition." },
@@ -305,7 +222,7 @@ export const quiz = [
   },
   {
     id: "deploy-q2",
-    question: "In a blue/green deployment, what is the single action that causes users to switch from the old version to the new version?",
+    question: "Blue and Green are behind one load balancer with a fixed public address. Green has passed private tests. What directs new public requests to Green?",
     options: [
       "Stopping all instances of the old version simultaneously",
       "Updating the DNS record to point to the new environment",
@@ -313,19 +230,19 @@ export const quiz = [
       "Restarting the load balancer to pick up the new container addresses"
     ],
     correctIndex: 2,
-    explanation: "The load balancer switch is the only moment that matters in a blue/green deployment — it is a single configuration change that takes milliseconds. Users experience zero downtime because there is no gap: one moment they hit the blue environment, the next they hit green.",
+    explanation: "Change the load balancer target. Requests already in flight on Blue may complete there while new traffic moves to Green.",
   },
   {
     id: "deploy-q3",
-    question: "Why is rollback instant in a blue/green deployment but slow in a rolling deployment?",
+    question: "Why can rollback to a ready Blue pool be faster than reversing a completed rolling replacement?",
     options: [
       "Blue/green environments keep a hot database replica; rolling deployments must restore from backup",
       "In blue/green, the old environment is still running and unchanged — rollback is a load balancer switch. Rolling rollback requires re-deploying the old version through the same one-at-a-time replacement process.",
       "Blue/green uses container snapshots that restore faster than full container restarts",
-      "Rolling deployments must drain connections on each instance before rolling back, which adds latency"
+      "Only rolling deployments can change load balancer routes"
     ],
     correctIndex: 1,
-    explanation: "In blue/green, the old Blue environment is never torn down until the new Green version is fully verified. Rolling back is a single load balancer configuration change — milliseconds. A rolling rollback must re-deploy the old version through the same incremental process: one instance at a time, each taking time to replace and health-check.",
+    explanation: "A ready, compatible old pool can receive new requests after a routing change. Without that pool, old instances must be started and checked again.",
   },
   {
     id: "deploy-q4",
@@ -333,39 +250,39 @@ export const quiz = [
     options: [
       "All traffic is held until the rollout completes, then released to the new version",
       "Traffic is split 50/50 between old and new regardless of how many instances have been replaced",
-      "The load balancer routes traffic to all running instances — both old and new versions simultaneously",
+      "Ready instances of both versions can receive traffic while replacements are in progress",
       "Only the new instances serve traffic; old instances are put in standby mode during the rollout"
     ],
     correctIndex: 2,
-    explanation: "During a rolling deployment, the load balancer routes traffic to all running instances — both old and new versions. This is why zero downtime is maintained: there are always healthy instances available. It also means the application must tolerate both v1 and v2 handling requests simultaneously during the transition.",
+    explanation: "Starting or draining instances should not receive new work. Both versions can be ready together, so their APIs and shared data must remain compatible.",
   },
   {
     id: "deploy-q5",
-    question: "A canary deployment routes 5% of traffic to the new version. What distinguishes a canary from a rolling deployment at that same 5% stage?",
+    question: "A rolling replacement happens to send 5% of requests to v2. What would turn this into an intentional canary trial?",
     options: [
       "A canary uses a separate load balancer; rolling uses the existing production load balancer",
-      "A canary pauses at each traffic percentage to monitor metrics before expanding; rolling replaces instances on a fixed schedule without a monitoring gate",
+      "Hold exposure steady and compare real outcomes by version before deciding whether to expand",
       "A canary only works with Docker containers; rolling works with any process type",
       "A canary replaces instances permanently; rolling keeps old instances running as a fallback"
     ],
     correctIndex: 1,
-    explanation: "The defining characteristic of canary deployment is the monitoring gate at each phase: you observe error rates, latency, and business metrics before expanding to the next percentage. Rolling deployment replaces instances progressively but does not include this observation-and-decision step at each stage.",
+    explanation: "Rolling describes instance replacement. Canary adds controlled exposure and an evidence-based decision. The two techniques can be combined.",
   },
   {
     id: "deploy-q6",
-    question: "Why are database migrations more complex during rolling and canary deployments compared to blue/green?",
+    question: "During a rollout, v1 reads amount_cents while v2 needs total_cents. Both use one database. Why avoid an immediate column rename?",
     options: [
       "Rolling and canary deployments run migrations on each instance separately, causing duplicate executions",
-      "Blue/green allows running migrations before the switch; rolling and canary mean v1 and v2 run simultaneously for a longer window, requiring the schema to support both application versions at once",
+      "A still-active or restored v1 would query a missing column. Keep compatible fields during rollout and rollback.",
       "Database migrations are not allowed during rolling or canary deployments — they must be run before the deployment starts",
       "Rolling and canary use separate database connections per version, requiring two separate migration scripts"
     ],
     correctIndex: 1,
-    explanation: "In a rolling deployment, v1 and v2 may coexist for 20-30 minutes. Any schema change must be backward-compatible with both versions for that entire window. In blue/green the overlap is brief (the time between deploying to green and switching the load balancer), but rolling and canary extend the coexistence window significantly.",
+    explanation: "Expand the schema, keep writes consistent, migrate data, and only retire old fields when no clients or fallback versions need them. A routing reversal does not restore a column.",
   },
   {
     id: "deploy-q7",
-    question: "The lesson says canary deployment requires traffic-splitting infrastructure. Which of the following is an example of that infrastructure?",
+    question: "Which component can route roughly 5% of new requests to a canary independently of instance counts?",
     options: [
       "A database with read replicas to handle the increased query load during canary testing",
       "A container registry that supports image version labels",
@@ -373,19 +290,19 @@ export const quiz = [
       "A CI/CD pipeline with a manual approval gate between jobs"
     ],
     correctIndex: 2,
-    explanation: "Canary deployment requires the ability to split traffic by percentage — routing 5% to v2 and 95% to v1. This requires a load balancer that supports weighted upstream routing (like AWS ALB or nginx with upstream weights) or a service mesh like Istio. Standard round-robin load balancers cannot express these weighted routing rules.",
+    explanation: "Weighted rules can select a version before choosing an instance. Plain equal round-robin across five instances would send one candidate approximately 20% of requests.",
   },
   {
     id: "deploy-q8",
-    question: "Given a payments service where any bug directly causes financial harm, which deployment strategy is described as the weakest fit and why?",
+    question: "A payments team needs recovery within two minutes. Switching traffic to a warm fallback takes 30 seconds. Replacing each of ten instances takes two minutes serially. Which option risks missing the deadline after a full rollout?",
     options: [
       "Blue/green, because maintaining two full environments doubles the cost",
-      "Canary, because routing 5% of payment traffic to an untested version is too risky",
+      "A canary retaining full v1 capacity, because the 5% traffic rule prevents reversal",
       "Rolling, because by the time a bug is detected all instances may already be running the broken version and rollback is slow",
       "All three strategies are equally unsuitable for financial services"
     ],
     correctIndex: 2,
-    explanation: "For a payments service, rolling deployment is the weakest fit because rollback is slow: all 5 instances might be running the broken version before the bug is detected, and rolling back requires re-deploying the old version through the same one-at-a-time process. Canary limits the blast radius to 5% and blue/green provides instant rollback — both are better fits for high-stakes financial transactions.",
+    explanation: "Replacing ten instances serially at two minutes each takes twenty minutes. A warm compatible fallback avoids that replacement delay, assuming it can handle full traffic.",
   },
   {
     id: "deploy-q9",
@@ -393,10 +310,10 @@ export const quiz = [
     options: [
       "Blue/green requires the same infrastructure as rolling but with higher network bandwidth",
       "Rolling requires double the servers during deployment; blue/green always maintains the same count",
-      "Blue/green doubles server costs because two full environments run simultaneously; rolling requires no extra capacity",
+      "Blue/green needs two full application pools during overlap; rolling may need only a small surge or existing spare capacity",
       "Both strategies require double infrastructure — blue/green during the switch, rolling during the replacement cycle"
     ],
     correctIndex: 2,
-    explanation: "Blue/green always maintains two complete, identical environments — one live, one idle — which doubles infrastructure cost. Rolling deployment replaces instances in place: at any point in the rollout, you have the same total number of instances as in production (some running v1, some running v2), requiring no extra capacity.",
+    explanation: "Compare peak application capacity, not total monthly cost. Rolling can add one temporary instance or tolerate some unavailable capacity; Blue and Green may each need to serve the entire load.",
   },
 ]

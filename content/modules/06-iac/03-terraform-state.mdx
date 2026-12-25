@@ -13,9 +13,9 @@ tags: ["state", "terraform-state", "tfstate", "remote-backends", "state-locking"
 
 ## Overview
 
-In the previous lesson, you ran `tofu apply` and a `terraform.tfstate` file appeared in your directory. That file is not a side effect you can ignore — it is the mechanism that makes every subsequent `tofu plan` and `tofu apply` work correctly. Without understanding the state file, you cannot understand why OpenTofu behaves the way it does when infrastructure drifts, why team workflows need remote backends, or why corrupting the state file is one of the most disruptive things you can do to a production infrastructure.
+Two incidents can produce exactly the same `1 to add` plan. In one a container was deleted. In the other only the record of the container was deleted. Which apply will fail with “name already in use”?
 
-This lesson opens the state file and explains what every field means, shows you how drift detection works mechanically, introduces the `tofu state` subcommands for inspecting and repairing state, and explains why remote backends with state locking are necessary for any team.
+Start with one HCL address, `docker_container.web`, and one Docker name, `learn-iac-web`. The **state** snapshot binds that address to a Docker ID. We'll examine that binding, change one side at a time, then see how two deployments could lose the binding even without a manual deletion.
 
 ## How It Works
 
@@ -73,42 +73,37 @@ This lesson opens the state file and explains what every field means, shows you 
 }
 ```
 
-Each resource block in your HCL corresponds to one entry in the `resources` array. The `instances[].attributes` object contains every attribute OpenTofu knows about the real infrastructure — including attributes you never specified in HCL that the provider filled in automatically (like the Docker container's full `id`).
+Find the `resources` entry with type `docker_container` and name `web`. Read `instances[0].attributes.id`: `a1b2c3…` came from Docker. `attributes.name` is the Docker name, not the HCL label. A single block can have several instances when repeated; here there is just one. `provider` identifies the plugin configuration used for that resource. `outputs` holds values for callers.
 
-The `serial` counter increments with every apply. The `lineage` is a UUID generated when the state is first created — it identifies this specific state file across its history.
+The top-level `version` describes the snapshot format. `terraform_version` identifies the writer. **Lineage** identifies a state history, and **serial** orders revisions within that history. Serial 4 is newer than serial 3 in the same lineage; it says nothing about which of two unrelated environments is newer. Count saved revisions, not CLI invocations: a no-change apply need not produce a new revision. These fields help reject stale saved plans.
 
-**The state file is the bridge between your HCL code and reality.** The `id` field in `docker_container.web.instances[0].attributes.id` is the actual Docker container ID. When you run `docker inspect a1b2c3d4e5f6`, that is the same container OpenTofu manages.
-
-<Callout type="deep-dive" title="Open terraform.tfstate After Applying">
-After running `tofu apply`, open `terraform.tfstate` in your editor. Find the `resources` array. Each entry has a `type` (like `docker_container`), a `name` (like `web`), and an `instances` array with the actual infrastructure attributes. The `id` in `attributes` is the real Docker container ID — run `docker inspect <that-id>` and you will see the same container that `docker ps` shows. This is the bridge between your HCL code and reality: OpenTofu stores every attribute it knows about the real object, not just what you declared.
-</Callout>
+The JSON is an illustration, not an interface to edit. For day-to-day work use `tofu state list` to get addresses and `tofu state show docker_container.web` to read this stored instance. Neither asks Docker whether it's still running.
 
 <InlineCheck id="tfstate-q2" />
 
 ### The Refresh Cycle: How OpenTofu Detects Drift
 
-On every `tofu plan` run, OpenTofu performs a three-step process:
+Suppose Docker has removed ID `a1b2c3` but the state snapshot hasn't changed. Predict which command will notice first: `tofu state show` or `tofu plan`? Trace what each step actually reads.
 
-1. **Read state:** Load `terraform.tfstate` to see what OpenTofu thinks exists
-2. **Refresh:** Query actual infrastructure to see what actually exists. For Docker, this means calling the Docker API to inspect each container and image. OpenTofu compares the real attributes against what the state file says.
-3. **Diff:** Compare refreshed reality against your HCL (desired state) and compute the minimum set of changes
+<Walkthrough title="Why the saved ID can outlive the container" steps={[
+  {label: 'Read state', value: 'web = a1b2c3', detail: 'State show can still print the old ID. A normal plan starts with this same saved binding.'},
+  {label: 'Refresh', value: 'inspect a1b2c3: not found', detail: 'The Docker provider asks the daemon for the recorded object. A confirmed missing object drops out of the working snapshot. Failure to reach the daemon would instead be an error.'},
+  {label: 'Compare', value: 'wanted: 1, found: 0', detail: 'The HCL still declares web. The image is unchanged. One container is missing, with no old container left to destroy.'},
+  {label: 'Preview', value: '+ docker_container.web', detail: 'The plan proposes a create. An ordinary preview does not commit the refreshed snapshot. State show can still report the old ID.'},
+  {label: 'Persist', value: 'web = b7d9e0', detail: 'On an approved successful apply Docker assigns a new ID. State now remembers that ID and the next refresh looks it up.'}
+]} />
 
-If the refresh reveals that a container in the state file no longer exists (because someone ran `docker stop` + `docker rm`), OpenTofu marks that resource as needing replacement. The plan output shows:
+The plan noticed because it asked Docker. The **refresh comparison** (saved versus observed) explains the outside change. The **planning comparison** (observed versus desired) explains the proposed action. They can differ: if someone manually made exactly the change you intended, there's no further infrastructure work to do.
 
-```
-  # docker_container.web must be replaced
--/+ resource "docker_container" "web" {
-      ~ id     = "a1b2c3..." -> (known after apply)
-        name   = "learn-iac-web"
-        # (other attributes unchanged)
-    }
+Compare three situations with unchanged image and a unique name:
 
-Plan: 1 to add, 0 to change, 1 to destroy.
-```
+- **Container removed:** `+` create. The name is free.
+- **Only the binding removed:** also `+` create. No ID is available to refresh. The old container still owns the name, so creation will conflict. This answers the opening puzzle.
+- **Container present, published port edited in HCL:** `-/+` destroy then create. The existing object must be removed for this replacement. This is an intentional configuration change, not drift.
 
-The `-/+` symbol means "destroy and recreate." The `~` on `id` means that attribute will change. This is drift detection: OpenTofu found that the real state (container gone) differs from the desired state (container should exist) and computed the plan to fix it.
+A stopped container is not a reliable substitute for a deleted one. It may still reserve the name; the plan depends on provider behavior and settings. Use an explicit removal of a verified disposable object for the lab.
 
-If someone only stopped the container (not removed it), OpenTofu detects the stopped state and plans to recreate it in the running state. The plan shows the container must be replaced because the running state is part of its desired attributes.
+To inspect outside changes in isolation, `tofu plan -refresh-only` previews changes to recorded data and outputs rather than repairs to infrastructure. An approved `tofu apply -refresh-only` accepts those observations into state, **not** into HCL. A later ordinary plan still proposes creating any missing object the configuration requests.
 
 <InlineCheck id="tfstate-q3" />
 
@@ -136,7 +131,7 @@ tofu state show docker_container.web
 # }
 ```
 
-Two additional commands for state surgery (use carefully):
+The next two commands **write state**. Read these as independent examples, not lab steps. Before a real migration coordinate with the team, verify the target backend and workspace (the selected state), and secure a recoverable snapshot.
 
 **`tofu state rm`** — Remove a resource from state without destroying it. Use when you want OpenTofu to "forget" a resource (perhaps it was imported into a different configuration):
 
@@ -152,24 +147,26 @@ tofu state mv docker_container.web docker_container.nginx_web
 # Renames the state entry without touching the real container
 ```
 
-<Callout type="warning" title="Never Manually Edit terraform.tfstate">
-Never open `terraform.tfstate` in a text editor and modify it by hand. The file has a checksum mechanism and version tracking — manual edits can produce a corrupt state that causes OpenTofu to fail in unpredictable ways. A corrupted state file can cause OpenTofu to try to create duplicate resources, fail to destroy existing ones, or lose track of infrastructure entirely.
+Match the `mv` destination with the new HCL label and plan again. Otherwise the old address still appears desired. For a change teammates must repeat, a `moved` block alongside the renamed resource records the mapping in code instead of requiring each operator to run `state mv`:
 
-Use `tofu state` subcommands for any state modifications. They validate the changes and update the checksum correctly.
-</Callout>
+```hcl
+moved {
+  from = docker_container.web
+  to   = docker_container.nginx_web
+}
+```
+
+If **only** the label changed, expect a move without a replacement. Don't edit JSON by hand: syntactically valid JSON can still bind the wrong real object. If a binding was accidentally removed, pause writes, verify the live ID and ownership, then restore an appropriate snapshot or import the object into its declared address using the provider's import instructions. Review a normal plan before allowing any changes.
 
 <InlineCheck id="tfstate-q6" />
 
 ### Remote Backends: State for Teams
 
-The default behavior — storing `terraform.tfstate` as a local file — works for solo learners, but breaks down the moment a second person is involved. Consider what happens with local state on a team:
+A **backend** is the component that loads and saves state. If Alice creates a server with local state, a fresh CI runner checking out the same Git commit won't have her file. With empty state it can propose a second server. A remote backend lets both read the same snapshot. It doesn't automatically put them in the same environment: the bucket, object path and workspace must agree.
 
-1. Alice runs `tofu apply` on her laptop — state file is on her laptop
-2. Bob runs `tofu apply` on his laptop — he has a different (stale) state file
-3. Bob's apply creates duplicate infrastructure (he thinks nothing exists)
-4. Alice's next apply crashes (state file doesn't match reality)
+A backend is separate from a provider. A team could store state in AWS while managing Cloudflare records. Access to the bucket controls who can read the saved data; access to Cloudflare controls who can change DNS.
 
-**Remote backends** solve this by storing state in a shared location. The three most common patterns:
+These are **alternative examples for reading**, not additions to the Docker exercises. The storage and permissions must already exist. Moving existing local state requires a coordinated migration, not just pointing a new directory at an empty bucket.
 
 **AWS S3 + DynamoDB:**
 ```hcl
@@ -183,7 +180,9 @@ terraform {
   }
 }
 ```
-S3 stores the state file. DynamoDB provides state locking (a lock entry is created during apply and deleted when done).
+S3 stores the snapshot under `key`. Here the `dynamodb_table` setting selects a DynamoDB table for the **lock**, a claim to exclusive use of this state while an operation runs. Some OpenTofu versions also support native S3 lock files. Bucket versioning helps recover old snapshots; it does not by itself exclude a second writer.
+
+<InlineCheck id="tfstate-q9" />
 
 **Google Cloud Storage:**
 ```hcl
@@ -208,20 +207,15 @@ terraform {
 }
 ```
 
-You do not need a cloud account to understand why remote backends exist — the concept is the same as any shared database. Instead of each team member having their own copy of state, there is one authoritative copy in a central location.
+Azure Blob Storage can use a blob lease for exclusive access. For any backend, check that locking is supported and enabled, restrict state access and retain encrypted backups. Sharing storage solves the *different copies* problem. What if two people read the same copy at once?
 
 <InlineCheck id="tfstate-q7" />
 
 ### State Locking: Preventing Simultaneous Apply
 
-**State locking** prevents two people from running `tofu apply` simultaneously against the same state file. Without locking:
+Suppose two jobs read revision 3. Alice adds a DNS record and writes a snapshot with its ID. Bob adds a bucket based on revision 3. If the backend accepts Bob's stale write, the surviving snapshot can contain the bucket but omit the new record. The DNS record still exists, now **orphaned** from state.
 
-1. Alice starts `tofu apply` — reads state, starts creating resources
-2. Bob starts `tofu apply` 30 seconds later — reads the same stale state (Alice's changes haven't been written yet)
-3. Both operations complete, but the final state file reflects only one of the two applies (whichever wrote last)
-4. Resources from the other apply exist in reality but not in state — orphaned infrastructure
-
-With locking, Bob's `tofu apply` is blocked until Alice's completes:
+With locking, one writer acquires the lock before making changes and releases it after writing. A second may wait for a configured timeout or fail immediately. Here's a shortened example of the failure; use `Path` and `Who` to locate the active run:
 
 ```
 Error: Error acquiring the state lock
@@ -237,83 +231,80 @@ Lock Info:
   Info:
 ```
 
-Bob can either wait for Alice's apply to complete, or if Alice's operation crashed without releasing the lock, an administrator can force-unlock with `tofu force-unlock <lock-id>`.
+Check the owner and pipeline first. Wait for the active run, then plan again from the latest revision. Only after confirming the original process has stopped and the lock is abandoned should the responsible operator consider `tofu force-unlock <lock-id>`. A state lock doesn't block edits through the cloud dashboard or a second project using a different state key.
 
 <Callout type="tip" title="Gitignore for State Files">
 Add `terraform.tfstate` and `terraform.tfstate.backup` to `.gitignore`. State files can contain sensitive data: resource IDs, IP addresses, database connection strings, and other attributes that providers store in state. Committing state files exposes this data to anyone who can read the repository.
 
-In production, use a remote backend instead of committing state to git. For the exercises in this course, the state files are local and contain no sensitive data, but the `.gitignore` habit is important to build now.
+Include `*.tfstate*`, `.terraform/` and saved plans such as `*.tfplan` in ignore rules. Keep `.terraform.lock.hcl` under review: it records provider selections, not an active state lock. Marking an output sensitive can hide it in normal terminal output without removing it from state.
 </Callout>
 
 <InlineCheck id="tfstate-q8" />
 
 ## Hands-On Exercise
 
+Use `tofu`, Docker and `curl` from the repository root on a disposable local daemon. Verify the CLI and provider endpoints match. This is a **different project** from the earlier `web` example. Its address is `docker_container.state_demo`, Docker name `learn-state-demo`, host port **8090**. Start with that name and port unused. In your practice copy add `ip = "127.0.0.1"` inside the `ports` block in `docker/iac/02-state/main.tf` to avoid publishing on every interface.
+
 <ExerciseCard
   title="Detect Drift and Inspect State"
   difficulty="Intermediate"
-  scenario="Your colleague manually stopped a container that OpenTofu manages, without going through tofu destroy. You need to detect the drift, understand what the state file records, and restore the desired state using tofu apply."
-  objective="By the end of this exercise, you will be able to read terraform.tfstate, simulate infrastructure drift by manually changing a container, use tofu plan to detect it, and use tofu state commands to inspect managed resources."
+  scenario="A disposable nginx container disappears without an OpenTofu operation. Compare the saved ID, the live lookup and the proposed repair."
+  objective="Explain why a missing container produces a create, then verify that the new ID is saved under the old address."
   steps={[
     {
       step: 1,
-      description: "Navigate to the state exercise directory and initialize OpenTofu.",
-      command: "cd docker/iac/02-state && tofu init"
+      description: "From the repository root, inspect the lab configuration, verify the loopback binding and initialize this directory.",
+      command: "cd docker/iac/02-state && cat main.tf variables.tf && tofu init"
     },
     {
       step: 2,
-      description: "Apply the configuration to create the infrastructure. Confirm with 'yes'.",
+      description: "Review the interactive plan. Accept only two creates: docker_image.nginx and docker_container.state_demo, with the expected local name and port.",
       command: "tofu apply"
     },
     {
       step: 3,
-      description: "Inspect the state file directly. Find the docker_container entry and note the 'id' attribute — this is the real Docker container ID.",
-      command: "cat terraform.tfstate"
+      description: "Find the two addresses, then note the full container ID in saved state.",
+      command: "tofu state list && tofu state show docker_container.state_demo"
     },
     {
       step: 4,
-      description: "Use tofu state list to see all resources OpenTofu is managing.",
-      command: "tofu state list"
+      description: "Check Docker directly. Proceed only if this full ID matches state and this is the disposable container you just created. Keep the same shell for the next step.",
+      command: "demo_id=$(docker container inspect --format '{{.Id}}' learn-state-demo) && echo \"$demo_id\""
     },
     {
       step: 5,
-      description: "Use tofu state show to inspect the container resource in detail. Compare what it shows to the raw state file.",
-      command: "tofu state show docker_container.web"
+      description: "Remove only that verified ID, including its disposable writable layer. Do not run on any container with valuable data.",
+      command: "docker stop \"$demo_id\" && docker rm \"$demo_id\""
     },
     {
       step: 6,
-      description: "Simulate drift: manually stop the container outside OpenTofu. This is what happens when someone runs docker stop without going through IaC.",
-      command: "docker stop learn-iac-web"
+      description: "Predict which command still reports the old ID and which proposes a repair. Expect one create, no destroy.",
+      command: "tofu state show docker_container.state_demo && tofu plan"
     },
     {
       step: 7,
-      description: "Run tofu plan to detect the drift. OpenTofu queries the Docker API, discovers the container is stopped (which differs from the desired running state), and plans to replace it.",
-      command: "tofu plan"
-    },
-    {
-      step: 8,
-      description: "Apply the plan to restore the desired state. OpenTofu removes the stopped container and creates a new running container.",
+      description: "Approve only the expected create. The image should already be present.",
       command: "tofu apply"
     },
     {
-      step: 9,
-      description: "Verify the container is running again.",
-      command: "docker ps"
+      step: 8,
+      description: "Compare the new ID with the old one. Confirm HTTP works, plan again and complete the checklist before cleanup.",
+      command: "tofu state show docker_container.state_demo && curl -f http://127.0.0.1:8090 && tofu plan"
     },
     {
-      step: 10,
-      description: "Clean up all managed resources.",
+      step: 9,
+      description: "Review teardown for just these two addresses. The image remains cached because keep_locally is true.",
       command: "tofu destroy"
     }
   ]}
 >
   <ScenarioQuestion
-    question="After running docker stop learn-iac-web to simulate what your colleague did, you run tofu plan. The output shows docker_container.web must be replaced with a -/+ symbol. Why does OpenTofu plan a destroy-and-recreate instead of a simple restart — and what does this tell you about how the Docker provider models container state?"
-    answer="OpenTofu plans a destroy-and-recreate because the Docker provider models a container's running state as part of its required attributes. When OpenTofu queries the Docker API during the refresh cycle, it sees the container is stopped. The provider compares this against the desired state in your HCL (container should be running) and determines that the stopped container cannot be transitioned back to running via an in-place update — Docker containers must be removed and recreated to change their state from stopped to running in the provider's model. The -/+ symbol in the plan output means OpenTofu will first destroy the stopped container (remove it from Docker) and then create a fresh running container in its place. This is different from a cloud VM where the provider might model stop/start as an update rather than a replacement."
+    question="After removal a normal plan proposes one create, but state show still prints yesterday's ID. Did the provider fail to notice?"
+    answer="No. The preview refreshed a working copy and proposed a repair. The old snapshot remains available until an operation persists new state."
   />
   <ScenarioQuestion
-    question="Your colleague wants to run tofu state rm docker_container.web before you arrive so that 'OpenTofu forgets about it.' After they do this, you run tofu plan. What does the plan show, and is this a safe way to fix the drift?"
-    answer="After tofu state rm removes the container entry from state, OpenTofu no longer knows the container exists. On the next tofu plan, OpenTofu queries the HCL (one docker_container resource desired), finds no matching entry in state (just removed), and shows 1 resource to add — it plans to create a brand new container. It does not show any drift or replacement, because from OpenTofu's perspective the desired container does not yet exist. This is not a safe fix: the manually stopped container is still sitting in Docker (tofu state rm only removes the state entry, not the real infrastructure). If you run tofu apply, OpenTofu tries to create a new container named learn-iac-web, which will fail with a name conflict because the stopped container still exists. The correct fix is to run tofu apply without removing from state — OpenTofu detects the drift and handles it correctly by replacing the stopped container."
+    question="A teammate instead removes the binding with state rm, leaving the actual container intact. Is a proposed create safe to approve?"
+    answer="No. The plan has no recorded ID to check and Docker still reserves the name. Confirm ownership and recover the binding before trying to change infrastructure."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -325,18 +316,18 @@ In production, use a remote backend instead of committing state to git. For the 
       },
       {
         id: "drift-detected",
-        label: "tofu plan detected the manually stopped container as a change",
-        hint: "After docker stop, tofu plan should show '# docker_container.web must be replaced' with a -/+ symbol indicating destroy-and-recreate."
+        label: "The plan detected the removed container",
+        hint: "Look for + docker_container.state_demo and 1 to add, 0 to change, 0 to destroy."
       },
       {
         id: "state-restored",
         label: "tofu apply restored the container to the running state",
-        hint: "After tofu apply, docker ps should show learn-iac-web running again with port 8080 mapped."
+        hint: "Look for learn-state-demo on 8090, a new container ID and an HTTP response."
       },
       {
         id: "state-list",
         label: "tofu state list shows all managed resources",
-        hint: "Output should include: docker_image.nginx and docker_container.web"
+        hint: "Output should include docker_image.nginx and docker_container.state_demo."
       }
     ]}
   />
@@ -349,8 +340,8 @@ In production, use a remote backend instead of committing state to git. For the 
     {
       title: "State Concepts",
       items: [
-        { command: "terraform.tfstate", description: "JSON file mapping HCL resources to real infrastructure IDs. OpenTofu's source of truth — never edit manually." },
-        { command: "Drift", description: "When real infrastructure differs from the state file (because someone changed it outside OpenTofu). Detected on every tofu plan." },
+        { command: "terraform.tfstate", description: "Local snapshot of identities and last observations. Never edit manually." },
+        { command: "Drift", description: "External change that normal planning may detect by refreshing through a provider." },
         { command: "Remote backend", description: "Shared state storage (S3, GCS, Azure Blob) for team use. Replaces the local state file." },
         { command: "State locking", description: "Prevents simultaneous tofu apply runs that would corrupt state. Provided by DynamoDB (AWS), GCS (GCP), or Azure Blob native locking." },
       ]
@@ -362,7 +353,7 @@ In production, use a remote backend instead of committing state to git. For the 
         { command: "tofu state show RESOURCE", description: "Show all attributes of one resource as HCL", example: "tofu state show docker_container.web" },
         { command: "tofu state rm RESOURCE", description: "Remove resource from state without destroying it (use carefully)", example: "tofu state rm docker_container.web" },
         { command: "tofu state mv SOURCE DEST", description: "Rename a resource in state without touching real infrastructure", example: "tofu state mv docker_container.web docker_container.nginx" },
-        { command: "tofu force-unlock LOCK_ID", description: "Release a stuck state lock (use when apply crashed without releasing)", example: "tofu force-unlock 1b2c3d4e-..." },
+        { command: "tofu force-unlock LOCK_ID", description: "Last resort only after verifying the owner stopped and the lock is abandoned." },
       ]
     },
     {
@@ -376,7 +367,7 @@ In production, use a remote backend instead of committing state to git. For the 
   ]}
 />
 
-<InlineCheck id="tfstate-q9" />
+**Before moving on:** explain how a plan can propose one create even when a container with the requested name exists. Next you'll see how a module call extends the address that connects a declaration to its ID.
 
 export const quiz = [
   {
@@ -396,7 +387,7 @@ export const quiz = [
     question: "What does the serial field in terraform.tfstate represent?",
     options: [
       "The version of the OpenTofu binary that last wrote the file",
-      "A counter that increments with every apply, tracking the state file revision",
+      "A revision counter for saved snapshots in one state history",
       "The number of resources currently tracked in state",
       "A hash used to verify the state file has not been corrupted"
     ],
@@ -413,7 +404,7 @@ export const quiz = [
       "Download state from backend, validate credentials, then apply changes"
     ],
     correctIndex: 1,
-    explanation: "OpenTofu's refresh cycle on every plan run is: (1) read the state file to see what it thinks exists, (2) query actual infrastructure (for Docker, calling the Docker API for each resource), and (3) diff the refreshed reality against your HCL desired state to compute the minimum set of changes needed.",
+    explanation: "A default plan reads the stored identities, refreshes observations through the provider, then compares those observations to configuration to propose operations.",
   },
   {
     id: "tfstate-q4",
@@ -425,7 +416,7 @@ export const quiz = [
       "The resource will be imported from existing infrastructure"
     ],
     correctIndex: 2,
-    explanation: "The -/+ symbol in plan output means destroy-and-recreate. OpenTofu will first remove the existing resource (the - step) and then create a fresh one (the + step). This happens when a resource attribute change cannot be applied in place, such as a Docker container's running state or certain immutable cloud resource properties.",
+    explanation: "Minus first means destroy before create. A changed published Docker port can require replacement. If the object is already absent there is nothing to destroy.",
   },
   {
     id: "tfstate-q5",
@@ -441,7 +432,7 @@ export const quiz = [
   },
   {
     id: "tfstate-q6",
-    question: "A colleague runs tofu state rm docker_container.web to 'fix' a drift issue. You then run tofu plan. What will the plan show?",
+    question: "The configuration still declares docker_container.web. A colleague runs tofu state rm docker_container.web while the object exists. With no other changes, what will a normal plan propose?",
     options: [
       "0 changes, because the resource still exists in real infrastructure",
       "1 resource to create, because OpenTofu no longer knows the container exists",
@@ -477,7 +468,7 @@ export const quiz = [
   },
   {
     id: "tfstate-q9",
-    question: "Which AWS services provide state storage and locking when using the S3 backend?",
+    question: "An OpenTofu S3 backend sets bucket, key and dynamodb_table. Which services handle snapshot storage and locking in that configuration?",
     options: [
       "S3 for storage and RDS for locking",
       "S3 for storage and DynamoDB for locking",

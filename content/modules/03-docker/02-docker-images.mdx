@@ -15,9 +15,9 @@ tags: ["docker", "images", "dockerfile", "layers", "build", "registry", "docker-
 
 You need to ship your app — but every developer's machine is different. One runs Node.js 18, another 20. One is on macOS ARM, another on Ubuntu x86. When you deploy, the server has its own environment. The classic "it works on my machine" problem.
 
-Docker images solve this by packaging your application and its entire runtime environment into a single, portable, reproducible artifact. An image is a complete snapshot of a filesystem — OS libraries, runtime, dependencies, application code, and configuration — frozen at build time. When you run a container from an image, you always get exactly the same environment, regardless of the host machine.
+An image packages files and launch defaults. Building it once gives you the same application bytes wherever you run that image. You still need a compatible kernel and CPU architecture (or emulation). A multi-platform tag can select different builds on ARM and x86. Runtime environment variables, mounted files and network settings can also differ.
 
-This lesson explains how images are built from layers, how to write Dockerfiles, and how the `docker build` process works.
+This lesson uses the supplied `docker/app` project from the repository root. You need a running Docker Engine; Node is inside the image. The transcripts show example output, not setup you must run before the exercise. In `docker build -t myapp:v1 -f docker/app/Dockerfile.basic docker/app/`, `-t` assigns a local name and tag, `-f` selects the recipe, and the last path supplies the project files (the build context).
 
 ## How It Works
 
@@ -25,25 +25,17 @@ This lesson explains how images are built from layers, how to write Dockerfiles,
 
 A Docker image is not a single large file — it is a **stack of read-only layers**. Each layer stores only the filesystem changes from the previous layer. This design enables sharing: two images that share a common base (e.g., both start `FROM node:20`) share those layers on disk. Pulling a second `node:20`-based image only downloads the layers that differ.
 
-```
-Image Layer Stack (from bottom to top)
-──────────────────────────────────────────────────────────────────────
+Imagine a Node API returning "hello". A Dockerfile is its build recipe. Predict which files need to change to return "hola" instead. Follow the files, not the number of Dockerfile lines.
 
-  Layer 4: /app/app.js  (COPY . .)
-           ID: sha256:d4e5f6...         ← changes: app source code only
+<Walkthrough title="Build the files, then start the program" steps={[
+  {label: 'Base', value: 'FROM node:20', detail: 'Reuse a stack of existing layers containing Node and system libraries. FROM does not flatten them into one layer.'},
+  {label: 'Manifest', value: 'COPY package.json .', detail: 'With /app as the working directory, the builder adds /app/package.json. This file describes the packages to install.'},
+  {label: 'Install', value: 'RUN npm install', detail: 'During the build, npm reads the manifest and writes dependencies under /app/node_modules. The image records the filesystem changes, not a running npm process.'},
+  {label: 'Source', value: 'COPY . .', detail: 'Copy the project files, including app.js. If only its greeting changed, the builder can reuse the earlier work.'},
+  {label: 'Launch default', value: 'CMD ["node", "app.js"]', detail: 'Record what to run later. No server is running just because you built an image.'}
+]} />
 
-  Layer 3: /app/node_modules/          (RUN npm install)
-           ID: sha256:c3d4e5...         ← changes: ~150MB of dependencies
-
-  Layer 2: /app/package.json           (COPY package.json .)
-           ID: sha256:b2c3d4...         ← changes: one file
-
-  Layer 1: /usr /bin /lib /etc ...     (FROM node:20)
-           ID: sha256:a1b2c3...         ← changes: entire OS + Node.js runtime (~1.1GB)
-
-  Each layer stores only its diff from the layer below.
-  Layers are content-addressed by their SHA256 hash.
-```
+The greeting lives in the source layer. Even after rebuilding, the old container serves "hello" until you replace it or change the files it actually uses. Layer identifiers are hashes of content; the output below abbreviates the list.
 
 You can inspect the layer IDs of any image with `docker image inspect`:
 
@@ -53,15 +45,15 @@ You can inspect the layer IDs of any image with `docker image inspect`:
     { type: 'comment', content: 'Build the image from the progressive app Dockerfile (from docker/app/)' },
     { type: 'command', content: 'docker build -t myapp:v1 -f docker/app/Dockerfile.basic docker/app/' },
     { type: 'output', content: '[+] Building 42.3s (8/8) FINISHED' },
-    { type: 'comment', content: 'Inspect the layer IDs — one per Dockerfile instruction that changes the filesystem' },
+    { type: 'comment', content: 'Inspect the layer IDs — including base layers; list shortened here' },
     { type: 'command', content: 'docker image inspect myapp:v1 --format "{{range .RootFS.Layers}}{{println .}}{{end}}"' },
     { type: 'output', content: 'sha256:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2' },
     { type: 'output', content: 'sha256:b2c3d4e5f6a7b2c3d4e5f6a7b2c3d4e5f6a7b2c3d4e5f6a7b2c3d4e5f6a7b2c3' },
     { type: 'output', content: 'sha256:c3d4e5f6a7b8c3d4e5f6a7b8c3d4e5f6a7b8c3d4e5f6a7b8c3d4e5f6a7b8c3d4' },
     { type: 'output', content: 'sha256:d4e5f6a7b8c9d4e5f6a7b8c9d4e5f6a7b8c9d4e5f6a7b8c9d4e5f6a7b8c9d4e5' },
-    { type: 'comment', content: 'Count layers: 4 instructions that changed the filesystem = 4 layers' },
+    { type: 'comment', content: 'Count all filesystem layers including those inherited from the base' },
     { type: 'command', content: 'docker image inspect myapp:v1 --format "{{len .RootFS.Layers}} layers"' },
-    { type: 'output', content: '4 layers' },
+    { type: 'output', content: '12 layers (example; varies by base and builder)' },
   ]}
 />
 
@@ -80,7 +72,7 @@ A Dockerfile is a text file containing a sequence of instructions. Each instruct
 | `COPY` | Copies files from build context | Stores the copied files |
 | `ADD` | Like COPY but also handles URLs and tar archives | Stores the added files |
 
-**Instructions that set metadata (no new layer):**
+**Instructions that configure the image** (WORKDIR can also create a directory):
 
 | Instruction | What It Does |
 |-------------|-------------|
@@ -91,14 +83,13 @@ A Dockerfile is a text file containing a sequence of instructions. Each instruct
 | `ENTRYPOINT` | Sets the executable; CMD provides default arguments |
 
 <Callout type="warning" title="EXPOSE Does NOT Publish Ports">
-`EXPOSE 3000` in a Dockerfile is **documentation only**. It tells Docker (and humans) that the app inside listens on port 3000, but it does not make the port accessible from the host. To publish a port, you use the `-p` flag at run time:
+`EXPOSE 3000` records an intended container port. It neither starts a listener nor creates a host mapping. Docker can use that metadata with `-P`. To choose a mapping explicitly:
 
-```
-docker run -p 3000:3000 myapp:v1
-         ↑host port ↑container port
+```bash
+docker run -p 127.0.0.1:8080:3000 myapp:v1
 ```
 
-This is one of the most common Docker confusions. You can run `docker run myapp:v1` without `-p` and the container starts fine — but nothing on the host can reach port 3000.
+Call host loopback port **8080**; Docker forwards to container port **3000**. The app must listen on a reachable interface, usually `0.0.0.0` inside the container. Without publishing, peers on the same bridge can still connect directly; native Linux hosts can often route there too. Desktop users normally use the published port.
 </Callout>
 
 Here is the progressive app's `Dockerfile.basic` with each instruction explained:
@@ -134,6 +125,8 @@ CMD ["node", "app.js"]
 
 <InlineCheck id="img-q3" />
 
+With no wrapper entrypoint, the JSON array form of CMD launches Node directly. The shell form `CMD node app.js` runs through a shell, which may not forward shutdown signals. An ENTRYPOINT can change this: for example, `ENTRYPOINT ["node"]` plus `CMD ["app.js"]` runs `node app.js`, while an argument after the image name replaces that default argument.
+
 ### The Build Process: Layer Caching
 
 When you run `docker build`, Docker processes each instruction top-to-bottom. It shows the step number and what it's doing:
@@ -146,11 +139,11 @@ When you run `docker build`, Docker processes each instruction top-to-bottom. It
     { type: 'output', content: ' => [internal] load build definition from Dockerfile.basic' },
     { type: 'output', content: ' => [internal] load .dockerignore' },
     { type: 'output', content: ' => [internal] load metadata for docker.io/library/node:20' },
-    { type: 'output', content: ' => [1/4] FROM docker.io/library/node:20' },
-    { type: 'output', content: ' => [2/4] WORKDIR /app' },
-    { type: 'output', content: ' => [3/4] COPY package.json .' },
-    { type: 'output', content: ' => [4/4] RUN npm install' },
-    { type: 'output', content: ' => [5/4] COPY . .' },
+    { type: 'output', content: ' => [1/5] FROM docker.io/library/node:20' },
+    { type: 'output', content: ' => [2/5] WORKDIR /app' },
+    { type: 'output', content: ' => [3/5] COPY package.json .' },
+    { type: 'output', content: ' => [4/5] RUN npm install' },
+    { type: 'output', content: ' => [5/5] COPY . .' },
     { type: 'output', content: ' => exporting to image' },
     { type: 'output', content: ' => => writing image sha256:d4e5f6...' },
     { type: 'output', content: ' => => naming to docker.io/library/myapp:v1' },
@@ -165,54 +158,46 @@ When you run `docker build`, Docker processes each instruction top-to-bottom. It
     { type: 'output', content: ' => [internal] load build definition from Dockerfile.basic' },
     { type: 'output', content: ' => [internal] load .dockerignore' },
     { type: 'output', content: ' => [internal] load metadata for docker.io/library/node:20' },
-    { type: 'output', content: ' => CACHED [1/4] FROM docker.io/library/node:20' },
-    { type: 'output', content: ' => CACHED [2/4] WORKDIR /app' },
-    { type: 'output', content: ' => CACHED [3/4] COPY package.json .' },
-    { type: 'output', content: ' => CACHED [4/4] RUN npm install' },
-    { type: 'output', content: ' => [5/4] COPY . .                  ← cache miss: app.js changed' },
+    { type: 'output', content: ' => CACHED [1/5] FROM docker.io/library/node:20' },
+    { type: 'output', content: ' => CACHED [2/5] WORKDIR /app' },
+    { type: 'output', content: ' => CACHED [3/5] COPY package.json .' },
+    { type: 'output', content: ' => CACHED [4/5] RUN npm install' },
+    { type: 'output', content: ' => [5/5] COPY . .                  ← cache miss: app.js changed' },
     { type: 'output', content: ' => exporting to image' },
     { type: 'comment', content: 'Only the last COPY ran — npm install reused from cache. 1.2s vs 42.3s!' },
   ]}
 />
 
 **Layer cache invalidation rules:**
-1. If an instruction's content changes, that layer and ALL subsequent layers are rebuilt
-2. `COPY` and `ADD` compare file checksums — any change in the copied files busts the cache
-3. `RUN` instructions only rebuild if their command string changes or a previous layer changed
+1. In this linear build, changing an instruction or its inputs can invalidate that step and dependent steps.
+2. For COPY and ADD the builder checks relevant file contents and metadata, not just modification time.
+3. A cached RUN need not check the package registry again. For repeatable installs copy both package.json and a committed package-lock.json first and run npm ci. The lockfile records resolved versions; this basic demo installs without relying on one.
 
-This is why `COPY package.json .` comes before `COPY . .` — `package.json` changes rarely, so `npm install` is cached most of the time. If you copied everything first (`COPY . .`) and then ran `npm install`, every code change would re-run the full `npm install`.
-
-**Build context** is the directory you pass to `docker build` (the last argument). Docker sends the entire build context to the build engine. Large build contexts slow down builds. Use `.dockerignore` to exclude `node_modules`, `.git`, and other large directories.
+The **build context** is the source directory in the last argument of this build command. The first dot in COPY . . means the context; the second means the current destination directory in the image. Modern BuildKit can transfer only needed inputs, but a broad COPY includes every unignored project file.
 
 <Callout type="deep-dive" title="The .dockerignore File">
 `docker/app/.dockerignore` prevents files from being included in the build context. This matters for two reasons:
 
-1. **Speed**: Docker must read every file in the build context. A `node_modules` directory with 10,000 files takes significant time to scan even if you COPY it explicitly.
+1. **Speed**: A broad COPY forces a scan of the included files. A `node_modules` directory with 10,000 files takes significant time to scan even if you COPY it explicitly.
 
 2. **Correctness**: If you don't exclude `node_modules` from the context, and you do `COPY . .`, you might inadvertently copy your LOCAL `node_modules` into the image instead of running a clean `npm install`. Your local modules may differ from what you get with a fresh install (platform-specific binaries, different package lock).
 
-The `.dockerignore` syntax is identical to `.gitignore`. Always include at minimum: `node_modules`, `.git`, `.env`.
+The `.dockerignore` syntax resembles but differs from `.gitignore`. Always include at minimum: `node_modules`, `.git`, `.env`.
 </Callout>
 
 <InlineCheck id="img-q4" />
 
+<InlineCheck id="img-q5" />
+
 ### Registries: Docker Hub and Tagging
 
-Images are stored in and pulled from **registries**. Docker Hub (`docker.io`) is the default public registry. Images are identified by a naming convention:
+A **registry** stores images for download. In `docker.io/yourusername/myapp:v1`, read the parts from left to right:
 
-```
-registry/repository:tag
-──────── ──────────────── ────
-│        │               └─ version label (default: "latest")
-│        └─ image name (e.g., "node", "ubuntu", "myapp")
-└─ registry hostname (default: docker.io)
+- `docker.io` is Docker Hub, the default registry.
+- `yourusername/myapp` is the repository. A bare `myapp:v1` does **not** add your username. On Hub it implies `library/myapp`, just as `node:20` implies `library/node:20`.
+- `v1` is a movable **tag**. Omitting it defaults to `latest`, not necessarily the newest release. A digest (a content identifier beginning with `sha256:`) pins exact content.
 
-Examples:
-  node:20                → docker.io/library/node:20
-  ubuntu:22.04           → docker.io/library/ubuntu:22.04
-  myapp:v1               → docker.io/<your-username>/myapp:v1
-  registry.example.com/myapp:v1  → private registry
-```
+Tagging adds a local name. Uploading requires a separate push and registry access.
 
 <TerminalBlock
   title="Common image registry commands"
@@ -229,7 +214,7 @@ Examples:
     { type: 'output', content: 'node         20-alpine  b2c3d4e5f6a7   3 days ago     135MB' },
     { type: 'comment', content: 'Tag the image for a registry (your username/repo:version)' },
     { type: 'command', content: 'docker tag myapp:v1 yourusername/myapp:v1' },
-    { type: 'comment', content: 'Remove an image from local cache' },
+    { type: 'comment', content: 'Remove the original tag; the new tag still refers to the image' },
     { type: 'command', content: 'docker rmi myapp:v1' },
   ]}
 />
@@ -272,13 +257,13 @@ Examples:
     {
       step: 3,
       description: "Run the image as a container. The -d flag runs it in the background (detached). The -p flag publishes port 3000 to the host. The --name flag gives it a human-readable name.",
-      command: "docker run -d -p 3000:3000 --name myapp myapp:v1",
+      command: "docker run -d -p 127.0.0.1:3000:3000 --name myapp myapp:v1",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon." },
         { token: "run", description: "Creates and starts a new container from the specified image in a single command." },
         { token: "-d", description: "Runs the container in detached mode so it runs in the background and returns you to the shell immediately." },
         { token: "-p", description: "Publishes a container port to the host, making the service reachable from outside the container." },
-        { token: "3000:3000", description: "Maps host port 3000 to container port 3000 so requests to localhost:3000 are forwarded into the container." },
+        { token: "127.0.0.1:3000:3000", description: "Maps host port 3000 to container port 3000 so requests to localhost:3000 are forwarded into the container." },
         { token: "--name", description: "Assigns a human-readable name to the container so you can reference it by name instead of a hash ID." },
         { token: "myapp", description: "Sets the container name to myapp for use in subsequent docker logs and docker rm commands." },
         { token: "myapp:v1", description: "Specifies which image to use — the myapp image tagged v1 that was just built." }
@@ -295,7 +280,7 @@ Examples:
     },
     {
       step: 5,
-      description: "Inspect the image layers. Count them — you should see 4 layers corresponding to the Dockerfile instructions that modified the filesystem.",
+      description: "Count layers, including those inherited. Compare with docker image inspect node:20 if the same base is present locally; metadata such as CMD does not add a filesystem layer.",
       command: `docker image inspect myapp:v1 --format "{{len .RootFS.Layers}} layers"`,
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon." },
@@ -308,7 +293,7 @@ Examples:
     },
     {
       step: 6,
-      description: "Now observe the build cache in action. Edit docker/app/app.js to change the message in the GET / response (any small change). Then rebuild — notice which steps say CACHED and which re-run.",
+      description: "Change the greeting in docker/app/app.js, then rebuild. Look for CACHED on npm install. The running v1 container still uses the original image. Restore your edit after observing the result.",
       command: "docker build -t myapp:v2 -f docker/app/Dockerfile.basic docker/app/",
       annotations: [
         { token: "docker", description: "Runs the Docker CLI to communicate with the Docker daemon." },
@@ -344,7 +329,7 @@ Examples:
   />
   <ScenarioQuestion
     question="After building myapp:v1 and running it with docker run -p 3000:3000 myapp:v1, a new developer cannot reach the app on their machine at port 3000. The Dockerfile has EXPOSE 3000. What is the most likely cause and what does EXPOSE actually do?"
-    answer="EXPOSE is documentation only — it does not publish the port or make it reachable from outside the container. The developer needs to pass the -p 3000:3000 flag to docker run to create the actual port mapping. Without -p, the container listens on port 3000 inside its own network namespace, but nothing outside the container can reach it. EXPOSE tells Docker and humans which port the app uses internally; -p creates the bridge between the host network and the container's network namespace."
+    answer="The command already publishes 3000. Check docker ps for the mapping and docker logs for startup errors. A server bound only to 127.0.0.1 inside the container refuses connections via its network interface. Bind the app to 0.0.0.0:3000 inside, and specify 127.0.0.1:3000:3000 on the host for local-only publishing. EXPOSE records intent, not a listener."
   />
   <VerificationChecklist
     title="Verify Your Work"
@@ -361,8 +346,8 @@ Examples:
       },
       {
         id: "layer-count",
-        label: "Image inspect shows 4 layers",
-        hint: "Run: docker image inspect myapp:v1 --format '{{len .RootFS.Layers}} layers' — should show '4 layers'. Each Dockerfile instruction that modified the filesystem (FROM, RUN npm install, COPY package.json, COPY . .) created one layer."
+        label: "You counted the app image layers and can explain why FROM can contribute many",
+        hint: "Inspect .RootFS.Layers. Compare counts rather than expecting one layer for each Dockerfile line."
       },
       {
         id: "cache-hit",
@@ -372,8 +357,6 @@ Examples:
     ]}
   />
 </ExerciseCard>
-
-<InlineCheck id="img-q5" />
 
 ## Quick Reference
 
@@ -433,7 +416,7 @@ export const quiz = [
   },
   {
     id: "img-q2",
-    question: "Which Dockerfile instruction creates a new filesystem layer?",
+    question: "Which Dockerfile instruction executes a build command such as npm install and records its filesystem changes?",
     options: [
       "WORKDIR",
       "ENV",
@@ -441,7 +424,7 @@ export const quiz = [
       "RUN"
     ],
     correctIndex: 3,
-    explanation: "RUN executes a shell command during the build and stores the resulting filesystem changes as a new layer. Instructions like WORKDIR, ENV, and EXPOSE set image metadata only — they do not modify the filesystem and therefore do not create new layers.",
+    explanation: "RUN executes at build time. ENV and EXPOSE record metadata. WORKDIR selects a directory and can create it, but does not execute npm.",
   },
   {
     id: "img-q3",
@@ -453,7 +436,7 @@ export const quiz = [
       "Automatically maps the container port to the same port number on the host"
     ],
     correctIndex: 2,
-    explanation: "EXPOSE is documentation only. It informs Docker and humans which port the application listens on inside the container, but it creates no network rules. Publishing a port requires the -p flag at runtime: docker run -p 3000:3000 myapp. Without -p, nothing outside the container can reach it.",
+    explanation: "EXPOSE records intended ports and supplies defaults for -P. It does not start a listener or publish a port. Peers on the same network need no host mapping.",
   },
   {
     id: "img-q4",
@@ -477,7 +460,7 @@ export const quiz = [
       "It marks files that should not be committed to Docker Hub registries"
     ],
     correctIndex: 2,
-    explanation: "Docker sends the entire build context directory to the daemon before processing any Dockerfile instruction. A .dockerignore file (using the same syntax as .gitignore) excludes specified paths from that transfer. This improves build speed and prevents sensitive files like .env or node_modules from accidentally being included in the image.",
+    explanation: ".dockerignore filters the build context, reducing copying and keeping files such as .env and local node_modules out of a broad COPY.",
   },
   {
     id: "img-q6",
@@ -489,11 +472,11 @@ export const quiz = [
       "It enables the EXPOSE 3000 instruction in the Dockerfile to take effect"
     ],
     correctIndex: 1,
-    explanation: "The -p flag creates a port mapping between the host and the container. Docker adds an iptables DNAT rule so that traffic arriving at host port 3000 is forwarded into the container's port 3000. The EXPOSE instruction has no effect on whether the port is accessible from outside.",
+    explanation: "The first port is on the host and the second is in the container. Docker handles forwarding; the application still needs to listen on the destination interface.",
   },
   {
     id: "img-q7",
-    question: "Which Dockerfile instruction format makes node the PID 1 process inside the container and ensures it receives signals like SIGTERM?",
+    question: "Without an init process or wrapper entrypoint, which Dockerfile form starts Node directly as PID 1 instead of through a shell?",
     options: [
       "CMD node app.js",
       "RUN node app.js",

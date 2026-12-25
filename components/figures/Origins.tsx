@@ -7,36 +7,39 @@ const value = 'font-mono font-semibold text-amber-900 dark:text-orange-300'
 
 function Plate({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <figure className="not-prose my-8 border-y border-border py-5 text-base leading-relaxed">
-      <figcaption className="mb-5 font-mono text-sm text-muted-foreground">{title}</figcaption>
+    <figure className="not-prose my-8 rounded-xl border border-border p-4 text-base leading-relaxed sm:p-5">
+      <figcaption className="mb-4 font-semibold">{title}</figcaption>
       {children}
     </figure>
   )
 }
 
-const trace = [
-  ['Source', 'const total: number = n + 1', 'The annotation tells a TypeScript checker what you expect. Suppose n holds the number 6.'],
-  ['JavaScript', 'const total = n + 1', 'For this line, stripping types leaves an ordinary JavaScript addition. No CPU instruction has been chosen.'],
-  ['Tree', 'Add(Name(n), Number(1))', 'Our toy parser groups the right side into one operation with two children. It has not looked up n yet.'],
-  ['Evaluator', 'Add(6, 1) → 7', 'The evaluator looks up n, visits the literal, then adds. Our teaching language only adds numbers.'],
-  ['Processor', 'load → compute → store', 'A possible machine-level sketch. The CPU runs native instructions for the evaluator itself. An optimizer might instead keep 7 in a register or remove unused work.'],
-]
-
-export function ExecutionTrace() {
-  const [step, setStep] = useState(0)
+export function SourceBytes() {
+  const [digit, setDigit] = useState(1)
+  const [last, setLast] = useState<number | null>(null)
+  const source = `6 + ${digit}`
   return (
-    <Plate title="Fig. 1 · A name becomes a value">
-      <div className="grid gap-1" role="group" aria-label="Inspect a layer of execution">
-        {trace.map(([name, code], i) => (
-          <button key={name} type="button" aria-pressed={i === step} onClick={() => setStep(i)}
-            className="grid min-h-12 cursor-pointer gap-x-4 border-l-2 border-border px-3 py-2 text-left hover:bg-primary/5 focus-visible:outline-2 focus-visible:outline-primary aria-pressed:border-primary aria-pressed:bg-primary/10 sm:grid-cols-[8rem_1fr]">
-            <span className="text-sm text-primary">{step === i ? '→ ' : `${i + 1}. `}{name}</span>
-            <span className={i === step ? value : 'font-mono'}>{code}</span>
-          </button>
+    <figure className="paper not-prose my-6 w-full min-w-0 p-4 text-base leading-relaxed sm:p-6">
+      <figcaption className="font-semibold">Save a change, then run it</figcaption>
+      <p className="mt-2 text-sm text-muted-foreground">Each character in this file takes one byte. The bottom row shows its decimal value.</p>
+      <div className="my-5 grid grid-cols-5 gap-1 rounded-lg border bg-accent/40 p-2 text-center font-mono" aria-label="Characters and their UTF-8 bytes">
+        {Array.from(source, (char, i) => (
+          <div key={i} className={`rounded border bg-card py-2 ${i === 4 ? 'border-copper text-copper' : 'text-primary'}`}>
+            <div className="text-xl">{char === ' ' ? <span className="text-xs font-sans">space</span> : char}</div>
+            <div className="mt-1 text-sm">{char.charCodeAt(0)}</div>
+          </div>
         ))}
       </div>
-      <p className="mt-4" aria-live="polite">{trace[step][2]}</p>
-    </Plate>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={control} onClick={() => setDigit(digit === 1 ? 2 : 1)}>Save 6 + {digit === 1 ? 2 : 1}</button>
+        <button type="button" className="ink-button" onClick={() => setLast(digit)}>Run saved file</button>
+      </div>
+      <div aria-live="polite" className="mt-4 border-t pt-3">
+        <p>Saved text: <code className={value}>{source}</code></p>
+        <p>Last run: {last === null ? 'No result yet' : <code className={value}>6 + {last} = {6 + last}</code>}</p>
+      </div>
+      <p className="mt-2 text-sm text-muted-foreground">A simulation. No file is written to your device.</p>
+    </figure>
   )
 }
 
@@ -51,7 +54,8 @@ export function ExpressionTree() {
   const steps = ['Read 2', addition ? '2 + 3 = 5' : '2 + 12 = 14', 'Read 3', addition ? '5 × 4 = 20' : '3 × 4 = 12', 'Read 4']
   const position = order.indexOf(selected)
   return (
-    <Plate title="Fig. 2 · One source, two possible trees">
+    <Plate title="Which operation needs the other answer?">
+      <p className="mb-4 text-sm">Select a symbol, then change the rule. The ring follows that symbol. Each line connects an operation to one of its inputs.</p>
       <div className="flex flex-wrap justify-center gap-2" role="group" aria-label="Which operator binds more tightly?">
         <button className={control} type="button" aria-pressed={!addition} onClick={() => setAddition(false)}>Multiply first</button>
         <button className={control} type="button" aria-pressed={addition} onClick={() => setAddition(true)}>Add first</button>
@@ -94,7 +98,7 @@ export function ReaderBoundary() {
   const [index, setIndex] = useState(0)
   const [, operation, response, result] = providers[index]
   return (
-    <Plate title="Fig. 3 · Who answers the read?">
+    <Plate title="Who answers the read?">
       <div className="flex flex-wrap gap-2" role="group" aria-label="Choose a simulated reader and access policy">
         {providers.map(([name], i) => <button type="button" key={name} className={control} aria-pressed={i === index} onClick={() => setIndex(i)}>{name}</button>)}
       </div>

@@ -13,7 +13,7 @@ tags: ["compute", "vm", "containers", "serverless", "ec2", "lambda", "ecs", "clo
 
 ## Overview
 
-Cloud providers offer three tiers of compute. Each tier abstracts away more of the infrastructure beneath it — and each maps to something you already know from the Docker module. Understanding the tiers means knowing when to use each: choosing wrong costs you either control you needed or complexity you did not.
+Take a Python function that resizes photos. You could run it in a loop on a virtual machine, package that loop in a managed container, or register a handler for upload events. The same CPU instructions eventually run. What changes is **who starts the process, how work reaches it, and when you pay**. Serverless means you don't provision hosts; it can describe both containers and functions.
 
 ## How It Works
 
@@ -21,22 +21,16 @@ Cloud providers offer three tiers of compute. Each tier abstracts away more of t
 
 In the Docker module, you learned that containers use Linux namespaces and cgroups to isolate processes while sharing the host kernel. A virtual machine goes one layer deeper — it virtualizes the entire hardware, including CPU, memory, network interfaces, and storage controllers. Each VM runs its own kernel.
 
-```
-Physical Host (AWS, GCP, or Azure data center machine)
-┌─────────────────────────────────────────────────────────┐
-│  Hypervisor (KVM, Xen, Hyper-V)                         │
-│  ┌─────────────────────┐  ┌─────────────────────┐       │
-│  │  VM 1 (your EC2)    │  │  VM 2 (another user) │       │
-│  │  ┌───────────────┐  │  │  ┌───────────────┐  │       │
-│  │  │ Linux kernel  │  │  │  │ Linux kernel  │  │       │
-│  │  │ your OS       │  │  │  │ their OS      │  │       │
-│  │  │ your Docker   │  │  │  │ their app     │  │       │
-│  │  └───────────────┘  │  │  └───────────────┘  │       │
-│  └─────────────────────┘  └─────────────────────┘       │
-└─────────────────────────────────────────────────────────┘
-```
+The **hypervisor** is the layer that gives each guest OS a machine-like view. Predict what happens to another customer on this physical host if your guest kernel crashes.
 
-You SSH into a VM exactly like you SSH into your local Docker host — because it IS a full machine. The difference is that AWS, GCP, or Azure owns the physical hardware. You get the machine via API call.
+<Walkthrough title="Which kernel opens the file?" steps={[
+  {label: 'Process', value: 'open("/data/input.jpg", "rb")', detail: 'Python asks the operating system for a file. A system call transfers control from application code into the kernel.'},
+  {label: 'Container', value: 'PID 1 inside · 824 outside', detail: 'A plain Linux container can see a different process number and filesystem tree through namespaces. Resource controls called cgroups can limit memory. The same Linux kernel still handles the call.'},
+  {label: 'Guest', value: 'VM A: Linux kernel A', detail: 'If Docker runs in VM A, that shared kernel is the guest kernel. On a cache miss it asks a virtual disk device for blocks. The host infrastructure maps those requests to backing storage.'},
+  {label: 'Neighbor', value: 'VM B: Linux kernel B', detail: 'VM B on the same host uses a different kernel and memory mappings enforced with hardware assistance. A panic in kernel A normally stops only A and the containers within it.'}
+]} />
+
+A physical power failure can still stop **both** guests. A managed platform might even place each task inside a separate VM. Image format alone tells you neither the failure boundary nor how many machines you have.
 
 | Provider | VM Service | CLI to Launch |
 |----------|-----------|---------------|
@@ -44,43 +38,38 @@ You SSH into a VM exactly like you SSH into your local Docker host — because i
 | GCP | Compute Engine | `gcloud compute instances create` |
 | Azure | Azure VMs | `az vm create` |
 
-**When VMs are the right choice:** You need a specific OS version, a custom kernel module, GPU access, or an application that does not run in containers. VMs give you the most control — and the most responsibility. You manage OS patches, Docker installation, and everything above the hardware.
+Choose a VM if you need guest kernel control. SSH requires an accessible network path, a running SSH server and credentials. You patch the guest; the provider manages physical devices and the hypervisor. Both images and VMs must match the target processor architecture unless translation is available. A GPU must actually be exposed to the workload; some managed platforms support GPUs too.
 
-<Callout type="deep-dive" title="VMs vs Containers: The Kernel Boundary">
-Containers share the host kernel — `docker run` starts an isolated process using namespaces and cgroups, but the container's `ps` output shares PIDs with the host (just hidden by the PID namespace). A VM has its own kernel. This means:
-
-1. A container image must be built for the host kernel's architecture (ARM64 vs AMD64). A VM can run any OS.
-2. A kernel-level bug affects all containers on the host. A VM is isolated at the hypervisor level — a kernel bug in VM 1 does not affect VM 2.
-3. VMs start in seconds to minutes. Containers start in milliseconds. For burst traffic that needs thousands of new compute units in seconds, containers win.
-</Callout>
+A container on a ready host can skip guest boot. Downloading a large image and initializing the app may still take longer than starting a small VM. Measure time until **ready**, not just process creation.
 
 <InlineCheck id="compute-q1" />
 
 ### Tier 2: Managed Container Services
 
-You know how to run `docker compose up` to start multiple services on your local machine. Managed container services do the same thing — but across multiple machines, with automatic load balancing and scaling.
+A managed service runs a **control loop**: compare the desired number of copies with actual running copies, then start or stop work to close the gap. First package the process. This example assumes a lockfile, a `.dockerignore` excluding local dependencies and secrets, and a server listening on `0.0.0.0` at the configured port.
 
 ```dockerfile
-# Your local Dockerfile — unchanged when moving to cloud
-FROM node:20-alpine
+FROM node:24-alpine
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm ci --omit=dev
 COPY . .
 EXPOSE 3000
 CMD ["node", "server.js"]
 ```
 
-You build this image exactly as you do locally: `docker build -t myapp:v1.0 .`. Then you push it to a container registry (Amazon ECR, Google Artifact Registry, Azure Container Registry — all are registry services identical to Docker Hub). The managed service pulls the image and runs it.
+Build with `docker build -t myapp:v1.0 .`. Tag it for a registry, authenticate and push. A registry stores the image layers: Amazon Elastic Container Registry (ECR), Google Artifact Registry or Azure Container Registry. Pushing does **not** update running copies.
 
-The provider handles:
-- Running your image across multiple machines
-- Health checks (equivalent to Docker `HEALTHCHECK` directive, but cloud-managed)
-- Load balancing traffic across healthy instances
-- Replacing failed instances automatically
-- Scaling up replicas when CPU or request count rises
+On AWS, ECS schedules a **task** (one or more containers described together); Fargate supplies the compute. What replaces a crashed copy if the image registry is healthy?
 
-You do not write `docker run` commands. You write a service definition — either in HCL with OpenTofu, or in the provider's console/CLI — and the platform handles the `docker run` equivalent on each machine.
+<Walkthrough title="Desired count is two" steps={[
+  {label: 'Declare', value: 'desired 2 · running 2', detail: 'An ECS service references a task definition: image, ports, CPU, memory and permissions. Two tasks run. Configure the load balancer and readiness checks separately.'},
+  {label: 'Crash', value: 'desired 2 · running 1', detail: 'The essential process exits. A surviving task can receive new requests but it does not inherit the lost process memory.'},
+  {label: 'Replace', value: 'desired 2 · ready 1', detail: 'ECS requests another task. Fargate must obtain the image, set up networking and start Node. Registry permissions or a missing network path can stall this step.'},
+  {label: 'Admit', value: 'desired 2 · ready 2', detail: 'After successful target health checks the load balancer includes the replacement. A separate autoscaling policy could change the desired count to three under load.'}
+]} />
+
+**Replacement** restores the target count. **Scaling** changes that target. A Dockerfile `EXPOSE` line neither opens a firewall nor configures those checks.
 
 | Provider | Managed Container Service | Model |
 |----------|--------------------------|-------|
@@ -88,17 +77,13 @@ You do not write `docker run` commands. You write a service definition — eithe
 | GCP | Cloud Run | Fully serverless container platform |
 | Azure | Container Apps | Serverless containers with Kubernetes underneath |
 
-**When managed containers are the right choice:** Your app already runs in Docker and you want cloud deployment without managing VMs or Kubernetes. This is the fastest path from a working Dockerfile to cloud production. If you know Docker (and you do), managed container services are the on-ramp.
-
-<Callout type="tip" title="Start Here">
-If you know Docker, managed container services are the fastest path to cloud deployment. VMs are for when you need full OS control. Serverless is for event-driven glue code. For most web applications and APIs that already have a Dockerfile, managed containers are the right choice.
-</Callout>
+Cloud Run can route HTTP traffic and scale a service to zero by default. Its ingress container must listen on the platform's `PORT`. An ECS service with two desired tasks keeps paying for tasks while idle. Start with the contract your process needs, not the word “serverless.”
 
 <InlineCheck id="compute-q2" />
 
 ### Tier 3: Serverless Functions
 
-Serverless has no Docker equivalent. You write a single function — not an application, not a container, just a function — upload it, and the cloud runs it only when triggered. You pay per invocation (each function call), not per hour (like VMs or managed containers).
+With a function, an invocation is one call to a handler by the platform. For example, configure API Gateway to turn an HTTP request into a Lambda event. This Node CommonJS handler assumes a valid JSON body with a string `input`. For `{"input":" hi "}` predict the response before reading the return value.
 
 ```javascript
 // AWS Lambda function — a single function, not an application
@@ -106,7 +91,7 @@ Serverless has no Docker equivalent. You write a single function — not an appl
 // The platform handles all of that
 exports.handler = async (event) => {
   const body = JSON.parse(event.body);
-  const result = processData(body.input);
+  const result = body.input.trim();
 
   return {
     statusCode: 200,
@@ -115,33 +100,29 @@ exports.handler = async (event) => {
 };
 ```
 
-The cloud provider manages:
-- The runtime (Node.js, Python, Go, Java — you choose at deploy time)
-- Scaling from zero to thousands of concurrent invocations in milliseconds
-- The HTTP wrapper (API Gateway in front of Lambda, for example)
-- The server that actually runs the code (you never see it)
+The handler returns a response whose body is the JSON string `{"result":"hi"}`. The gateway, not your handler, owns the client socket. A Lambda container image is also possible, but it must speak the Lambda runtime protocol; an arbitrary listening web server needs adaptation.
 
-| Provider | Serverless Service | Max Execution Time |
-|----------|-------------------|-------------------|
-| AWS | Lambda | 15 minutes |
-| GCP | Cloud Functions | 60 minutes |
-| Azure | Azure Functions | 60 minutes (Consumption plan) |
+A **cold start** initializes a new environment and loads dependencies before handling work. A later call may reuse it. Never require reuse for correctness. Standard on-demand Lambda can scale to zero billable execution between events, but concurrency limits and startup time constrain bursts. Provisioned capacity, logs, gateways and storage can have separate costs.
 
-**When serverless is the right choice:** Event-driven processing (resize an image when uploaded to S3), low-frequency tasks (run a report at midnight), or background jobs triggered by queue messages. Serverless is a poor fit for steady-traffic web APIs — a server that gets 100 requests/second has no "zero instances" state to scale from.
+Look at the individual invocation, not the duration of the entire product:
 
-**When serverless is the wrong choice:** Applications with constant traffic (a serverless function that runs 24/7 costs more than a container), long-running connections (WebSockets), or applications that need to hold state in memory between requests.
+- Standard AWS Lambda: configure a timeout up to **900 seconds (15 minutes)** per invocation.
+- Google Cloud Run functions: second-generation HTTP functions can run up to 60 minutes; event-driven functions have shorter limits.
+- Azure Functions: the classic Consumption plan caps execution at 10 minutes. Other plans differ; HTTP response limits can be shorter than the function timeout.
+
+Fifty uploads a day at two seconds each mean about 100 seconds of handler time. Triggering a function avoids renting an idle VM for 86,400 seconds. Save results outside the process and make repeated deliveries safe, for example by writing to a deterministic key based on the original photo version.
 
 <InlineCheck id="compute-q4" />
 
-### The Compute Decision Framework
+### Price the actual work
 
-| Question | Answer | Right Choice |
-|----------|--------|-------------|
-| Do you need a specific OS or kernel module? | Yes | VM (EC2, Compute Engine, Azure VM) |
-| Does your app already have a Dockerfile? | Yes | Managed containers (ECS, Cloud Run, Container Apps) |
-| Is your workload event-driven, spiky, or infrequent? | Yes | Serverless (Lambda, Cloud Functions, Azure Functions) |
-| Does your app run 24/7 under steady traffic? | Yes | Managed containers (more cost-effective than serverless at scale) |
-| Do you need root access to the OS? | Yes | VM |
+At 200 requests/minute for eight hours, you have `200 × 60 × 8 = 96,000` requests. Is that enough information to choose a cheaper platform?
+
+Assume one invocation per request, 0.5 GB allocated memory and 100 ms billed duration. Multiply to get `96,000 × 0.5 × 0.1 = 4,800 GB-seconds`. At one second instead, that's **48,000 GB-seconds**. Add request, gateway and transfer charges. Compare with task CPU and memory rates multiplied by provisioned runtime, including idle replicas and any load balancer. Check latency under load as well as total spend.
+
+<InlineCheck id="compute-q3" />
+
+Rule out incompatible choices first: guest kernel control suggests a VM; an unchanged long-lived HTTP listener fits a container service; a short event handler fits functions. A job that can exceed the function timeout needs splitting or a longer-lived worker. A scheduler can launch a container for one job without keeping a service idle all night.
 
 <InlineCheck id="compute-q7" />
 
@@ -156,8 +137,8 @@ The cloud provider manages:
   steps={[
     {
       step: 1,
-      description: "Evaluate the Node.js API. It runs 24/7 with steady traffic and already has a Dockerfile. Which compute tier? Why is serverless a poor choice even though it is 'simpler'?",
-      command: "# Managed containers (ECS/Cloud Run) — steady traffic means serverless is expensive and adds cold-start latency",
+      description: "For the steady Node API, choose a service that accepts its existing HTTP listener. What would you measure before comparing costs with Lambda?",
+      command: "# ECS/Fargate or Cloud Run. Measure billed duration, memory, concurrency and required ready capacity.",
       annotations: [
         { token: "#", description: "Begins a shell comment — the shell ignores everything after this character on the same line." }
       ]
@@ -165,7 +146,7 @@ The cloud provider manages:
     {
       step: 2,
       description: "Evaluate the image resizer. It triggers on user upload (event-driven), is infrequent (maybe 50 uploads/day), and each resize takes 2 seconds. Which compute tier? What does 'scale to zero' mean for this workload?",
-      command: "# Serverless (Lambda/Cloud Functions) — event-driven, infrequent, short duration. Scale to zero = no cost when idle.",
+      command: "# On-demand Lambda: no idle handler charge; other services can still bill.",
       annotations: [
         { token: "#", description: "Begins a shell comment — the shell ignores everything after this character on the same line." }
       ]
@@ -173,7 +154,7 @@ The cloud provider manages:
     {
       step: 3,
       description: "Evaluate the nightly report. It runs for 10 minutes at midnight. Could this be serverless? What is the Lambda max execution time limit that affects this decision?",
-      command: "# Lambda max is 15 minutes — a 10-minute report fits, but check your cloud's limit. Cloud Functions allows 60 minutes.",
+      command: "# Standard Lambda caps at 15 minutes. Configure the timeout and check worst-case duration, not just the average.",
       annotations: [
         { token: "#", description: "Begins a shell comment — the shell ignores everything after this character on the same line." }
       ]
@@ -189,12 +170,12 @@ The cloud provider manages:
   ]}
 >
   <ScenarioQuestion
-    question="Your team is debating whether to use Lambda for the Node.js REST API because it would eliminate server management entirely. The API currently handles 200 requests per minute consistently throughout the business day. What specific problems would you encounter using serverless for this workload that you would not face with managed containers?"
-    answer="A Node.js API receiving 200 requests per minute throughout the business day has no meaningful idle period — there is no 'zero' state to scale from. Lambda functions that receive constant traffic never go cold, so the cold-start benefit disappears, but the per-invocation billing remains. At 200 requests per minute for 8 business hours, the total invocation count exceeds what managed container billing would cost for the same period. Lambda also has a maximum execution time and does not support long-running connections, which rules it out if the API handles WebSocket connections or streaming responses. Managed containers like ECS with Fargate run your existing Docker image unchanged, handle constant traffic efficiently, and cost predictably based on container uptime rather than per-invocation billing that adds up at steady load."
+    question="At 200 requests per minute for eight hours, can you prove Lambda costs more than an ECS service? What else could decide the choice?"
+    answer="No. You know the request count, not billed memory-time, gateway costs or the task capacity needed. A function may be economical for short requests. ECS can keep the existing HTTP process and connection pools; Lambda requires an invocation interface and may create fresh environments under bursts. Compare measured latency and cost at the same reliability target."
   />
   <ScenarioQuestion
     question="The image resizer needs to process uploads as they arrive, with no predictable schedule — sometimes five uploads in a minute, sometimes none for an hour. You are choosing between a dedicated EC2 instance running the resizer continuously and a Lambda function that triggers on each upload. What does 'scale to zero' mean in practice, and how does it change the cost model for this specific workload?"
-    answer="Scale to zero means the compute resource does not exist (and does not cost anything) when no work is being done. For the image resizer, scale to zero means there is no running EC2 instance sitting idle during the periods with no uploads — Lambda provisions execution environments only when an upload event arrives and releases them when the resize function completes. For a workload that is idle most of the time, this is dramatically cheaper than a dedicated EC2 instance that bills by the hour regardless of utilization. A resizer that processes 50 uploads per day at 2 seconds each consumes about 100 seconds of compute time per day. An EC2 instance running 24 hours costs for 86,400 seconds of compute capacity to deliver 100 seconds of actual work. Lambda charges only for those 100 seconds plus a small per-request fee."
+    answer="With ordinary on-demand Lambda, idle time does not incur handler execution charges, even if AWS keeps an environment warm. Fifty two-second invocations use roughly 100 seconds of execution versus provisioning an always-on VM for 86,400 seconds. Multiply by the relevant rates and include requests and storage before comparing bills."
   />
   <VerificationChecklist
     title="Verify Your Understanding"
@@ -211,8 +192,8 @@ The cloud provider manages:
       },
       {
         id: "cld-02-serverless-wrong",
-        label: "Can explain why a 24/7 web API is a poor fit for serverless",
-        hint: "A constantly-running function has no 'zero' state. At steady traffic, you pay per-invocation which exceeds the cost of a managed container. Cold starts also add latency on the first request after idle periods."
+        label: "Can identify missing inputs in a function versus container price comparison",
+        hint: "Count invocations, memory-time, gateway charges and the provisioned capacity of the alternative."
       },
       {
         id: "cld-02-providers",
@@ -231,14 +212,14 @@ The cloud provider manages:
       title: "Compute Tiers",
       items: [
         { command: "Virtual Machines", description: "Full hardware virtualization. Own kernel, full OS control. SSH access. EC2 (AWS), Compute Engine (GCP), Azure VMs." },
-        { command: "Managed Containers", description: "Run Docker images across multiple machines. Provider handles hosts, load balancing, scaling. ECS/Fargate (AWS), Cloud Run (GCP), Container Apps (Azure)." },
+        { command: "Managed Containers", description: "Supply image and service configuration. Check scaling, probes and routing. ECS/Fargate (AWS), Cloud Run (GCP), Container Apps (Azure)." },
         { command: "Serverless Functions", description: "Event-driven, pay-per-invocation. No server management. Scales to zero. Lambda (AWS), Cloud Functions (GCP), Azure Functions." }
       ]
     },
     {
       title: "Docker to Cloud Mapping",
       items: [
-        { command: "docker run", description: "Cloud equivalent: launching an EC2 instance or ECS task" },
+        { command: "docker run", description: "Starting one ECS task is a closer analogy than launching a VM, which boots a guest OS." },
         { command: "docker compose up", description: "Cloud equivalent: deploying a service to ECS, Cloud Run, or Container Apps" },
         { command: "docker build + docker push", description: "Cloud equivalent: build image, push to ECR (AWS) / Artifact Registry (GCP) / ACR (Azure)" },
         { command: "HEALTHCHECK in Dockerfile", description: "Cloud equivalent: health check configuration in ECS task definition or Cloud Run service" }
@@ -247,7 +228,7 @@ The cloud provider manages:
     {
       title: "Decision Guide",
       items: [
-        { command: "Need OS control / GPU?", description: "Use VMs (EC2, Compute Engine, Azure VM)" },
+        { command: "Need guest kernel control?", description: "Use a VM and check device support." },
         { command: "Have a Dockerfile, steady traffic?", description: "Use managed containers (ECS/Fargate, Cloud Run, Container Apps)" },
         { command: "Event-driven, infrequent, short duration?", description: "Use serverless (Lambda, Cloud Functions, Azure Functions)" }
       ]
@@ -266,11 +247,11 @@ export const quiz = [
       "VMs start in milliseconds; containers take minutes to boot",
     ],
     correctIndex: 2,
-    explanation: "A VM virtualizes the entire hardware stack and runs its own kernel, providing strong isolation at the hypervisor level. Containers use Linux namespaces and cgroups to isolate processes while sharing the host kernel. This means containers start in milliseconds and are lighter weight, while VMs provide stronger isolation since a kernel bug in one VM does not affect another.",
+    explanation: "Ordinary Linux containers isolate processes within a kernel. Guests boot their own kernels, so a guest crash normally leaves other VMs intact. Both can depend on the same physical host.",
   },
   {
     id: "compute-q2",
-    question: "A team has a working Dockerfile for their Node.js API and wants to deploy to AWS without managing VMs. Which service is the correct choice?",
+    question: "A team wants to run its unchanged Node HTTP listener in a container on AWS without managing VMs or adapting to a function interface. Which service fits?",
     options: [
       "EC2, because Node.js runs on Linux and EC2 provides Linux VMs",
       "ECS with Fargate, because it runs Docker images without requiring VM management",
@@ -278,19 +259,19 @@ export const quiz = [
       "Compute Engine, because it is the GCP equivalent of EC2",
     ],
     correctIndex: 1,
-    explanation: "ECS with Fargate is a managed container service: you push a Docker image and the platform runs it across machines, handles health checks, and manages scaling without requiring you to provision or manage EC2 instances. If a team already has a working Dockerfile, managed containers are the fastest path to cloud deployment. Lambda would require rewriting the application as individual functions.",
+    explanation: "ECS schedules the existing HTTP container and Fargate manages the host. Lambda supports Node and images but requires an invocation interface.",
   },
   {
     id: "compute-q3",
-    question: "A Node.js REST API receives 200 requests per minute consistently throughout the business day. Why is serverless a poor fit for this workload?",
+    question: "A REST API handles 200 requests per minute for eight hours. What can you conclude about on-demand Lambda versus continuously running container costs?",
     options: [
       "Serverless does not support Node.js runtimes",
-      "At steady traffic there is no zero-instance state to scale from, so per-invocation billing exceeds container costs",
+      "There are 96,000 requests, but billed duration, memory, extra services and container capacity also matter",
       "Serverless has a maximum of 100 concurrent invocations",
       "The API requires WebSocket support, which serverless provides but at higher latency",
     ],
     correctIndex: 1,
-    explanation: "Serverless billing is per invocation. At 200 requests per minute running constantly, there is no meaningful idle period and the total invocation cost exceeds the flat cost of a managed container running continuously. Serverless is optimized for workloads that can scale to zero when idle. A constantly-running API never reaches zero, so the scaling benefit disappears while per-invocation billing accumulates.",
+    explanation: "200 times 480 minutes gives request count. Ten times the duration at fixed memory means ten times the function memory-time, so rate alone cannot decide.",
   },
   {
     id: "compute-q4",
@@ -326,7 +307,7 @@ export const quiz = [
       "24 hours",
     ],
     correctIndex: 1,
-    explanation: "AWS Lambda has a maximum execution time of 15 minutes per invocation. This is a hard limit that affects workload suitability. GCP Cloud Functions and Azure Functions (Consumption plan) allow up to 60 minutes. A 10-minute nightly report would fit within Lambda's limit, but you should verify the specific cloud limit before choosing serverless for longer-running jobs.",
+    explanation: "Standard Lambda invocations have a configurable timeout capped at 900 seconds. For a ten-minute report, check the slowest runs and configure a suitable timeout.",
   },
   {
     id: "compute-q7",
@@ -338,7 +319,7 @@ export const quiz = [
       "Managed containers with a custom base image containing the kernel module",
     ],
     correctIndex: 2,
-    explanation: "Custom kernel modules require direct access to the kernel, which is only available in a VM. Containers share the host kernel and cannot load additional kernel modules without root access to the underlying host. VMs give you full OS control including the ability to install kernel modules, configure custom kernel parameters, and access hardware directly.",
+    explanation: "A VM lets you control its guest kernel, provided the device is exposed. Changing a container base image changes user-space files, not the kernel of the managed host.",
   },
   {
     id: "compute-q8",
